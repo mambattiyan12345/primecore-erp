@@ -4,6 +4,12 @@ import React, { createContext, useContext, useState, useEffect, useCallback } fr
 import type { ErpRole, ErpUxMode } from "@/types/auth";
 import type { SupportedTaxRegime } from "@/types/tax";
 
+export interface FiscalYearSummary {
+  id: string;
+  code: string;
+  isClosed: boolean;
+}
+
 interface ErpContextValue {
   user: {
     id: string;
@@ -16,6 +22,9 @@ interface ErpContextValue {
     name: string;
     baseCurrencyCode: string;
   };
+  fiscalYears: FiscalYearSummary[];
+  activeFiscalYearId: string;
+  setActiveFiscalYearId: (id: string) => void;
   uxMode: ErpUxMode;
   setUxMode: (mode: ErpUxMode) => Promise<void>;
   activeTaxRegime: SupportedTaxRegime;
@@ -28,6 +37,10 @@ interface ErpContextValue {
   setAltCOpen: React.Dispatch<React.SetStateAction<boolean>>;
   helpOpen: boolean;
   setHelpOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  calcOpen: boolean;
+  setCalcOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  companyModalOpen: boolean;
+  setCompanyModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
 const ErpContext = createContext<ErpContextValue | null>(null);
@@ -35,12 +48,14 @@ const ErpContext = createContext<ErpContextValue | null>(null);
 export function ErpProvider({
   initialUser,
   initialOrganization,
+  initialFiscalYears = [],
   initialUxMode,
   initialTaxRegime,
   children,
 }: {
   initialUser: ErpContextValue["user"];
   initialOrganization: ErpContextValue["organization"];
+  initialFiscalYears?: FiscalYearSummary[];
   initialUxMode: ErpUxMode;
   initialTaxRegime: SupportedTaxRegime;
   children: React.ReactNode;
@@ -48,10 +63,36 @@ export function ErpProvider({
   const [uxMode, setUxModeState] = useState<ErpUxMode>(initialUxMode);
   const [activeTaxRegime, setActiveTaxRegimeState] =
     useState<SupportedTaxRegime>(initialTaxRegime);
+  const [fiscalYears] = useState<FiscalYearSummary[]>(initialFiscalYears);
+  const [activeFiscalYearId, setActiveFiscalYearIdState] = useState<string>(
+    initialFiscalYears[0]?.id ?? ""
+  );
   const [goToOpen, setGoToOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [altCOpen, setAltCOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [calcOpen, setCalcOpen] = useState(false);
+  const [companyModalOpen, setCompanyModalOpen] = useState(false);
+
+  const setActiveFiscalYearId = useCallback((id: string) => {
+    setActiveFiscalYearIdState(id);
+    try {
+      window.localStorage.setItem("primecore_active_fy", id);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("primecore_active_fy");
+      if (saved && fiscalYears.some((fy) => fy.id === saved)) {
+        setActiveFiscalYearIdState(saved);
+      }
+    } catch {
+      // ignore
+    }
+  }, [fiscalYears]);
 
   const setUxMode = useCallback(async (mode: ErpUxMode) => {
     setUxModeState(mode);
@@ -85,6 +126,9 @@ export function ErpProvider({
       value={{
         user: initialUser,
         organization: initialOrganization,
+        fiscalYears,
+        activeFiscalYearId,
+        setActiveFiscalYearId,
         uxMode,
         setUxMode,
         activeTaxRegime,
@@ -97,6 +141,10 @@ export function ErpProvider({
         setAltCOpen,
         helpOpen,
         setHelpOpen,
+        calcOpen,
+        setCalcOpen,
+        companyModalOpen,
+        setCompanyModalOpen,
       }}
     >
       {children}

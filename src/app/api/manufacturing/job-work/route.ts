@@ -3,7 +3,11 @@ import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { AuthError, requireSession } from "@/lib/auth/session";
 import { d } from "@/lib/decimal";
-import { createAndIssueJobWork, receiveJobWorkOutput } from "@/lib/erp/job-work-service";
+import {
+  billCustomerJobWorkIn,
+  createAndIssueJobWork,
+  receiveJobWorkOutput,
+} from "@/lib/erp/job-work-service";
 
 export async function GET() {
   try {
@@ -15,6 +19,7 @@ export async function GET() {
         outputItem: true,
         godown: true,
         challans: true,
+        lines: { include: { item: true } },
         voucher: { select: { voucherNumber: true } },
       },
       orderBy: { createdAt: "desc" },
@@ -67,6 +72,34 @@ export async function POST(req: Request) {
         organizationId: session.organizationId,
         ...input,
         actorId: session.userId,
+      });
+      return NextResponse.json({ order });
+    }
+
+    if (body.kind === "JOB_WORK_IN") {
+      const schema = z.object({
+        customerId: z.string().min(1),
+        serviceDescription: z.string().min(2),
+        conversionFee: z.string().refine((v) => d(v).gt(0)),
+        billingDate: z.string().min(1),
+        receivableAccountId: z.string().min(1),
+        serviceRevenueAccountId: z.string().min(1),
+      });
+      const input = schema.parse(body);
+      const result = await billCustomerJobWorkIn({
+        organizationId: session.organizationId,
+        ...input,
+        actorId: session.userId,
+      });
+      return NextResponse.json(result, { status: 201 });
+    }
+
+    if (body.kind === "PRECLOSE") {
+      const schema = z.object({ jobWorkOrderId: z.string().min(1) });
+      const { jobWorkOrderId } = schema.parse(body);
+      const order = await prisma.jobWorkOrder.update({
+        where: { id: jobWorkOrderId, organizationId: session.organizationId },
+        data: { status: "COMPLETED" },
       });
       return NextResponse.json({ order });
     }

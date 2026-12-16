@@ -44,6 +44,22 @@ export async function disburseEmployeeLoan(params: {
       throw new Error("Loan principal and monthly EMI must be > 0");
     }
 
+    const baseDate = new Date(params.disbursedDate);
+    const installments: Array<{ dueDate: Date; emiAmount: string }> = [];
+    let remaining = principal;
+    let monthOffset = 1;
+    while (remaining.gt(0) && monthOffset <= 60) {
+      const dueDate = new Date(baseDate);
+      dueDate.setMonth(dueDate.getMonth() + monthOffset);
+      const installmentAmt = remaining.lt(emi) ? remaining : emi;
+      installments.push({
+        dueDate,
+        emiAmount: toDbDecimal(installmentAmt),
+      });
+      remaining = remaining.minus(installmentAmt);
+      monthOffset += 1;
+    }
+
     const loan = await tx.loanAdvance.create({
       data: {
         organizationId: params.organizationId,
@@ -52,9 +68,12 @@ export async function disburseEmployeeLoan(params: {
         principalAmount: toDbDecimal(principal),
         monthlyEmi: toDbDecimal(emi),
         remainingBalance: toDbDecimal(principal),
-        disbursedDate: new Date(params.disbursedDate),
+        disbursedDate: baseDate,
+        repayments: {
+          create: installments,
+        },
       },
-      include: { person: true },
+      include: { person: true, repayments: { orderBy: { dueDate: "asc" } } },
     });
 
     return loan;

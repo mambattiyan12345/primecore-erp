@@ -24,6 +24,7 @@ export async function GET() {
         include: {
           productionOrder: { select: { orderNumber: true } },
           workCenter: { select: { code: true, name: true } },
+          timeLogs: { orderBy: { loggedAt: "desc" } },
         },
         orderBy: { createdAt: "desc" },
         take: 40,

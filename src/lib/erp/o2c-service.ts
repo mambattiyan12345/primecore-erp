@@ -522,3 +522,177 @@ export async function recordCustomerPayment(params: {
     return payment;
   }, { maxWait: 10000, timeout: 30000 });
 }
+
+export async function createDeliveryChallan(params: {
+  organizationId: string;
+  customerId: string;
+  salesOrderId?: string;
+  dispatchDate: string;
+  vehicleNumber?: string;
+  lines: Array<{ itemCode?: string | null; description: string; quantity: string }>;
+  actorId: string;
+}) {
+  return prisma.$transaction(async (tx) => {
+    const challanNumber = await generateDocumentNumber(params.organizationId, "DELIVERY_CHALLAN", "DC", tx);
+    const challan = await tx.deliveryChallan.create({
+      data: {
+        organizationId: params.organizationId,
+        challanNumber,
+        salesOrderId: params.salesOrderId ?? null,
+        customerId: params.customerId,
+        dispatchDate: new Date(params.dispatchDate),
+        vehicleNumber: params.vehicleNumber ?? null,
+        status: "CONFIRMED",
+        lines: {
+          create: params.lines.map((l) => ({
+            itemCode: l.itemCode ?? null,
+            description: l.description,
+            quantity: toDbDecimal(l.quantity),
+          })),
+        },
+      },
+      include: { customer: true, lines: true },
+    });
+
+    await recordEditLog(
+      {
+        organizationId: params.organizationId,
+        entityType: "DeliveryChallan",
+        entityId: challan.id,
+        action: "CREATE",
+        nextJson: challan,
+        reason: `Created Delivery Challan ${challanNumber}`,
+        actorId: params.actorId,
+      },
+      tx
+    );
+    return challan;
+  });
+}
+
+export async function createCreditNote(params: {
+  organizationId: string;
+  customerId: string;
+  salesInvoiceId?: string;
+  noteDate: string;
+  currencyCode: string;
+  exchangeRate: string;
+  reason?: string;
+  receivableAccountId: string;
+  revenueAccountId: string;
+  outputTaxAccountId: string;
+  lines: CommercialLineInput[];
+  actorId: string;
+}) {
+  return prisma.$transaction(async (tx) => {
+    const org = await tx.organization.findUniqueOrThrow({
+      where: { id: params.organizationId },
+      select: { activeTaxRegime: true },
+    });
+    const customer = await tx.party.findFirstOrThrow({
+      where: { id: params.customerId, organizationId: params.organizationId },
+    });
+
+    const totals = computeDocumentTotals(params.lines);
+    const snapshot = buildTaxSnapshot({
+      regime: org.activeTaxRegime,
+      taxableAmount: totals.subtotal.toFixed(2),
+      taxRatePercent: totals.effectiveRate,
+    });
+
+    const creditNoteNumber = await generateDocumentNumber(params.organizationId, "CREDIT_NOTE", "CN", tx);
+    const voucherLines: Array<{
+      accountId: string;
+      partyRef: string;
+      debitAmount: string;
+      creditAmount: string;
+      narration: string;
+    }> = [
+      {
+        accountId: params.revenueAccountId,
+        partyRef: customer.id,
+        debitAmount: toDbDecimal(totals.subtotal),
+        creditAmount: "0.0000",
+        narration: `Sales Return / Credit Note ${creditNoteNumber}`,
+      },
+      {
+        accountId: customer.receivableAccountId ?? params.receivableAccountId,
+        partyRef: customer.id,
+        debitAmount: "0.0000",
+        creditAmount: toDbDecimal(totals.grandTotal),
+        narration: `Credit Note ${creditNoteNumber} - ${customer.name}`,
+      },
+    ];
+    if (totals.taxTotal.gt(0)) {
+      voucherLines.push({
+        accountId: params.outputTaxAccountId,
+        partyRef: customer.id,
+        debitAmount: toDbDecimal(totals.taxTotal),
+        creditAmount: "0.0000",
+        narration: `Reverse Output Tax on ${creditNoteNumber}`,
+      });
+    }
+
+    const { voucher } = await createAndPostVoucher(
+      {
+        organizationId: params.organizationId,
+        voucherType: "CREDIT_NOTE",
+        postingDate: params.noteDate,
+        referenceNumber: creditNoteNumber,
+        currencyCode: params.currencyCode,
+        exchangeRate: params.exchangeRate,
+        narration: `Credit Note ${creditNoteNumber} (${customer.name})${params.reason ? ` — ${params.reason}` : ""}`,
+        postImmediately: true,
+        sourceEntityType: "CreditNote",
+        taxSnapshotJson: snapshot,
+        lines: voucherLines,
+      },
+      params.actorId,
+      tx
+    );
+
+    const creditNote = await tx.creditNote.create({
+      data: {
+        organizationId: params.organizationId,
+        creditNoteNumber,
+        salesInvoiceId: params.salesInvoiceId ?? null,
+        customerId: customer.id,
+        noteDate: new Date(params.noteDate),
+        subtotal: toDbDecimal(totals.subtotal),
+        taxTotal: toDbDecimal(totals.taxTotal),
+        grandTotal: toDbDecimal(totals.grandTotal),
+        reason: params.reason ?? null,
+        status: "POSTED",
+        taxSnapshotJson: snapshot as unknown as Prisma.InputJsonValue,
+        voucherId: voucher.id,
+        lines: {
+          create: totals.computed.map((l) => ({
+            description: l.description,
+            quantity: l.quantity,
+            unitPrice: l.unitPrice,
+            lineTotal: l.lineTotal,
+          })),
+        },
+      },
+      include: { customer: true, lines: true, voucher: { select: { voucherNumber: true } } },
+    });
+
+    if (params.salesInvoiceId) {
+      const inv = await tx.salesInvoice.findUnique({ where: { id: params.salesInvoiceId } });
+      if (inv) {
+        const nextPaid = roundMoney(d(inv.amountPaid.toString()).plus(totals.grandTotal), 2);
+        const nextBal = roundMoney(d(inv.grandTotal.toString()).minus(nextPaid), 2);
+        await tx.salesInvoice.update({
+          where: { id: inv.id },
+          data: {
+            amountPaid: toDbDecimal(nextPaid),
+            balanceDue: toDbDecimal(nextBal.lt(0) ? 0 : nextBal),
+            status: nextBal.lte(0) ? "PAID" : "PARTIAL",
+          },
+        });
+      }
+    }
+
+    return creditNote;
+  });
+}

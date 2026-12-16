@@ -106,36 +106,90 @@ export async function verifyAndRecordRestoreCheck(params: {
   );
 
   if (params.applyRestore) {
-    // Upsert Parties and LedgerAccounts safely without wiping current session/users
+    // Upsert master collections cleanly inside a transaction without wiping current session/users
     const data = parsed.data as {
+      costCentres?: Array<{ code: string; name: string }>;
       parties?: Array<{
-        id: string;
         code: string;
         name: string;
         partyType: "CUSTOMER" | "VENDOR" | "BOTH";
-        currencyCode: string;
+        currencyCode?: string;
         taxId?: string | null;
       }>;
+      items?: Array<{
+        sku: string;
+        name: string;
+        itemType?: "FINISHED_GOOD" | "RAW_MATERIAL" | "SUB_ASSEMBLY" | "CONSUMABLE" | "SERVICE";
+        standardCost?: string;
+        sellingPrice?: string;
+      }>;
+      godowns?: Array<{ code: string; name: string }>;
     };
-    for (const p of data.parties ?? []) {
-      await prisma.party.upsert({
-        where: {
-          organizationId_code: { organizationId: params.organizationId, code: p.code },
-        },
-        create: {
-          organizationId: params.organizationId,
-          code: p.code,
-          name: p.name,
-          partyType: p.partyType,
-          currencyCode: p.currencyCode ?? "INR",
-          taxId: p.taxId ?? null,
-        },
-        update: {
-          name: p.name,
-          taxId: p.taxId ?? null,
-        },
-      });
-    }
+    await prisma.$transaction(async (tx) => {
+      if (data.costCentres && data.costCentres.length > 0) {
+        const cat = await tx.costCentreCategory.upsert({
+          where: { organizationId_name: { organizationId: params.organizationId, name: "Restored" } },
+          create: { organizationId: params.organizationId, name: "Restored" },
+          update: {},
+        });
+        for (const cc of data.costCentres) {
+          await tx.costCentre.upsert({
+            where: { organizationId_code: { organizationId: params.organizationId, code: cc.code } },
+            create: { organizationId: params.organizationId, categoryId: cat.id, code: cc.code, name: cc.name },
+            update: { name: cc.name },
+          });
+        }
+      }
+
+      for (const p of data.parties ?? []) {
+        await tx.party.upsert({
+          where: {
+            organizationId_code: { organizationId: params.organizationId, code: p.code },
+          },
+          create: {
+            organizationId: params.organizationId,
+            code: p.code,
+            name: p.name,
+            partyType: p.partyType,
+            currencyCode: p.currencyCode ?? "INR",
+            taxId: p.taxId ?? null,
+          },
+          update: {
+            name: p.name,
+            taxId: p.taxId ?? null,
+          },
+        });
+      }
+
+      for (const g of data.godowns ?? []) {
+        await tx.godown.upsert({
+          where: { organizationId_code: { organizationId: params.organizationId, code: g.code } },
+          create: { organizationId: params.organizationId, code: g.code, name: g.name },
+          update: { name: g.name },
+        });
+      }
+
+      if (data.items && data.items.length > 0) {
+        const uom = await tx.unitOfMeasure.upsert({
+          where: { organizationId_code: { organizationId: params.organizationId, code: "PCS" } },
+          create: { organizationId: params.organizationId, code: "PCS", name: "Pieces" },
+          update: {},
+        });
+        for (const it of data.items) {
+          await tx.item.upsert({
+            where: { organizationId_sku: { organizationId: params.organizationId, sku: it.sku } },
+            create: {
+              organizationId: params.organizationId,
+              sku: it.sku,
+              name: it.name,
+              itemType: it.itemType ?? "FINISHED_GOOD",
+              uomId: uom.id,
+            },
+            update: { name: it.name },
+          });
+        }
+      }
+    });
   }
 
   const job = await prisma.backupJob.create({

@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { ChevronDown, ChevronRight, HelpCircle, Printer, Search, Share2 } from "lucide-react";
+import { Calculator, ChevronDown, ChevronRight, HelpCircle, Printer, Search, Share2 } from "lucide-react";
 import { useErp } from "@/components/layout/ErpContext";
 import { PHASE1_NAV_ITEMS } from "@/components/layout/TopBar";
 import {
@@ -16,7 +16,7 @@ import { Input, Select } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 
 const POWER_SHORTCUTS = [
-  { key: "F3", label: "Company", href: "/settings/locking-audit" },
+  { key: "F3", label: "Company", href: "#company-modal" },
   { key: "F4", label: "Contra", href: "/accounting/vouchers/new?type=CONTRA" },
   { key: "F5", label: "Payment", href: "/accounting/vouchers/new?type=PAYMENT" },
   { key: "F6", label: "Receipt", href: "/accounting/vouchers/new?type=RECEIPT" },
@@ -41,6 +41,66 @@ interface SearchHit {
   badge: string;
 }
 
+interface CompanyEntry {
+  organizationId: string;
+  name: string;
+  baseCurrencyCode: string;
+  activeTaxRegime: string;
+  role: string;
+  isCurrent: boolean;
+}
+
+function safeEvaluateCalc(expr: string): string {
+  const cleaned = expr.replace(/[^0-9+\-*/().\s]/g, "").trim();
+  if (!cleaned) return "0";
+  let pos = 0;
+  const parseExpr = (): number => {
+    let val = parseTerm();
+    while (pos < cleaned.length) {
+      while (cleaned[pos] === " ") pos++;
+      const ch = cleaned[pos];
+      if (ch === "+" || ch === "-") {
+        pos++;
+        const rhs = parseTerm();
+        val = ch === "+" ? val + rhs : val - rhs;
+      } else break;
+    }
+    return val;
+  };
+  const parseTerm = (): number => {
+    let val = parseFactor();
+    while (pos < cleaned.length) {
+      while (cleaned[pos] === " ") pos++;
+      const ch = cleaned[pos];
+      if (ch === "*" || ch === "/") {
+        pos++;
+        const rhs = parseFactor();
+        val = ch === "*" ? val * rhs : rhs === 0 ? NaN : val / rhs;
+      } else break;
+    }
+    return val;
+  };
+  const parseFactor = (): number => {
+    while (cleaned[pos] === " ") pos++;
+    if (cleaned[pos] === "(") {
+      pos++;
+      const inner = parseExpr();
+      if (cleaned[pos] === ")") pos++;
+      return inner;
+    }
+    if (cleaned[pos] === "-") {
+      pos++;
+      return -parseFactor();
+    }
+    const start = pos;
+    while (pos < cleaned.length && /[0-9.]/.test(cleaned[pos])) pos++;
+    const num = Number(cleaned.slice(start, pos));
+    return Number.isFinite(num) ? num : NaN;
+  };
+  const res = parseExpr();
+  return Number.isFinite(res) ? Number(res.toFixed(4)).toString() : "Invalid expression";
+}
+
 export function PowerCommandBar() {
   const {
     uxMode,
@@ -52,6 +112,10 @@ export function PowerCommandBar() {
     setAltCOpen,
     helpOpen,
     setHelpOpen,
+    calcOpen,
+    setCalcOpen,
+    companyModalOpen,
+    setCompanyModalOpen,
   } = useErp();
 
   const [query, setQuery] = useState("");
@@ -66,10 +130,22 @@ export function PowerCommandBar() {
   const [findLoading, setFindLoading] = useState(false);
   const [shareToast, setShareToast] = useState<string | null>(null);
 
-  const [masterKind, setMasterKind] = useState<"PARTY" | "LEDGER">("PARTY");
+  const [calcExpr, setCalcExpr] = useState("");
+  const [calcHistory, setCalcHistory] = useState<Array<{ expr: string; ans: string }>>([]);
+
+  const [companies, setCompanies] = useState<CompanyEntry[]>([]);
+  const [newCompName, setNewCompName] = useState("");
+  const [newCompCurrency, setNewCompCurrency] = useState("INR");
+  const [newCompRegime, setNewCompRegime] = useState("INDIA_GST");
+  const [compStatus, setCompStatus] = useState<string | null>(null);
+
+  const [masterKind, setMasterKind] = useState<
+    "PARTY" | "LEDGER" | "ITEM" | "GODOWN" | "UOM" | "COST_CENTRE"
+  >("PARTY");
   const [mCode, setMCode] = useState("");
   const [mName, setMName] = useState("");
   const [mPartyType, setMPartyType] = useState<"CUSTOMER" | "VENDOR">("CUSTOMER");
+  const [mPrice, setMPrice] = useState("100");
   const [mStatus, setMStatus] = useState<string | null>(null);
   const router = useRouter();
 
@@ -87,6 +163,14 @@ export function PowerCommandBar() {
     window.addEventListener("primecore:saved-views-updated", loadCustomViews);
     return () => window.removeEventListener("primecore:saved-views-updated", loadCustomViews);
   }, [loadCustomViews]);
+
+  useEffect(() => {
+    if (!companyModalOpen) return;
+    fetch("/api/organization/companies")
+      .then((r) => r.json())
+      .then((d) => setCompanies(d.companies ?? []))
+      .catch(() => null);
+  }, [companyModalOpen]);
 
   const handleShare = useCallback(async () => {
     try {
@@ -117,9 +201,19 @@ export function PowerCommandBar() {
         setAltCOpen((prev) => !prev);
         return;
       }
+      if (e.ctrlKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        setCalcOpen((prev) => !prev);
+        return;
+      }
       if (e.key === "F1") {
         e.preventDefault();
         setHelpOpen((prev) => !prev);
+        return;
+      }
+      if (e.altKey && e.key === "F3") {
+        e.preventDefault();
+        setCompanyModalOpen((prev) => !prev);
         return;
       }
       if (e.altKey && e.key.toLowerCase() === "k") {
@@ -157,9 +251,29 @@ export function PowerCommandBar() {
         window.print();
         return;
       }
+      if (e.altKey && e.key === "F5") {
+        e.preventDefault();
+        router.push("/accounting/vouchers/new?type=DEBIT_NOTE");
+        return;
+      }
+      if (e.altKey && e.key === "F6") {
+        e.preventDefault();
+        router.push("/accounting/vouchers/new?type=CREDIT_NOTE");
+        return;
+      }
       if (e.altKey && e.key === "F7") {
         e.preventDefault();
         router.push("/manufacturing/production-orders");
+        return;
+      }
+      if (e.ctrlKey && e.key === "F8") {
+        e.preventDefault();
+        router.push("/sales/invoices");
+        return;
+      }
+      if (e.ctrlKey && e.key === "F9") {
+        e.preventDefault();
+        router.push("/purchases/bills");
         return;
       }
       if (e.altKey && e.key === "F2") {
@@ -177,6 +291,8 @@ export function PowerCommandBar() {
         if (findOpen) setFindOpen(false);
         if (altCOpen) setAltCOpen(false);
         if (helpOpen) setHelpOpen(false);
+        if (calcOpen) setCalcOpen(false);
+        if (companyModalOpen) setCompanyModalOpen(false);
         return;
       }
 
@@ -189,14 +305,34 @@ export function PowerCommandBar() {
           const match = POWER_SHORTCUTS.find((s) => s.key === e.key && !e.altKey && !e.ctrlKey);
           if (match) {
             e.preventDefault();
-            router.push(match.href);
+            if (match.href === "#company-modal") {
+              setCompanyModalOpen(true);
+            } else {
+              router.push(match.href);
+            }
           }
         }
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [uxMode, goToOpen, findOpen, altCOpen, helpOpen, setGoToOpen, setFindOpen, setAltCOpen, setHelpOpen, router, handleShare]);
+  }, [
+    uxMode,
+    goToOpen,
+    findOpen,
+    altCOpen,
+    helpOpen,
+    calcOpen,
+    companyModalOpen,
+    setGoToOpen,
+    setFindOpen,
+    setAltCOpen,
+    setHelpOpen,
+    setCalcOpen,
+    setCompanyModalOpen,
+    router,
+    handleShare,
+  ]);
 
   useEffect(() => {
     if (!findOpen) return;
@@ -235,7 +371,7 @@ export function PowerCommandBar() {
         const d = await res.json();
         setMStatus(d.error ?? "Failed");
       }
-    } else {
+    } else if (masterKind === "LEDGER") {
       const accRes = await fetch("/api/accounting/accounts");
       const accData = await accRes.json();
       const firstGroupId = accData.groups?.[0]?.id;
@@ -252,6 +388,125 @@ export function PowerCommandBar() {
         const d = await res.json();
         setMStatus(d.error ?? "Failed");
       }
+    } else if (masterKind === "UOM") {
+      const res = await fetch("/api/wms/items", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "UOM", code: mCode, name: mName }),
+      });
+      const d = await res.json();
+      setMStatus(res.ok ? "Unit of Measure created inline." : d.error ?? "Failed");
+      if (res.ok) {
+        setMCode("");
+        setMName("");
+      }
+    } else if (masterKind === "GODOWN") {
+      const res = await fetch("/api/wms/godowns", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "GODOWN", code: mCode, name: mName }),
+      });
+      const d = await res.json();
+      setMStatus(res.ok ? "Godown created inline." : d.error ?? "Failed");
+      if (res.ok) {
+        setMCode("");
+        setMName("");
+      }
+    } else if (masterKind === "COST_CENTRE") {
+      const ccRes = await fetch("/api/accounting/cost-centres");
+      const ccData = await ccRes.json();
+      let categoryId = ccData.categories?.[0]?.id;
+      if (!categoryId) {
+        const catRes = await fetch("/api/accounting/cost-centres", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind: "CATEGORY", name: "Primary Cost Category" }),
+        });
+        const catData = await catRes.json();
+        categoryId = catData.category?.id;
+      }
+      const res = await fetch("/api/accounting/cost-centres", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "CENTRE", code: mCode, name: mName, categoryId }),
+      });
+      const d = await res.json();
+      setMStatus(res.ok ? "Cost Centre created inline." : d.error ?? "Failed");
+      if (res.ok) {
+        setMCode("");
+        setMName("");
+      }
+    } else if (masterKind === "ITEM") {
+      const itemRes = await fetch("/api/wms/items");
+      const itemData = await itemRes.json();
+      let uomId = itemData.uoms?.[0]?.id;
+      if (!uomId) {
+        const uRes = await fetch("/api/wms/items", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind: "UOM", code: "PCS", name: "Pieces" }),
+        });
+        const uData = await uRes.json();
+        uomId = uData.uom?.id;
+      }
+      const res = await fetch("/api/wms/items", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "ITEM",
+          sku: mCode,
+          name: mName,
+          uomId,
+          standardCost: mPrice,
+          sellingPrice: mPrice,
+        }),
+      });
+      const d = await res.json();
+      setMStatus(res.ok ? "Stock Item created inline." : d.error ?? "Failed");
+      if (res.ok) {
+        setMCode("");
+        setMName("");
+      }
+    }
+  }
+
+  async function handleSwitchCompany(orgId: string) {
+    setCompStatus(null);
+    const res = await fetch("/api/organization/companies", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "SWITCH", organizationId: orgId }),
+    });
+    if (res.ok) {
+      setCompanyModalOpen(false);
+      window.location.reload();
+    } else {
+      const d = await res.json();
+      setCompStatus(d.error ?? "Switch failed");
+    }
+  }
+
+  async function handleCreateCompany(e: React.FormEvent) {
+    e.preventDefault();
+    setCompStatus(null);
+    const res = await fetch("/api/organization/companies", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "CREATE",
+        name: newCompName,
+        baseCurrencyCode: newCompCurrency,
+        activeTaxRegime: newCompRegime,
+        switchImmediately: true,
+      }),
+    });
+    const d = await res.json();
+    if (res.ok) {
+      setNewCompName("");
+      setCompanyModalOpen(false);
+      window.location.reload();
+    } else {
+      setCompStatus(d.error ?? "Failed to create company");
     }
   }
 
@@ -328,12 +583,16 @@ export function PowerCommandBar() {
 
       {uxMode === "POWER" && (
         <div className="no-print border-b bg-[#0b4f6c] text-xs text-white">
-          {/* Top Utility Command Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/15 px-4 py-1">
             <div className="flex flex-wrap items-center gap-1.5">
-              <Link href="/settings/locking-audit" className="rounded px-2 py-0.5 hover:bg-white/15" title="Alt+K">
+              <button
+                type="button"
+                onClick={() => setCompanyModalOpen(true)}
+                className="rounded px-2 py-0.5 hover:bg-white/15"
+                title="Alt+F3 / F3: Switch or Create Company"
+              >
                 <span className="font-mono font-bold text-amber-200 underline">K</span>: Company
-              </Link>
+              </button>
               <Link href="/settings/backup" className="rounded px-2 py-0.5 hover:bg-white/15" title="Alt+Y">
                 <span className="font-mono font-bold text-amber-200 underline">Y</span>: Data
               </Link>
@@ -386,6 +645,15 @@ export function PowerCommandBar() {
               </button>
               <button
                 type="button"
+                onClick={() => setCalcOpen((p) => !p)}
+                className="flex items-center gap-1 rounded px-2 py-0.5 hover:bg-white/15"
+                title="Ctrl+N: Calculator"
+              >
+                <Calculator className="h-3 w-3 text-amber-200" />
+                <span>Ctrl+N</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setHelpOpen(true)}
                 className="flex items-center gap-1 rounded px-2 py-0.5 hover:bg-white/15"
                 title="F1"
@@ -396,20 +664,37 @@ export function PowerCommandBar() {
             </div>
           </div>
 
-          {/* Function Key Voucher Strip */}
           <div className="flex items-center justify-between px-4 py-1.5">
             <div className="flex items-center gap-2 overflow-x-auto">
               <span className="font-semibold tracking-wide text-amber-300">GATEWAY</span>
-              {POWER_SHORTCUTS.map((sc) => (
-                <Link
-                  key={sc.key}
-                  href={sc.href}
-                  className="flex items-center gap-1 rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
-                >
-                  <span className="font-mono font-bold text-amber-200">{sc.key}</span>
-                  <span>{sc.label}</span>
-                </Link>
-              ))}
+              {POWER_SHORTCUTS.map((sc) =>
+                sc.href === "#company-modal" ? (
+                  <button
+                    key={sc.key}
+                    type="button"
+                    onClick={() => setCompanyModalOpen(true)}
+                    className="flex items-center gap-1 rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
+                  >
+                    <span className="font-mono font-bold text-amber-200">{sc.key}</span>
+                    <span>{sc.label}</span>
+                  </button>
+                ) : (
+                  <Link
+                    key={sc.key}
+                    href={sc.href}
+                    className="flex items-center gap-1 rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
+                  >
+                    <span className="font-mono font-bold text-amber-200">{sc.key}</span>
+                    <span>{sc.label}</span>
+                  </Link>
+                )
+              )}
+              <Link href="/accounting/vouchers/new?type=CREDIT_NOTE" className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20">
+                <span className="font-mono font-bold text-amber-200">Alt+F6</span> CN
+              </Link>
+              <Link href="/accounting/vouchers/new?type=DEBIT_NOTE" className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20">
+                <span className="font-mono font-bold text-amber-200">Alt+F5</span> DN
+              </Link>
               <Link href="/manufacturing/production-orders" className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20">
                 <span className="font-mono font-bold text-amber-200">Alt+F7</span> Mfg
               </Link>
@@ -418,7 +703,7 @@ export function PowerCommandBar() {
               </Link>
             </div>
             <span className="hidden font-mono text-[11px] text-amber-100 xl:inline">
-              Alt+G: Go To | Alt+F: Find | Alt+C: Create Master
+              Alt+G: Go To | Alt+F: Find | Alt+C: Master | Ctrl+N: Calc
             </span>
           </div>
         </div>
@@ -455,7 +740,6 @@ export function PowerCommandBar() {
                 }}
               />
 
-              {/* Quick Actions & Report Toggles matching List of Reports header */}
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex flex-wrap items-center gap-1.5">
                   {GO_TO_QUICK_ACTIONS.map((act) =>
@@ -521,7 +805,6 @@ export function PowerCommandBar() {
             </div>
 
             <div className="max-h-[68vh] overflow-y-auto divide-y text-xs">
-              {/* Saved Views */}
               {filteredSavedViews.length > 0 && (
                 <div className="p-2">
                   <div className="px-2 py-1 text-[11px] font-bold text-foreground">Saved Views</div>
@@ -542,7 +825,6 @@ export function PowerCommandBar() {
                 </div>
               )}
 
-              {/* Common Reports */}
               {filteredCommon.length > 0 && (
                 <div className="p-2">
                   <div className="px-2 py-1 text-[11px] font-bold text-foreground">Common Reports</div>
@@ -562,7 +844,6 @@ export function PowerCommandBar() {
                 </div>
               )}
 
-              {/* 20 Report Categories */}
               <div className="p-2">
                 <div className="px-2 py-1 text-[11px] font-bold text-foreground">
                   Report Categories ({filteredCategories.length})
@@ -612,7 +893,6 @@ export function PowerCommandBar() {
                 </div>
               </div>
 
-              {/* Matching Workspace Modules when typing */}
               {filteredModules.length > 0 && (
                 <div className="p-2">
                   <div className="px-2 py-1 text-[11px] font-bold text-foreground">
@@ -638,7 +918,7 @@ export function PowerCommandBar() {
         </div>
       )}
 
-      {/* Global Find (Alt+F) across Masters and Transactions */}
+      {/* Global Find (Alt+F) */}
       {findOpen && (
         <div
           className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-14 p-4"
@@ -700,7 +980,80 @@ export function PowerCommandBar() {
         </div>
       )}
 
-      {/* Alt+C Inline Master Creation */}
+      {/* Multi-Company Switcher & Creator Modal (F3 / Alt+F3) */}
+      {companyModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={() => setCompanyModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-lg border bg-card p-4 shadow-xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b pb-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-primary">
+                F3 / Alt+F3 — Select or Create Company
+              </span>
+              <button type="button" onClick={() => setCompanyModalOpen(false)} className="text-xs text-muted-foreground">
+                Esc
+              </button>
+            </div>
+            <div className="space-y-1.5 text-xs">
+              <div className="font-semibold">Your Companies</div>
+              {companies.map((c) => (
+                <div key={c.organizationId} className="flex items-center justify-between rounded border px-3 py-2">
+                  <div>
+                    <div className="font-semibold">{c.name}</div>
+                    <div className="text-[11px] text-muted-foreground">
+                      {c.baseCurrencyCode} • {c.activeTaxRegime} • Role: {c.role}
+                    </div>
+                  </div>
+                  {c.isCurrent ? (
+                    <span className="rounded bg-primary/15 px-2 py-0.5 text-[10px] font-semibold text-primary">
+                      ACTIVE
+                    </span>
+                  ) : (
+                    <Button size="sm" variant="outline" onClick={() => handleSwitchCompany(c.organizationId)}>
+                      Switch
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+            <form onSubmit={handleCreateCompany} className="space-y-2 border-t pt-3">
+              <div className="text-xs font-semibold">Create New Company</div>
+              <Input
+                required
+                placeholder="Company Name (e.g. Zenith Exports Pvt. Ltd.)"
+                value={newCompName}
+                onChange={(e) => setNewCompName(e.target.value)}
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <Select value={newCompCurrency} onChange={(e) => setNewCompCurrency(e.target.value)}>
+                  <option value="INR">INR (₹)</option>
+                  <option value="USD">USD ($)</option>
+                  <option value="GBP">GBP (£)</option>
+                  <option value="EUR">EUR (€)</option>
+                  <option value="AED">AED</option>
+                  <option value="SAR">SAR</option>
+                </Select>
+                <Select value={newCompRegime} onChange={(e) => setNewCompRegime(e.target.value)}>
+                  <option value="INDIA_GST">India GST + TDS</option>
+                  <option value="US_SALES_TAX">US Sales Tax</option>
+                  <option value="UK_EU_VAT">UK / EU VAT</option>
+                  <option value="GLOBAL_CUSTOM">Global / Custom</option>
+                </Select>
+              </div>
+              {compStatus && <div className="text-xs text-destructive">{compStatus}</div>}
+              <Button type="submit" className="w-full" size="sm">
+                Create Company & Switch
+              </Button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Alt+C Expanded Inline Master Creation */}
       {altCOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
@@ -719,9 +1072,16 @@ export function PowerCommandBar() {
               </button>
             </div>
             <form onSubmit={handleInlineMasterCreate} className="space-y-3">
-              <Select value={masterKind} onChange={(e) => setMasterKind(e.target.value as "PARTY" | "LEDGER")}>
+              <Select
+                value={masterKind}
+                onChange={(e) => setMasterKind(e.target.value as typeof masterKind)}
+              >
                 <option value="PARTY">Customer / Vendor Party</option>
                 <option value="LEDGER">Ledger Account</option>
+                <option value="ITEM">Stock Item (SKU)</option>
+                <option value="GODOWN">Godown / Warehouse</option>
+                <option value="UOM">Unit of Measure (UoM)</option>
+                <option value="COST_CENTRE">Cost Centre</option>
               </Select>
               {masterKind === "PARTY" && (
                 <Select value={mPartyType} onChange={(e) => setMPartyType(e.target.value as "CUSTOMER" | "VENDOR")}>
@@ -729,13 +1089,63 @@ export function PowerCommandBar() {
                   <option value="VENDOR">Vendor</option>
                 </Select>
               )}
-              <Input required placeholder="Code (e.g. CUST-99 or 6400)" value={mCode} onChange={(e) => setMCode(e.target.value)} />
+              <Input
+                required
+                placeholder={masterKind === "ITEM" ? "SKU (e.g. FG-009)" : "Code (e.g. CUST-99 or 6400)"}
+                value={mCode}
+                onChange={(e) => setMCode(e.target.value)}
+              />
               <Input required placeholder="Name" value={mName} onChange={(e) => setMName(e.target.value)} />
+              {masterKind === "ITEM" && (
+                <Input placeholder="Standard Price" value={mPrice} onChange={(e) => setMPrice(e.target.value)} />
+              )}
               {mStatus && <div className="text-xs text-primary">{mStatus}</div>}
               <Button type="submit" className="w-full">
                 Create Master (Preserve Form)
               </Button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Ctrl+N Inline Calculator Panel */}
+      {calcOpen && (
+        <div className="no-print fixed bottom-0 left-0 right-0 z-40 border-t bg-card px-4 py-2.5 shadow-2xl">
+          <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 font-semibold text-primary">
+              <Calculator className="h-4 w-4" />
+              <span>Calculator (Ctrl+N)</span>
+            </div>
+            <form
+              className="flex flex-1 items-center gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!calcExpr.trim()) return;
+                const ans = safeEvaluateCalc(calcExpr);
+                setCalcHistory((prev) => [{ expr: calcExpr, ans }, ...prev].slice(0, 5));
+              }}
+            >
+              <Input
+                autoFocus
+                placeholder="Type math e.g. (12500 * 1.18) - 500 and press Enter"
+                value={calcExpr}
+                onChange={(e) => setCalcExpr(e.target.value)}
+                className="h-8 font-mono text-xs"
+              />
+              <Button type="submit" size="sm">
+                =
+              </Button>
+              <Button type="button" size="sm" variant="ghost" onClick={() => setCalcOpen(false)}>
+                Close
+              </Button>
+            </form>
+            <div className="flex flex-wrap gap-2 font-mono text-[11px]">
+              {calcHistory.map((h, i) => (
+                <span key={i} className="rounded bg-muted px-2 py-0.5">
+                  {h.expr} = <strong>{h.ans}</strong>
+                </span>
+              ))}
+            </div>
           </div>
         </div>
       )}
@@ -762,13 +1172,13 @@ export function PowerCommandBar() {
               <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+G / Cmd+K</kbd> Go To Reports</div>
               <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+F</kbd> Find Masters & Txns</div>
               <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+C</kbd> Inline Create Master</div>
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">F3</kbd> Company & Locks</div>
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">F3 / Alt+F3</kbd> Switch/Create Co.</div>
               <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">F4 / F5 / F6 / F7</kbd> Contra/Pay/Rcpt/Jrnl</div>
               <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">F8 / F9 / F10</kbd> Sales / Purchase / POS</div>
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+F7</kbd> Manufacturing</div>
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Ctrl+F4</kbd> Payroll Run</div>
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+K / Y / Z</kbd> Company / Data / Forex</div>
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+O / E / M / P</kbd> Import/Export/Share/Print</div>
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+F5 / Alt+F6</kbd> Debit / Credit Note</div>
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Ctrl+F8 / Ctrl+F9</kbd> Orders (SO / PO)</div>
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+F7 / Ctrl+F4</kbd> Mfg / Payroll Run</div>
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Ctrl+N / Ctrl+A</kbd> Calc / Accept Form</div>
             </div>
           </div>
         </div>

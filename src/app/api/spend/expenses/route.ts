@@ -4,11 +4,12 @@ import { prisma } from "@/lib/db";
 import { AuthError, requireSession } from "@/lib/auth/session";
 import { d, toDbDecimal } from "@/lib/decimal";
 import { submitExpenseClaim } from "@/lib/erp/spend-service";
+import { generateDocumentNumber } from "@/lib/erp/numbering";
 
 export async function GET() {
   try {
     const session = await requireSession("accounting:read");
-    const [categories, claims, cards] = await Promise.all([
+    const [categories, claims, cards, trips] = await Promise.all([
       prisma.expenseCategory.findMany({
         where: { organizationId: session.organizationId },
         include: { account: { select: { code: true, name: true } } },
@@ -28,9 +29,14 @@ export async function GET() {
         where: { organizationId: session.organizationId },
         include: { transactions: { orderBy: { txnDate: "desc" }, take: 20 } },
       }),
+      prisma.travelTrip.findMany({
+        where: { organizationId: session.organizationId },
+        orderBy: { startDate: "desc" },
+        take: 30,
+      }),
     ]);
 
-    return NextResponse.json({ categories, claims, cards });
+    return NextResponse.json({ categories, claims, cards, trips });
   } catch (error) {
     if (error instanceof AuthError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
@@ -112,6 +118,53 @@ export async function POST(req: Request) {
         },
       });
       return NextResponse.json({ card }, { status: 201 });
+    }
+
+    if (body.kind === "CARD_TXN") {
+      const schema = z.object({
+        cardId: z.string().min(1),
+        txnDate: z.string().min(1),
+        merchant: z.string().min(1),
+        amount: z.string().refine((v) => d(v).gt(0)),
+        currencyCode: z.string().default("INR"),
+      });
+      const input = schema.parse(body);
+      const txn = await prisma.corporateCardTransaction.create({
+        data: {
+          cardId: input.cardId,
+          txnDate: new Date(input.txnDate),
+          merchant: input.merchant,
+          amount: toDbDecimal(input.amount),
+          currencyCode: input.currencyCode,
+        },
+      });
+      return NextResponse.json({ transaction: txn }, { status: 201 });
+    }
+
+    if (body.kind === "TRIP") {
+      const schema = z.object({
+        employeeName: z.string().min(2),
+        destination: z.string().min(2),
+        startDate: z.string().min(1),
+        endDate: z.string().min(1),
+        estimatedBudget: z.string().refine((v) => d(v).gte(0)),
+      });
+      const input = schema.parse(body);
+      const tripNumber = await prisma.$transaction((tx) =>
+        generateDocumentNumber(session.organizationId, "TRAVEL_TRIP", "TRP", tx)
+      );
+      const trip = await prisma.travelTrip.create({
+        data: {
+          organizationId: session.organizationId,
+          tripNumber,
+          employeeName: input.employeeName,
+          destination: input.destination,
+          startDate: new Date(input.startDate),
+          endDate: new Date(input.endDate),
+          estimatedBudget: toDbDecimal(input.estimatedBudget),
+        },
+      });
+      return NextResponse.json({ trip }, { status: 201 });
     }
 
     return NextResponse.json({ error: "Unsupported spend operation" }, { status: 400 });

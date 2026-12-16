@@ -17,35 +17,52 @@ interface AccountOption {
   id: string;
   code: string;
   name: string;
-  isBankOrCash: boolean;
 }
 
-interface SalesInvoiceRow {
+interface DocLine {
+  itemCode?: string | null;
+  description: string;
+  hsnSacCode?: string | null;
+  quantity: string;
+  unitPrice: string;
+  taxRatePct: string;
+}
+
+interface SalesDocRow {
   id: string;
-  invoiceNumber: string;
-  invoiceDate: string;
-  grandTotal: string;
-  balanceDue: string;
+  quoteNumber?: string;
+  orderNumber?: string;
+  challanNumber?: string;
+  invoiceNumber?: string;
+  creditNoteNumber?: string;
+  receiptNumber?: string;
+  customerId?: string;
+  grandTotal?: string;
+  balanceDue?: string;
+  amountReceived?: string;
   status: string;
-  taxRegime: string;
-  customer: { name: string };
-  voucher: { voucherNumber: string } | null;
+  customer: { id: string; name: string };
+  voucher?: { voucherNumber: string } | null;
+  lines?: DocLine[];
 }
 
 export default function O2cInvoicesPage() {
   const { activeTaxRegime, organization } = useErp();
   const [customers, setCustomers] = useState<PartyOption[]>([]);
   const [accounts, setAccounts] = useState<AccountOption[]>([]);
-  const [invoices, setInvoices] = useState<SalesInvoiceRow[]>([]);
-  const [quotesCount, setQuotesCount] = useState(0);
-  const [ordersCount, setOrdersCount] = useState(0);
+  const [quotes, setQuotes] = useState<SalesDocRow[]>([]);
+  const [orders, setOrders] = useState<SalesDocRow[]>([]);
+  const [challans, setChallans] = useState<SalesDocRow[]>([]);
+  const [invoices, setInvoices] = useState<SalesDocRow[]>([]);
+  const [creditNotes, setCreditNotes] = useState<SalesDocRow[]>([]);
+  const [payments, setPayments] = useState<SalesDocRow[]>([]);
 
-  const [docKind, setDocKind] = useState<"INVOICE" | "ORDER" | "QUOTE">("INVOICE");
+  const [tab, setTab] = useState<"INVOICES" | "QUOTES" | "ORDERS" | "CHALLANS" | "CREDIT_NOTES" | "PAYMENTS">("INVOICES");
+  const [docKind, setDocKind] = useState<"INVOICE" | "ORDER" | "QUOTE" | "CHALLAN" | "CREDIT_NOTE">("INVOICE");
   const [customerId, setCustomerId] = useState("");
-  const [description, setDescription] = useState("Enterprise Software License");
-  const [quantity, setQuantity] = useState("1");
-  const [unitPrice, setUnitPrice] = useState("50000");
-  const [taxRatePct, setTaxRatePct] = useState("18");
+  const [lines, setLines] = useState<DocLine[]>([
+    { description: "Enterprise ERP Implementation", hsnSacCode: "998314", quantity: "1", unitPrice: "50000", taxRatePct: "18" },
+  ]);
   const [isInterState, setIsInterState] = useState(false);
 
   const [receivableAccountId, setReceivableAccountId] = useState("");
@@ -77,9 +94,12 @@ export default function O2cInvoicesPage() {
     }
     if (dRes.ok) {
       const dd = await dRes.json();
+      setQuotes(dd.quotes ?? []);
+      setOrders(dd.orders ?? []);
+      setChallans(dd.challans ?? []);
       setInvoices(dd.invoices ?? []);
-      setQuotesCount((dd.quotes ?? []).length);
-      setOrdersCount((dd.orders ?? []).length);
+      setCreditNotes(dd.creditNotes ?? []);
+      setPayments(dd.payments ?? []);
     }
   }
 
@@ -105,7 +125,26 @@ export default function O2cInvoicesPage() {
             receivableAccountId,
             revenueAccountId,
             outputTaxAccountId,
-            lines: [{ description, quantity, unitPrice, taxRatePct }],
+            lines,
+          }
+        : docKind === "CREDIT_NOTE"
+        ? {
+            kind: "CREDIT_NOTE",
+            customerId,
+            noteDate: today,
+            currencyCode: organization.baseCurrencyCode,
+            exchangeRate: "1",
+            receivableAccountId,
+            revenueAccountId,
+            outputTaxAccountId,
+            lines,
+          }
+        : docKind === "CHALLAN"
+        ? {
+            kind: "CHALLAN",
+            customerId,
+            dispatchDate: today,
+            lines: lines.map((l) => ({ itemCode: l.itemCode ?? null, description: l.description, quantity: l.quantity })),
           }
         : docKind === "ORDER"
         ? {
@@ -115,7 +154,7 @@ export default function O2cInvoicesPage() {
             currencyCode: organization.baseCurrencyCode,
             exchangeRate: "1",
             isInterState,
-            lines: [{ description, quantity, unitPrice, taxRatePct }],
+            lines,
           }
         : {
             kind: "QUOTE",
@@ -124,7 +163,7 @@ export default function O2cInvoicesPage() {
             currencyCode: organization.baseCurrencyCode,
             exchangeRate: "1",
             isInterState,
-            lines: [{ description, quantity, unitPrice, taxRatePct }],
+            lines,
           };
 
     const res = await fetch("/api/sales/documents", {
@@ -140,14 +179,73 @@ export default function O2cInvoicesPage() {
     await load();
   }
 
-  async function handleCollectPayment(inv: SalesInvoiceRow) {
+  async function convertQuoteToOrder(q: SalesDocRow) {
+    const today = new Date().toISOString().slice(0, 10);
+    await fetch("/api/sales/documents", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "ORDER",
+        customerId: q.customer.id,
+        quoteId: q.id,
+        orderDate: today,
+        currencyCode: organization.baseCurrencyCode,
+        exchangeRate: "1",
+        lines: q.lines ?? [],
+      }),
+    });
+    setTab("ORDERS");
+    await load();
+  }
+
+  async function convertOrderToChallan(o: SalesDocRow) {
+    const today = new Date().toISOString().slice(0, 10);
+    await fetch("/api/sales/documents", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "CHALLAN",
+        customerId: o.customer.id,
+        salesOrderId: o.id,
+        dispatchDate: today,
+        lines: (o.lines ?? []).map((l) => ({ itemCode: l.itemCode ?? null, description: l.description, quantity: l.quantity })),
+      }),
+    });
+    setTab("CHALLANS");
+    await load();
+  }
+
+  async function convertOrderToInvoice(o: SalesDocRow) {
+    const today = new Date().toISOString().slice(0, 10);
+    await fetch("/api/sales/documents", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "INVOICE",
+        customerId: o.customer.id,
+        salesOrderId: o.id,
+        invoiceDate: today,
+        dueDate: today,
+        currencyCode: organization.baseCurrencyCode,
+        exchangeRate: "1",
+        receivableAccountId,
+        revenueAccountId,
+        outputTaxAccountId,
+        lines: o.lines ?? [],
+      }),
+    });
+    setTab("INVOICES");
+    await load();
+  }
+
+  async function handleCollectPayment(inv: SalesDocRow) {
     setError(null);
     const res = await fetch("/api/sales/documents", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         kind: "PAYMENT",
-        customerId: customers[0]?.id,
+        customerId: inv.customer.id,
         paymentDate: new Date().toISOString().slice(0, 10),
         currencyCode: organization.baseCurrencyCode,
         exchangeRate: "1",
@@ -168,107 +266,243 @@ export default function O2cInvoicesPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-xl font-bold">Order-to-Cash (Quotes, Orders, Invoices & Receipts)</h1>
+          <h1 className="text-xl font-bold">Order-to-Cash (Quotes, Orders, Challans, Invoices, Credit Notes)</h1>
           <p className="text-xs text-muted-foreground">
-            Quotes: {quotesCount} • Orders: {ordersCount} • Invoices freeze {activeTaxRegime} snapshot & post SALES vouchers
+            Active Regime: {activeTaxRegime} • Automatic SALES/CREDIT_NOTE/RECEIPT vouchers
           </p>
+        </div>
+        <div className="flex flex-wrap gap-1.5 text-xs">
+          <Badge variant="outline">Quotes: {quotes.length}</Badge>
+          <Badge variant="outline">Orders: {orders.length}</Badge>
+          <Badge variant="outline">Challans: {challans.length}</Badge>
+          <Badge variant="outline">Invoices: {invoices.length}</Badge>
+          <Badge variant="outline">Credit Notes: {creditNotes.length}</Badge>
         </div>
       </div>
 
-      {error && (
-        <div className="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive">
-          {error}
-        </div>
+      {error && <div className="rounded border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">{error}</div>}
+
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between">
+          <div>
+            <CardTitle>Create Multi-Line O2C Document</CardTitle>
+            <CardDescription>Full Quote → Order → Challan → Invoice → Credit Note pipeline</CardDescription>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              setLines((p) => [
+                ...p,
+                { description: "Additional Service/Item", hsnSacCode: "998314", quantity: "1", unitPrice: "10000", taxRatePct: "18" },
+              ])
+            }
+          >
+            + Add Line
+          </Button>
+        </CardHeader>
+        <CardContent>
+          <form onSubmit={handleCreate} className="space-y-3 text-xs">
+            <div className="grid gap-2 md:grid-cols-4">
+              <Select value={docKind} onChange={(e) => setDocKind(e.target.value as typeof docKind)}>
+                <option value="QUOTE">Sales Quote</option>
+                <option value="ORDER">Sales Order</option>
+                <option value="CHALLAN">Delivery Challan</option>
+                <option value="INVOICE">Sales Invoice (Posts SALES)</option>
+                <option value="CREDIT_NOTE">Credit Note / Sales Return</option>
+              </Select>
+              <Select value={customerId} onChange={(e) => setCustomerId(e.target.value)}>
+                {customers.map((c) => <option key={c.id} value={c.id}>{c.code} — {c.name}</option>)}
+              </Select>
+              {activeTaxRegime === "INDIA_GST" && (
+                <label className="flex items-center gap-1.5">
+                  <input type="checkbox" checked={isInterState} onChange={(e) => setIsInterState(e.target.checked)} />
+                  Inter-State (IGST)
+                </label>
+              )}
+              <Button type="submit">Create &amp; Post {docKind}</Button>
+            </div>
+
+            {lines.map((line, idx) => (
+              <div key={idx} className="grid gap-2 md:grid-cols-6 items-center">
+                <Input
+                  placeholder="Description"
+                  value={line.description}
+                  onChange={(e) => {
+                    const next = [...lines];
+                    next[idx].description = e.target.value;
+                    setLines(next);
+                  }}
+                  className="md:col-span-2"
+                  required
+                />
+                <Input
+                  placeholder="HSN/SAC"
+                  value={line.hsnSacCode ?? ""}
+                  onChange={(e) => {
+                    const next = [...lines];
+                    next[idx].hsnSacCode = e.target.value;
+                    setLines(next);
+                  }}
+                />
+                <Input
+                  placeholder="Qty"
+                  value={line.quantity}
+                  onChange={(e) => {
+                    const next = [...lines];
+                    next[idx].quantity = e.target.value;
+                    setLines(next);
+                  }}
+                  required
+                />
+                <Input
+                  placeholder="Unit Price"
+                  value={line.unitPrice}
+                  onChange={(e) => {
+                    const next = [...lines];
+                    next[idx].unitPrice = e.target.value;
+                    setLines(next);
+                  }}
+                  required
+                />
+                <div className="flex items-center gap-1">
+                  <Input
+                    placeholder="Tax %"
+                    value={line.taxRatePct}
+                    onChange={(e) => {
+                      const next = [...lines];
+                      next[idx].taxRatePct = e.target.value;
+                      setLines(next);
+                    }}
+                  />
+                  {lines.length > 1 && (
+                    <Button type="button" size="sm" variant="ghost" onClick={() => setLines((p) => p.filter((_, i) => i !== idx))}>
+                      ×
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </form>
+        </CardContent>
+      </Card>
+
+      <div className="flex flex-wrap gap-1.5">
+        {(["INVOICES", "QUOTES", "ORDERS", "CHALLANS", "CREDIT_NOTES", "PAYMENTS"] as const).map((t) => (
+          <Button key={t} size="sm" variant={tab === t ? "default" : "outline"} onClick={() => setTab(t)}>
+            {t.replace("_", " ")}
+          </Button>
+        ))}
+      </div>
+
+      {tab === "INVOICES" && (
+        <Card>
+          <CardHeader><CardTitle>Sales Invoices</CardTitle></CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            {invoices.map((inv) => (
+              <div key={inv.id} className="flex flex-wrap items-center justify-between gap-2 rounded border p-2.5">
+                <div>
+                  <div className="font-semibold">{inv.invoiceNumber} — {inv.customer.name}</div>
+                  <div className="text-muted-foreground">
+                    Total {inv.grandTotal} | Due {inv.balanceDue} | Voucher {inv.voucher?.voucherNumber ?? "—"}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Badge variant={inv.status === "PAID" ? "success" : "warning"}>{inv.status}</Badge>
+                  {Number(inv.balanceDue) > 0 && (
+                    <Button size="sm" variant="outline" onClick={() => handleCollectPayment(inv)}>
+                      Receive Payment
+                    </Button>
+                  )}
+                  <Link href={`/print/invoice/${inv.id}`}>
+                    <Button size="sm" variant="ghost">Print</Button>
+                  </Link>
+                </div>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
       )}
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Create O2C Document</CardTitle>
-          <CardDescription>Posts balanced double-entry Voucher immediately for Invoices</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form onSubmit={handleCreate} className="grid gap-3 md:grid-cols-6">
-            <Select value={docKind} onChange={(e) => setDocKind(e.target.value as "INVOICE" | "ORDER" | "QUOTE")}>
-              <option value="INVOICE">Sales Invoice</option>
-              <option value="ORDER">Sales Order</option>
-              <option value="QUOTE">Sales Quote</option>
-            </Select>
-            <Select value={customerId} onChange={(e) => setCustomerId(e.target.value)}>
-              {customers.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.code} — {c.name}
-                </option>
-              ))}
-            </Select>
-            <Input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Item / Service" required />
-            <Input value={quantity} onChange={(e) => setQuantity(e.target.value)} placeholder="Qty" required />
-            <Input value={unitPrice} onChange={(e) => setUnitPrice(e.target.value)} placeholder="Unit Price" required />
-            <div className="flex gap-2">
-              <Input value={taxRatePct} onChange={(e) => setTaxRatePct(e.target.value)} placeholder="Tax %" />
-              <Button type="submit">Create</Button>
-            </div>
-          </form>
-          {activeTaxRegime === "INDIA_GST" && (
-            <label className="mt-2 flex items-center gap-2 text-xs">
-              <input type="checkbox" checked={isInterState} onChange={(e) => setIsInterState(e.target.checked)} />
-              Inter-State Supply (IGST)
-            </label>
-          )}
-        </CardContent>
-      </Card>
+      {tab === "QUOTES" && (
+        <Card>
+          <CardHeader><CardTitle>Sales Quotes</CardTitle></CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            {quotes.map((q) => (
+              <div key={q.id} className="flex items-center justify-between rounded border p-2.5">
+                <span><strong>{q.quoteNumber}</strong> — {q.customer.name} • {q.grandTotal} ({q.status})</span>
+                <div className="flex gap-2">
+                  <Button size="sm" variant="outline" onClick={() => convertQuoteToOrder(q)}>Convert to Order</Button>
+                  <Link href={`/print/quote/${q.id}`}><Button size="sm" variant="ghost">Print</Button></Link>
+                </div>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Posted Sales Invoices</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b bg-muted/50">
-                <tr>
-                  <th className="p-2">Invoice #</th>
-                  <th className="p-2">Customer</th>
-                  <th className="p-2">Voucher #</th>
-                  <th className="p-2">Regime</th>
-                  <th className="p-2">Grand Total</th>
-                  <th className="p-2">Balance Due</th>
-                  <th className="p-2">Status</th>
-                  <th className="p-2">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y">
-                {invoices.map((inv) => (
-                  <tr key={inv.id}>
-                    <td className="p-2 font-medium">{inv.invoiceNumber}</td>
-                    <td className="p-2">{inv.customer.name}</td>
-                    <td className="p-2 font-mono">{inv.voucher?.voucherNumber ?? "—"}</td>
-                    <td className="p-2">{inv.taxRegime}</td>
-                    <td className="p-2">{inv.grandTotal}</td>
-                    <td className="p-2">{inv.balanceDue}</td>
-                    <td className="p-2">
-                      <Badge variant={inv.status === "PAID" ? "success" : "warning"}>{inv.status}</Badge>
-                    </td>
-                    <td className="p-2 flex gap-2">
-                      {Number(inv.balanceDue) > 0 && accounts.length > 0 && (
-                        <Button size="sm" variant="outline" onClick={() => handleCollectPayment(inv)}>
-                          Record Receipt
-                        </Button>
-                      )}
-                      <Link
-                        href={`/print/invoice/${inv.id}`}
-                        target="_blank"
-                        className="inline-flex items-center text-primary hover:underline"
-                      >
-                        Print
-                      </Link>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </CardContent>
-      </Card>
+      {tab === "ORDERS" && (
+        <Card>
+          <CardHeader><CardTitle>Sales Orders</CardTitle></CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            {orders.map((o) => (
+              <div key={o.id} className="flex items-center justify-between rounded border p-2.5">
+                <span><strong>{o.orderNumber}</strong> — {o.customer.name} • {o.grandTotal} ({o.status})</span>
+                <div className="flex gap-2">
+                  <Button size="sm" variant="outline" onClick={() => convertOrderToChallan(o)}>Create Challan</Button>
+                  <Button size="sm" onClick={() => convertOrderToInvoice(o)}>Convert to Invoice</Button>
+                </div>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {tab === "CHALLANS" && (
+        <Card>
+          <CardHeader><CardTitle>Delivery Challans</CardTitle></CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            {challans.map((c) => (
+              <div key={c.id} className="flex items-center justify-between rounded border p-2.5">
+                <span><strong>{c.challanNumber}</strong> — {c.customer.name} ({c.status})</span>
+                <Link href={`/print/challan/${c.id}`}><Button size="sm" variant="ghost">Print Challan</Button></Link>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {tab === "CREDIT_NOTES" && (
+        <Card>
+          <CardHeader><CardTitle>Credit Notes &amp; Sales Returns</CardTitle></CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            {creditNotes.map((cn) => (
+              <div key={cn.id} className="flex justify-between rounded border p-2.5">
+                <span><strong>{cn.creditNoteNumber}</strong> — {cn.customer.name} • {cn.grandTotal}</span>
+                <span className="font-mono">Voucher: {cn.voucher?.voucherNumber ?? "—"}</span>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {tab === "PAYMENTS" && (
+        <Card>
+          <CardHeader><CardTitle>Customer Payments Received</CardTitle></CardHeader>
+          <CardContent className="space-y-2 text-xs">
+            {payments.map((p) => (
+              <div key={p.id} className="flex justify-between rounded border p-2.5">
+                <span><strong>{p.receiptNumber}</strong> — {p.customer.name} • {p.amountReceived}</span>
+                <span className="font-mono">Voucher: {p.voucher?.voucherNumber ?? "—"}</span>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Keep accounts reference active for hidden select validation */}
+      {accounts.length === 0 && <div className="text-xs text-muted-foreground">Loading ledgers...</div>}
     </div>
   );
 }

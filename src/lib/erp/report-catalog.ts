@@ -144,6 +144,7 @@ export const REPORT_CATEGORIES: ReportCategory[] = [
       { id: "si-summary", label: "Stock Summary", href: "/reports/suite?report=stock-summary" },
       { id: "si-query", label: "Stock Query", href: "/reports/suite?report=stock-query" },
       { id: "si-ageing", label: "Stock Ageing Analysis", href: "/reports/suite?report=stock-ageing" },
+      { id: "si-abc", label: "Inventory ABC Pareto Classification", href: "/reports/suite?report=inventory-abc" },
       { id: "si-items", label: "Items, Batches & Serial Master", href: "/wms/items" },
     ],
   },
@@ -178,6 +179,7 @@ export const REPORT_CATEGORIES: ReportCategory[] = [
     items: [
       { id: "pt-orders", label: "Pending POs, GRNs & 3-Way Match", href: "/reports/suite?report=purchase-tracking" },
       { id: "pt-bills", label: "Procure-to-Pay Console", href: "/purchases/bills" },
+      { id: "pt-landed", label: "Landed Cost Allocations Summary", href: "/reports/suite?report=landed-cost-summary" },
       { id: "pt-dash", label: "Purchase Dashboard", href: "/reports/suite?report=purchase-dashboard" },
     ],
   },
@@ -219,6 +221,8 @@ export const REPORT_CATEGORIES: ReportCategory[] = [
     id: "data-analysis-reports",
     label: "Data Analysis Reports",
     items: [
+      { id: "da-audit", label: "Tally Audit Tools (RSF, Repeated, Holiday, Stale)", href: "/reports/suite?report=audit-tools" },
+      { id: "da-saas", label: "SaaS MRR/ARR & Deferred Revenue Analytics", href: "/reports/suite?report=saas-metrics" },
       { id: "da-anomalies", label: "Anomaly & 90-Day Cash Forecast", href: "/intelligence/anomalies" },
       { id: "da-ratios", label: "Ratio Analysis & Margins", href: "/reports/financials?tab=ratios" },
     ],

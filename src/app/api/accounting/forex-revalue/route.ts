@@ -51,6 +51,27 @@ export async function POST(req: Request) {
     const session = await requireSession("forex:revalue");
     const body = await req.json();
 
+    if (body.action === "CREATE_CURRENCY") {
+      const cSchema = z.object({
+        code: z.string().min(3).max(5),
+        name: z.string().min(2),
+        symbol: z.string().min(1).max(6),
+        decimalPlaces: z.coerce.number().int().min(0).max(4).default(2),
+      });
+      const c = cSchema.parse(body);
+      const currency = await prisma.currency.upsert({
+        where: { code: c.code.toUpperCase() },
+        create: {
+          code: c.code.toUpperCase(),
+          name: c.name,
+          symbol: c.symbol,
+          decimalPlaces: c.decimalPlaces,
+        },
+        update: { name: c.name, symbol: c.symbol, decimalPlaces: c.decimalPlaces },
+      });
+      return NextResponse.json({ currency }, { status: 201 });
+    }
+
     if (body.action === "REVALUE") {
       const input = revalueSchema.parse(body);
       const result = await runForexRevaluation({

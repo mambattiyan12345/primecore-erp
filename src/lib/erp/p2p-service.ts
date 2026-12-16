@@ -6,6 +6,7 @@ import { createAndPostVoucher } from "@/lib/accounting/voucher-engine";
 import { computeRealizedForexDiff } from "@/lib/accounting/realized-forex";
 import { generateDocumentNumber } from "@/lib/erp/numbering";
 import { evaluateThreeWayMatch } from "@/lib/erp/three-way-match";
+import { postStockMovement } from "@/lib/erp/inventory-valuation";
 import { recordEditLog } from "@/lib/governance/edit-log";
 import type { CommercialLineInput } from "@/lib/erp/o2c-service";
 
@@ -182,6 +183,36 @@ export async function createGoodsReceiptNote(params: {
       },
       tx
     );
+
+    const defaultGodown = await tx.godown.findFirst({
+      where: { organizationId: params.organizationId },
+      orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }],
+    });
+    if (defaultGodown) {
+      for (const gl of params.lines) {
+        if (!gl.itemCode) continue;
+        const item = await tx.item.findFirst({
+          where: { organizationId: params.organizationId, sku: gl.itemCode },
+        });
+        if (item && d(gl.acceptedQty).gt(0)) {
+          await postStockMovement(
+            {
+              organizationId: params.organizationId,
+              itemId: item.id,
+              godownId: defaultGodown.id,
+              movementType: "IN",
+              postingDate: params.receiptDate,
+              quantity: gl.acceptedQty,
+              unitCost: gl.unitCost,
+              sourceType: "GoodsReceiptNote",
+              sourceId: grn.id,
+              notes: `GRN ${grnNumber}`,
+            },
+            tx
+          );
+        }
+      }
+    }
 
     return grn;
   });
@@ -560,5 +591,177 @@ export async function recordVendorPayment(params: {
     }
 
     return payment;
+  });
+}
+
+export async function createPurchaseRequisition(params: {
+  organizationId: string;
+  department?: string;
+  requestDate?: string;
+  notes?: string;
+  lines: Array<{ itemCode?: string | null; description: string; quantity: string; estimatedRate: string }>;
+  actorId: string;
+}) {
+  return prisma.$transaction(async (tx) => {
+    const requisitionNumber = await generateDocumentNumber(params.organizationId, "PURCHASE_REQ", "PR", tx);
+    const reqDoc = await tx.purchaseRequisition.create({
+      data: {
+        organizationId: params.organizationId,
+        requisitionNumber,
+        requestDate: params.requestDate ? new Date(params.requestDate) : new Date(),
+        department: params.department ?? "General",
+        status: "CONFIRMED",
+        notes: params.notes ?? null,
+        lines: {
+          create: params.lines.map((l) => ({
+            itemCode: l.itemCode ?? null,
+            description: l.description,
+            quantity: toDbDecimal(l.quantity),
+            estimatedRate: toDbDecimal(l.estimatedRate),
+          })),
+        },
+      },
+      include: { lines: true },
+    });
+    await recordEditLog(
+      {
+        organizationId: params.organizationId,
+        entityType: "PurchaseRequisition",
+        entityId: reqDoc.id,
+        action: "CREATE",
+        nextJson: reqDoc,
+        reason: `Created Purchase Requisition ${requisitionNumber}`,
+        actorId: params.actorId,
+      },
+      tx
+    );
+    return reqDoc;
+  });
+}
+
+export async function createDebitNote(params: {
+  organizationId: string;
+  vendorId: string;
+  vendorBillId?: string;
+  noteDate: string;
+  currencyCode: string;
+  exchangeRate: string;
+  reason?: string;
+  expenseAccountId: string;
+  inputTaxAccountId: string;
+  payableAccountId: string;
+  lines: CommercialLineInput[];
+  actorId: string;
+}) {
+  return prisma.$transaction(async (tx) => {
+    const org = await tx.organization.findUniqueOrThrow({
+      where: { id: params.organizationId },
+      select: { activeTaxRegime: true },
+    });
+    const vendor = await tx.party.findFirstOrThrow({
+      where: { id: params.vendorId, organizationId: params.organizationId },
+    });
+
+    const totals = computeBillTotals(params.lines);
+    const snapshot = buildTaxSnapshot({
+      regime: org.activeTaxRegime,
+      taxableAmount: totals.subtotal.toFixed(2),
+      taxRatePercent: totals.effectiveRate,
+    });
+    const debitNoteNumber = await generateDocumentNumber(params.organizationId, "DEBIT_NOTE", "DN", tx);
+
+    const voucherLines: Array<{
+      accountId: string;
+      partyRef: string;
+      debitAmount: string;
+      creditAmount: string;
+      narration: string;
+    }> = [
+      {
+        accountId: vendor.payableAccountId ?? params.payableAccountId,
+        partyRef: vendor.id,
+        debitAmount: toDbDecimal(totals.grandTotal),
+        creditAmount: "0.0000",
+        narration: `Vendor Debit Note ${debitNoteNumber} - ${vendor.name}`,
+      },
+      {
+        accountId: params.expenseAccountId,
+        partyRef: vendor.id,
+        debitAmount: "0.0000",
+        creditAmount: toDbDecimal(totals.subtotal),
+        narration: `Purchase Return / Debit Note ${debitNoteNumber}`,
+      },
+    ];
+    if (totals.taxTotal.gt(0)) {
+      voucherLines.push({
+        accountId: params.inputTaxAccountId,
+        partyRef: vendor.id,
+        debitAmount: "0.0000",
+        creditAmount: toDbDecimal(totals.taxTotal),
+        narration: `Reverse Input Tax on ${debitNoteNumber}`,
+      });
+    }
+
+    const { voucher } = await createAndPostVoucher(
+      {
+        organizationId: params.organizationId,
+        voucherType: "DEBIT_NOTE",
+        postingDate: params.noteDate,
+        referenceNumber: debitNoteNumber,
+        currencyCode: params.currencyCode,
+        exchangeRate: params.exchangeRate,
+        narration: `Debit Note ${debitNoteNumber} (${vendor.name})${params.reason ? ` — ${params.reason}` : ""}`,
+        postImmediately: true,
+        sourceEntityType: "DebitNote",
+        taxSnapshotJson: snapshot,
+        lines: voucherLines,
+      },
+      params.actorId,
+      tx
+    );
+
+    const debitNote = await tx.debitNote.create({
+      data: {
+        organizationId: params.organizationId,
+        debitNoteNumber,
+        vendorBillId: params.vendorBillId ?? null,
+        vendorId: vendor.id,
+        noteDate: new Date(params.noteDate),
+        subtotal: toDbDecimal(totals.subtotal),
+        taxTotal: toDbDecimal(totals.taxTotal),
+        grandTotal: toDbDecimal(totals.grandTotal),
+        reason: params.reason ?? null,
+        status: "POSTED",
+        taxSnapshotJson: snapshot as unknown as Prisma.InputJsonValue,
+        voucherId: voucher.id,
+        lines: {
+          create: totals.computed.map((l) => ({
+            description: l.description,
+            quantity: l.quantity,
+            unitPrice: l.unitPrice,
+            lineTotal: l.lineTotal,
+          })),
+        },
+      },
+      include: { vendor: true, lines: true, voucher: { select: { voucherNumber: true } } },
+    });
+
+    if (params.vendorBillId) {
+      const bill = await tx.vendorBill.findUnique({ where: { id: params.vendorBillId } });
+      if (bill) {
+        const nextPaid = roundMoney(d(bill.amountPaid.toString()).plus(totals.grandTotal), 2);
+        const nextBal = roundMoney(d(bill.grandTotal.toString()).minus(nextPaid), 2);
+        await tx.vendorBill.update({
+          where: { id: bill.id },
+          data: {
+            amountPaid: toDbDecimal(nextPaid),
+            balanceDue: toDbDecimal(nextBal.lt(0) ? 0 : nextBal),
+            status: nextBal.lte(0) ? "PAID" : "PARTIAL",
+          },
+        });
+      }
+    }
+
+    return debitNote;
   });
 }

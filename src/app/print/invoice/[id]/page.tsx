@@ -23,20 +23,33 @@ export default async function PrintInvoicePage({
   if (!invoice) notFound();
 
   const snapshot = invoice.taxSnapshotJson as unknown as TaxSnapshot;
+  const prefs = (invoice.organization.templatePrefsJson as { headerNote?: string; footerNote?: string; showWatermark?: boolean } | null) ?? {};
 
   return (
-    <div className="mx-auto max-w-3xl bg-white p-8 text-black">
+    <div className="relative mx-auto max-w-3xl bg-white p-8 text-black">
+      {prefs.showWatermark && invoice.status === "DRAFT" && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-6xl font-black text-gray-200/50 -rotate-12">
+          DRAFT
+        </div>
+      )}
       <div className="mb-6 flex items-start justify-between border-b pb-4">
         <div>
           <h1 className="text-2xl font-bold">{invoice.organization.legalName ?? invoice.organization.name}</h1>
           <p className="text-xs text-gray-600">
             Tax Regime: {invoice.taxRegime} • ID: {invoice.organization.gstin ?? invoice.organization.ein ?? invoice.organization.vatNumber ?? "N/A"}
           </p>
+          {invoice.organization.msmeUdyamNumber && (
+            <p className="text-[11px] text-gray-500">MSME UDYAM: {invoice.organization.msmeUdyamNumber}</p>
+          )}
+          {prefs.headerNote && <p className="mt-1 text-[11px] text-gray-600">{prefs.headerNote}</p>}
         </div>
         <div className="text-right">
           <div className="text-lg font-bold">TAX INVOICE</div>
           <div className="text-sm font-mono">{invoice.invoiceNumber}</div>
           <div className="text-xs text-gray-600">Date: {invoice.invoiceDate.toISOString().slice(0, 10)}</div>
+          {invoice.eInvoiceIrn && (
+            <div className="mt-1 text-[10px] font-mono text-gray-500">IRN: {invoice.eInvoiceIrn.slice(0, 20)}…</div>
+          )}
           <div className="mt-2">
             <PrintButton />
           </div>
@@ -103,6 +116,10 @@ export default async function PrintInvoicePage({
           </div>
         </div>
       </div>
+
+      {prefs.footerNote && (
+        <div className="mt-8 border-t pt-3 text-[11px] text-gray-600">{prefs.footerNote}</div>
+      )}
     </div>
   );
 }

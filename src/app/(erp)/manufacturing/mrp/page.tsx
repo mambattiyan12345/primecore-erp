@@ -12,6 +12,7 @@ interface MrpRunRow {
   recommendations: Array<{
     id: string;
     actionType: string;
+    isExecuted: boolean;
     grossRequired: string;
     onHandQty: string;
     netShortageQty: string;
@@ -25,6 +26,8 @@ export default function MrpPage() {
   const [runs, setRuns] = useState<MrpRunRow[]>([]);
   const [bomId, setBomId] = useState("");
   const [demandQty, setDemandQty] = useState("25");
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   async function load() {
     const [bRes, mRes] = await Promise.all([
@@ -49,21 +52,62 @@ export default function MrpPage() {
 
   async function handleRunMrp(e: React.FormEvent) {
     e.preventDefault();
-    await fetch("/api/manufacturing/mrp", {
+    setError(null);
+    setMessage(null);
+    const res = await fetch("/api/manufacturing/mrp", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ bomId, demandQty, horizonDays: 30 }),
     });
+    const data = await res.json();
+    if (!res.ok) {
+      setError(data.error ?? "MRP execution failed");
+      return;
+    }
+    setMessage("MRP explosion completed.");
+    await load();
+  }
+
+  async function handleExecuteRecommendation(recommendationId: string) {
+    setError(null);
+    setMessage(null);
+    const res = await fetch("/api/manufacturing/mrp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "EXECUTE", recommendationId }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setError(data.error ?? "Failed to execute recommendation");
+      return;
+    }
+    setMessage(
+      data.createdType === "PO"
+        ? `Draft Purchase Order ${data.po?.poNumber ?? ""} generated.`
+        : `Production Order ${data.prodOrder?.orderNumber ?? ""} released.`
+    );
     await load();
   }
 
   return (
     <div className="space-y-6">
       <h1 className="text-xl font-bold">Material Requirements Planning (MRP) Engine</h1>
+
+      {error && (
+        <div className="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive">
+          {error}
+        </div>
+      )}
+      {message && (
+        <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300">
+          {message}
+        </div>
+      )}
+
       <Card>
         <CardHeader>
           <CardTitle>Run Multi-Level MRP Explosion</CardTitle>
-          <CardDescription>Computes gross demand, deducts on-hand stock, and outputs PO / Production recommendations</CardDescription>
+          <CardDescription>Computes gross demand, deducts on-hand stock, and outputs actionable PO / Production Orders</CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={handleRunMrp} className="grid gap-3 md:grid-cols-3">
@@ -86,13 +130,22 @@ export default function MrpPage() {
             </CardHeader>
             <CardContent className="space-y-2 text-xs">
               {run.recommendations.map((rec) => (
-                <div key={rec.id} className="flex items-center justify-between rounded border p-2">
+                <div key={rec.id} className="flex flex-wrap items-center justify-between gap-2 rounded border p-2.5">
                   <span>
                     L{rec.level}: <strong>{rec.item.sku}</strong> — {rec.item.name} (Gross {rec.grossRequired} | Stock {rec.onHandQty} | Shortage {rec.netShortageQty})
                   </span>
-                  <Badge variant={rec.actionType === "CREATE_PO" ? "warning" : "default"}>
-                    {rec.actionType}
-                  </Badge>
+                  <div className="flex items-center gap-2">
+                    <Badge variant={rec.actionType === "CREATE_PO" ? "warning" : "default"}>
+                      {rec.actionType}
+                    </Badge>
+                    {rec.isExecuted ? (
+                      <Badge variant="success">Executed</Badge>
+                    ) : Number(rec.netShortageQty) > 0 ? (
+                      <Button size="sm" variant="outline" onClick={() => handleExecuteRecommendation(rec.id)}>
+                        {rec.actionType === "CREATE_PO" ? "1-Click Create PO" : "1-Click Release Order"}
+                      </Button>
+                    ) : null}
+                  </div>
                 </div>
               ))}
             </CardContent>

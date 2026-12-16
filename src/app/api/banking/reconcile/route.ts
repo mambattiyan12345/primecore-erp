@@ -7,7 +7,7 @@ import { importAndAutoReconcileStatement } from "@/lib/erp/banking-reconciliatio
 export async function GET() {
   try {
     const session = await requireSession("accounting:read");
-    const [bankAccounts, imports] = await Promise.all([
+    const [bankAccounts, imports, rules, voucherLines] = await Promise.all([
       prisma.bankAccount.findMany({
         where: { organizationId: session.organizationId },
         include: { ledgerAccount: { select: { code: true, name: true } } },
@@ -26,9 +26,22 @@ export async function GET() {
         orderBy: { importedAt: "desc" },
         take: 10,
       }),
+      prisma.bankMatchRule.findMany({
+        where: { organizationId: session.organizationId },
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.voucherLine.findMany({
+        where: {
+          account: { organizationId: session.organizationId, isBankOrCash: true },
+          voucher: { organizationId: session.organizationId, status: "POSTED" },
+        },
+        include: { voucher: { select: { id: true, voucherNumber: true, postingDate: true, narration: true } } },
+        orderBy: { voucher: { postingDate: "desc" } },
+        take: 60,
+      }),
     ]);
 
-    return NextResponse.json({ bankAccounts, imports });
+    return NextResponse.json({ bankAccounts, imports, rules, voucherLines });
   } catch (error) {
     if (error instanceof AuthError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
@@ -74,6 +87,61 @@ export async function POST(req: Request) {
         ...input,
       });
       return NextResponse.json(result, { status: 201 });
+    }
+
+    if (body.kind === "CREATE_RULE") {
+      const schema = z.object({
+        name: z.string().min(2),
+        pattern: z.string().min(2),
+        targetAccountId: z.string().min(1),
+      });
+      const input = schema.parse(body);
+      const rule = await prisma.bankMatchRule.create({
+        data: {
+          organizationId: session.organizationId,
+          name: input.name,
+          pattern: input.pattern,
+          targetAccountId: input.targetAccountId,
+        },
+      });
+      return NextResponse.json({ rule }, { status: 201 });
+    }
+
+    if (body.kind === "MANUAL_MATCH") {
+      const schema = z.object({
+        statementLineId: z.string().min(1),
+        voucherLineId: z.string().nullable().optional(),
+        matchedVoucherNo: z.string().nullable().optional(),
+        unmatch: z.boolean().default(false),
+      });
+      const input = schema.parse(body);
+      if (input.unmatch) {
+        await prisma.bankReconciliation.deleteMany({
+          where: { statementLineId: input.statementLineId },
+        });
+        await prisma.bankStatementLine.update({
+          where: { id: input.statementLineId },
+          data: { matchStatus: "UNMATCHED" },
+        });
+        return NextResponse.json({ matched: false });
+      }
+      await prisma.bankReconciliation.upsert({
+        where: { statementLineId: input.statementLineId },
+        create: {
+          statementLineId: input.statementLineId,
+          voucherLineId: input.voucherLineId ?? null,
+          matchedVoucherNo: input.matchedVoucherNo ?? "MANUAL",
+        },
+        update: {
+          voucherLineId: input.voucherLineId ?? null,
+          matchedVoucherNo: input.matchedVoucherNo ?? "MANUAL",
+        },
+      });
+      await prisma.bankStatementLine.update({
+        where: { id: input.statementLineId },
+        data: { matchStatus: "RECONCILED" },
+      });
+      return NextResponse.json({ matched: true });
     }
 
     return NextResponse.json({ error: "Unsupported banking operation" }, { status: 400 });

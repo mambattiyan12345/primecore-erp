@@ -3,14 +3,18 @@ import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { AuthError, requireSession } from "@/lib/auth/session";
 import {
+  buildGstr2bImsComparison,
   generateComplianceReturn,
   generateEInvoiceAndEWayJson,
 } from "@/lib/erp/compliance-export";
 
-export async function GET() {
+export async function GET(req: Request) {
   try {
     const session = await requireSession("reports:read");
-    const [filings, eInvoices, eWayBills] = await Promise.all([
+    const { searchParams } = new URL(req.url);
+    const periodCode = searchParams.get("periodCode") ?? new Date().toISOString().slice(0, 7);
+
+    const [filings, eInvoices, eWayBills, gstr2bIms] = await Promise.all([
       prisma.taxReturnFiling.findMany({
         where: { organizationId: session.organizationId },
         orderBy: { generatedAt: "desc" },
@@ -26,9 +30,10 @@ export async function GET() {
         orderBy: { generatedAt: "desc" },
         take: 20,
       }),
+      buildGstr2bImsComparison(session.organizationId, periodCode),
     ]);
 
-    return NextResponse.json({ filings, eInvoices, eWayBills });
+    return NextResponse.json({ filings, eInvoices, eWayBills, gstr2bIms });
   } catch (error) {
     if (error instanceof AuthError) {
       return NextResponse.json({ error: error.message }, { status: error.status });

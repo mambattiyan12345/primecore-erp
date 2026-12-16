@@ -13,15 +13,22 @@ export default async function ErpLayout({ children }: { children: React.ReactNod
     redirect("/login");
   }
 
-  const org = await prisma.organization.findUnique({
-    where: { id: session.organizationId },
-    select: {
-      id: true,
-      name: true,
-      baseCurrencyCode: true,
-      activeTaxRegime: true,
-    },
-  });
+  const [org, fiscalYears] = await Promise.all([
+    prisma.organization.findUnique({
+      where: { id: session.organizationId },
+      select: {
+        id: true,
+        name: true,
+        baseCurrencyCode: true,
+        activeTaxRegime: true,
+      },
+    }),
+    prisma.fiscalYear.findMany({
+      where: { organizationId: session.organizationId },
+      select: { id: true, code: true, isClosed: true },
+      orderBy: { startDate: "desc" },
+    }),
+  ]);
 
   if (!org) {
     redirect("/login");
@@ -40,6 +47,7 @@ export default async function ErpLayout({ children }: { children: React.ReactNod
         name: org.name,
         baseCurrencyCode: org.baseCurrencyCode,
       }}
+      initialFiscalYears={fiscalYears}
       initialUxMode={session.preferredUxMode}
       initialTaxRegime={org.activeTaxRegime}
     >

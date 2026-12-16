@@ -116,6 +116,23 @@ function ReportsSuiteInner() {
   const [viewName, setViewName] = useState("");
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [catFilter, setCatFilter] = useState("");
+  const [viewMode, setViewMode] = useState<"DETAILED" | "CONDENSED">("DETAILED");
+  const [basisMode, setBasisMode] = useState<"ALL" | "POSTED_ONLY">("POSTED_ONLY");
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "h") {
+        e.preventDefault();
+        setViewMode((v) => (v === "DETAILED" ? "CONDENSED" : "DETAILED"));
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setBasisMode((b) => (b === "POSTED_ONLY" ? "ALL" : "POSTED_ONLY"));
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const loadReport = useCallback(async () => {
     setLoading(true);
@@ -174,6 +191,9 @@ function ReportsSuiteInner() {
       "unmatchedLines",
       "overdueInvoices",
       "recentEntries",
+      "rsfOutliers",
+      "abcItems",
+      "landedCosts",
     ];
     for (const k of candidateKeys) {
       const val = data[k];
@@ -203,6 +223,22 @@ function ReportsSuiteInner() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 no-print">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => setViewMode((v) => (v === "DETAILED" ? "CONDENSED" : "DETAILED"))}
+            title="Ctrl+H: Toggle Detailed / Condensed View"
+          >
+            Ctrl+H View: {viewMode}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => setBasisMode((b) => (b === "POSTED_ONLY" ? "ALL" : "POSTED_ONLY"))}
+            title="Ctrl+B: Basis of Values"
+          >
+            Ctrl+B Basis: {basisMode === "POSTED_ONLY" ? "Posted" : "Incl. Drafts"}
+          </Button>
           <Input
             placeholder="Custom view name..."
             value={viewName}
@@ -359,7 +395,7 @@ function ReportsSuiteInner() {
               <CardContent className="py-6 text-xs text-destructive">{data.error}</CardContent>
             </Card>
           ) : (
-            <SuiteReportRenderer data={data} />
+            <SuiteReportRenderer data={data} condensed={viewMode === "CONDENSED"} />
           )}
         </div>
       </div>
@@ -386,7 +422,7 @@ function MetricCards({ obj }: { obj: Record<string, string | number | boolean> }
   );
 }
 
-function SuiteReportRenderer({ data }: { data: SuitePayload | null }) {
+function SuiteReportRenderer({ data, condensed }: { data: SuitePayload | null; condensed?: boolean }) {
   if (!data) return null;
 
   const sections: Array<{ title: string; rows: GenericRow[] }> = [];
@@ -441,13 +477,21 @@ function SuiteReportRenderer({ data }: { data: SuitePayload | null }) {
     ["overdueBills", "Overdue Payables"],
     ["locks", "Active Period / Record Locks"],
     ["recentLogs", "Permanent Audit Edit Log"],
+    ["rsfOutliers", "RSF (Relative Size Factor) Outliers"],
+    ["repeatedTransactions", "Repeated / Duplicate Patterns"],
+    ["holidayTransactions", "Sunday / Holiday Vouchers"],
+    ["staleCheques", "Stale Unreconciled Cheques (>90d)"],
+    ["highestVouchers", "Top Highest-Value Vouchers"],
+    ["pendingAdvances", "Pending Loans & Staff Advances"],
+    ["abcItems", "ABC Pareto Classification"],
+    ["landedCosts", "Landed Cost Allocations"],
   ];
 
   for (const [key, label] of tableKeys) {
     if (key === "items" && data.report === "stock-query") continue;
     const val = data[key];
     if (Array.isArray(val)) {
-      sections.push({ title: label, rows: val as GenericRow[] });
+      sections.push({ title: label, rows: condensed ? (val as GenericRow[]).slice(0, 5) : (val as GenericRow[]) });
     }
   }
 

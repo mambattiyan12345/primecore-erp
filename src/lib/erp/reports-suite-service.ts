@@ -936,6 +936,239 @@ export async function buildSuiteReport(params: SuiteReportParams) {
       };
     }
 
+    case "audit-tools": {
+      const [vouchers, cheques, loans, relatedParties] = await Promise.all([
+        prisma.voucher.findMany({
+          where: { organizationId, status: { not: "CANCELLED" } },
+          include: { lines: { include: { account: { select: { name: true, code: true } } } } },
+          orderBy: { postingDate: "desc" },
+          take: 200,
+        }),
+        prisma.chequeRegister.findMany({
+          where: { organizationId, status: "ISSUED" },
+          orderBy: { chequeDate: "asc" },
+          take: 30,
+        }),
+        prisma.loanAdvance.findMany({
+          where: { organizationId, status: "ACTIVE" },
+          include: { person: { select: { employeeCode: true, fullName: true } } },
+        }),
+        prisma.party.findMany({
+          where: { organizationId, creditLimit: { gt: 0 } },
+          take: 20,
+        }),
+      ]);
+
+      // Relative Size Factor (RSF) per ledger account
+      const amtByAccount = new Map<string, { accountName: string; amounts: number[] }>();
+      const repeatedMap = new Map<string, { key: string; count: number; amount: string; type: string; date: string }>();
+      const holidayTransactions: Array<Record<string, string>> = [];
+
+      for (const v of vouchers) {
+        const amt = v.lines.reduce((s, l) => s + Number(l.baseDebit.toString()), 0);
+        const amtStr = amt.toFixed(2);
+        const dStr = v.postingDate.toISOString().slice(0, 10);
+        if (v.postingDate.getUTCDay() === 0) {
+          holidayTransactions.push({
+            voucherNumber: v.voucherNumber,
+            voucherType: v.voucherType,
+            postingDate: dStr,
+            amount: toMoneyString(amtStr),
+            narration: v.narration ?? "—",
+          });
+        }
+        const repKey = `${v.voucherType}|${amtStr}`;
+        const curRep = repeatedMap.get(repKey) ?? {
+          key: repKey,
+          count: 0,
+          amount: toMoneyString(amtStr),
+          type: v.voucherType,
+          date: dStr,
+        };
+        curRep.count += 1;
+        repeatedMap.set(repKey, curRep);
+
+        for (const l of v.lines) {
+          const lineAmt = Math.max(Number(l.baseDebit.toString()), Number(l.baseCredit.toString()));
+          if (lineAmt <= 0) continue;
+          const bucket = amtByAccount.get(l.accountId) ?? {
+            accountName: `${l.account.code} — ${l.account.name}`,
+            amounts: [],
+          };
+          bucket.amounts.push(lineAmt);
+          amtByAccount.set(l.accountId, bucket);
+        }
+      }
+
+      const rsfOutliers = Array.from(amtByAccount.values())
+        .filter((b) => b.amounts.length >= 2)
+        .map((b) => {
+          const sorted = [...b.amounts].sort((x, y) => y - x);
+          const maxAmt = sorted[0] ?? 0;
+          const secondAmt = sorted[1] ?? 1;
+          const rsf = secondAmt > 0 ? maxAmt / secondAmt : 1;
+          return {
+            account: b.accountName,
+            maxAmount: toMoneyString(String(maxAmt)),
+            secondHighest: toMoneyString(String(secondAmt)),
+            rsfRatio: rsf.toFixed(2),
+            txCount: b.amounts.length,
+          };
+        })
+        .filter((r) => Number(r.rsfRatio) >= 2)
+        .sort((a, b) => Number(b.rsfRatio) - Number(a.rsfRatio));
+
+      const repeatedTransactions = Array.from(repeatedMap.values())
+        .filter((r) => r.count >= 2)
+        .map((r) => ({ voucherType: r.type, amount: r.amount, occurrences: r.count, latestDate: r.date }));
+
+      const ninetyDaysAgo = new Date(Date.now() - 90 * 86400_000);
+      const staleCheques = cheques
+        .filter((c) => c.chequeDate <= ninetyDaysAgo)
+        .map((c) => ({
+          chequeNumber: c.chequeNumber,
+          payee: c.payee,
+          chequeDate: c.chequeDate.toISOString().slice(0, 10),
+          amount: toMoneyString(c.amount.toString()),
+        }));
+
+      const highestVouchers = [...vouchers]
+        .map((v) => ({
+          v,
+          amt: v.lines.reduce((s, l) => s + Number(l.baseDebit.toString()), 0),
+        }))
+        .sort((a, b) => b.amt - a.amt)
+        .slice(0, 10)
+        .map(({ v, amt }) => ({
+          voucherNumber: v.voucherNumber,
+          type: v.voucherType,
+          date: v.postingDate.toISOString().slice(0, 10),
+          amount: toMoneyString(amt.toFixed(2)),
+          href: `/accounting/vouchers/new?editId=${v.id}`,
+        }));
+
+      const pendingAdvances = loans.map((l) => ({
+        loanNumber: l.loanNumber,
+        person: `${l.person.employeeCode} — ${l.person.fullName}`,
+        principal: toMoneyString(l.principalAmount.toString()),
+        remainingBalance: toMoneyString(l.remainingBalance.toString()),
+      }));
+
+      return {
+        report,
+        title: "Tally Audit & Data Analysis Tools (RSF, Repeated, Holiday & Stale Cheques)",
+        summary: {
+          rsfOutlierAccounts: rsfOutliers.length,
+          repeatedPatterns: repeatedTransactions.length,
+          sundayHolidayVouchers: holidayTransactions.length,
+          staleChequesCount: staleCheques.length,
+          pendingLoansAdvances: pendingAdvances.length,
+          creditCheckedParties: relatedParties.length,
+        },
+        rsfOutliers,
+        repeatedTransactions,
+        holidayTransactions,
+        staleCheques,
+        highestVouchers,
+        pendingAdvances,
+      };
+    }
+
+    case "inventory-abc": {
+      const [items, stockEntries] = await Promise.all([
+        prisma.item.findMany({ where: { organizationId } }),
+        prisma.stockLedgerEntry.findMany({ where: { organizationId } }),
+      ]);
+      const agg = aggregateStockByItem(stockEntries);
+      const valued = items
+        .map((it) => {
+          const st = agg.get(it.id);
+          const qty = st?.qty ?? d(0);
+          const val = st?.value.gte(0) ? st.value : d(0);
+          return { sku: it.sku, name: it.name, qty: toDbDecimal(qty), valueNum: Number(val.toFixed(2)), value: toMoneyString(val.toFixed(2)) };
+        })
+        .sort((a, b) => b.valueNum - a.valueNum);
+      const totalVal = valued.reduce((s, x) => s + x.valueNum, 0) || 1;
+      let running = 0;
+      const abcItems = valued.map((v) => {
+        running += v.valueNum;
+        const cumPct = (running / totalVal) * 100;
+        const category = cumPct <= 80 ? "A (Top 80% Value)" : cumPct <= 95 ? "B (Next 15%)" : "C (Bottom 5%)";
+        return { sku: v.sku, name: v.name, qty: v.qty, value: v.value, cumulativePct: `${cumPct.toFixed(1)}%`, abcClass: category };
+      });
+      return {
+        report,
+        title: "Inventory ABC Pareto Classification",
+        summary: {
+          totalItems: abcItems.length,
+          totalInventoryValue: toMoneyString(totalVal.toFixed(2)),
+          classACount: abcItems.filter((i) => i.abcClass.startsWith("A")).length,
+        },
+        abcItems,
+      };
+    }
+
+    case "saas-metrics": {
+      const [subs, defSchedules] = await Promise.all([
+        prisma.customerSubscription.findMany({ where: { organizationId }, include: { plan: true, customer: true } }),
+        prisma.deferredRevenueSchedule.findMany({ where: { subscription: { organizationId } } }),
+      ]);
+      let mrr = d(0);
+      for (const s of subs) {
+        if (s.status === "ACTIVE") {
+          const p = d(s.plan.price.toString());
+          mrr = mrr.plus(s.plan.billingInterval === "ANNUAL" ? p.div(12) : s.plan.billingInterval === "QUARTERLY" ? p.div(3) : p);
+        }
+      }
+      const unrecDef = defSchedules.reduce(
+        (s, r) => s.plus(d(r.totalDeferred.toString()).minus(d(r.recognizedToDate.toString()))),
+        d(0)
+      );
+      return {
+        report,
+        title: "SaaS Subscriptions, MRR/ARR & Deferred Revenue Analytics",
+        summary: {
+          activeSubscriptions: subs.filter((s) => s.status === "ACTIVE").length,
+          mrr: toMoneyString(mrr.toFixed(2)),
+          arr: toMoneyString(mrr.times(12).toFixed(2)),
+          unrecognizedDeferredRevenue: toMoneyString(unrecDef.toFixed(2)),
+        },
+        rows: subs.map((s) => ({
+          code: s.subscriptionNumber,
+          customer: s.customer.name,
+          plan: s.plan.name,
+          interval: s.plan.billingInterval,
+          price: toMoneyString(s.plan.price.toString()),
+          status: s.status,
+        })),
+      };
+    }
+
+    case "landed-cost-summary": {
+      const allocations = await prisma.landedCostAllocation.findMany({
+        where: { organizationId },
+        orderBy: { createdAt: "desc" },
+        take: 40,
+      });
+      return {
+        report,
+        title: "Purchase Landed Cost Allocations (Freight, Customs & Insurance)",
+        summary: {
+          allocationsCount: allocations.length,
+          totalCapitalized: toMoneyString(
+            allocations.reduce((s, a) => s.plus(d(a.amount.toString())), d(0)).toFixed(2)
+          ),
+        },
+        landedCosts: allocations.map((a) => ({
+          costLabel: a.costLabel,
+          grnId: a.grnId,
+          amount: toMoneyString(a.amount.toString()),
+          allocationMode: a.allocationMode,
+          createdAt: a.createdAt.toISOString().slice(0, 10),
+        })),
+      };
+    }
+
     case "verification-reports":
     default: {
       const [tb, editLogsCount, activeLocks, recentLogs] = await Promise.all([

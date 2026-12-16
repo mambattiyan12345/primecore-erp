@@ -1,4 +1,10 @@
-import type { AccountNature, BalanceSide, VoucherStatus, VoucherType } from "@prisma/client";
+import type {
+  AccountNature,
+  BalanceSide,
+  VoucherEntryMode,
+  VoucherStatus,
+  VoucherType,
+} from "@prisma/client";
 
 export interface VoucherLineInput {
   accountId: string;
@@ -13,6 +19,7 @@ export interface VoucherLineInput {
 export interface CreateVoucherInput {
   organizationId: string;
   voucherType: VoucherType;
+  entryMode?: VoucherEntryMode;
   postingDate: string;
   referenceNumber?: string | null;
   currencyCode: string;

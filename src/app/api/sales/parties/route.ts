@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import crypto from "crypto";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { AuthError, requireSession } from "@/lib/auth/session";
@@ -16,6 +17,28 @@ const createPartySchema = z.object({
   phone: z.string().optional(),
   creditLimit: z.string().refine((v) => d(v).gte(0)).default("0"),
   paymentTermsDays: z.coerce.number().int().min(0).default(30),
+  msmeUdyamNumber: z.string().optional(),
+  interestRatePct: z.string().refine((v) => d(v).gte(0)).default("0"),
+  customerGroup: z.string().optional(),
+  salespersonRef: z.string().optional(),
+});
+
+const addressSchema = z.object({
+  kind: z.literal("ADDRESS"),
+  partyId: z.string().min(1),
+  label: z.string().default("Billing"),
+  addressLine1: z.string().min(2),
+  city: z.string().min(1),
+  state: z.string().optional(),
+  postalCode: z.string().optional(),
+  country: z.string().default("IN"),
+  isDefault: z.boolean().default(false),
+});
+
+const portalTokenSchema = z.object({
+  kind: z.literal("PORTAL_TOKEN"),
+  partyId: z.string().min(1),
+  portalRole: z.enum(["CUSTOMER", "VENDOR"]),
 });
 
 export async function GET(req: Request) {
@@ -33,6 +56,7 @@ export async function GET(req: Request) {
           ? { partyType: { in: ["VENDOR", "BOTH"] } }
           : {}),
       },
+      include: { addresses: true },
       orderBy: { code: "asc" },
     });
 
@@ -49,6 +73,39 @@ export async function POST(req: Request) {
   try {
     const session = await requireSession("sales:write");
     const body = await req.json();
+
+    if (body.kind === "ADDRESS") {
+      const input = addressSchema.parse(body);
+      const address = await prisma.partyAddress.create({
+        data: {
+          partyId: input.partyId,
+          label: input.label,
+          addressLine1: input.addressLine1,
+          city: input.city,
+          state: input.state ?? null,
+          postalCode: input.postalCode ?? null,
+          country: input.country,
+          isDefault: input.isDefault,
+        },
+      });
+      return NextResponse.json({ address }, { status: 201 });
+    }
+
+    if (body.kind === "PORTAL_TOKEN") {
+      const input = portalTokenSchema.parse(body);
+      const token = crypto.randomBytes(20).toString("hex");
+      const record = await prisma.portalAccessToken.create({
+        data: {
+          organizationId: session.organizationId,
+          partyId: input.partyId,
+          portalRole: input.portalRole,
+          token,
+          expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+        },
+      });
+      return NextResponse.json({ portalToken: record }, { status: 201 });
+    }
+
     const input = createPartySchema.parse(body);
 
     const party = await prisma.$transaction(async (tx) => {
@@ -65,6 +122,10 @@ export async function POST(req: Request) {
           phone: input.phone || null,
           creditLimit: toDbDecimal(input.creditLimit),
           paymentTermsDays: input.paymentTermsDays,
+          msmeUdyamNumber: input.msmeUdyamNumber || null,
+          interestRatePct: toDbDecimal(input.interestRatePct, 2),
+          customerGroup: input.customerGroup || null,
+          salespersonRef: input.salespersonRef || null,
         },
       });
 

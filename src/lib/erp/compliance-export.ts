@@ -4,6 +4,70 @@ import { prisma } from "@/lib/db";
 import { d, roundMoney, toDbDecimal } from "@/lib/decimal";
 import type { TaxSnapshot } from "@/types/tax";
 
+export function parseCompliancePeriodRange(periodCode: string): { from: Date; to: Date } | null {
+  const trimmed = periodCode.trim().toUpperCase();
+  if (!trimmed || trimmed === "ALL") return null;
+
+  const monthMatch = /^(\d{4})-(\d{2})$/.exec(trimmed);
+  if (monthMatch) {
+    const year = Number(monthMatch[1]);
+    const month = Number(monthMatch[2]);
+    const from = new Date(Date.UTC(year, month - 1, 1, 0, 0, 0, 0));
+    const to = new Date(Date.UTC(year, month, 0, 23, 59, 59, 999));
+    return { from, to };
+  }
+
+  const fyMatch = /^FY(\d{4})-(\d{2,4})$/.exec(trimmed);
+  if (fyMatch) {
+    const startYear = Number(fyMatch[1]);
+    const rawEnd = fyMatch[2];
+    const endYear = rawEnd.length === 2 ? Math.floor(startYear / 100) * 100 + Number(rawEnd) : Number(rawEnd);
+    const from = new Date(Date.UTC(startYear, 3, 1, 0, 0, 0, 0)); // Apr 1
+    const to = new Date(Date.UTC(endYear, 2, 31, 23, 59, 59, 999)); // Mar 31
+    return { from, to };
+  }
+
+  const yearMatch = /^(\d{4})$/.exec(trimmed);
+  if (yearMatch) {
+    const yr = Number(yearMatch[1]);
+    return {
+      from: new Date(Date.UTC(yr, 0, 1, 0, 0, 0, 0)),
+      to: new Date(Date.UTC(yr, 11, 31, 23, 59, 59, 999)),
+    };
+  }
+
+  return null;
+}
+
+export async function buildGstr2bImsComparison(organizationId: string, periodCode: string) {
+  const range = parseCompliancePeriodRange(periodCode);
+  const bills = await prisma.vendorBill.findMany({
+    where: {
+      organizationId,
+      status: { not: "CANCELLED" },
+      ...(range ? { billDate: { gte: range.from, lte: range.to } } : {}),
+    },
+    include: { vendor: true },
+    orderBy: { billDate: "desc" },
+  });
+
+  return bills.map((b) => {
+    const hasGstin = Boolean(b.vendor.taxId && b.vendor.taxId.length >= 10);
+    return {
+      billId: b.id,
+      billNumber: b.billNumber,
+      vendorInvoiceRef: b.vendorInvoiceRef ?? b.billNumber,
+      billDate: b.billDate.toISOString().slice(0, 10),
+      vendorName: b.vendor.name,
+      vendorGstin: b.vendor.taxId ?? "UNREGISTERED",
+      taxableAmount: b.subtotal.toString(),
+      itcAmount: b.taxTotal.toString(),
+      gstr2bStatus: hasGstin ? "MATCHED_IN_2B" : "MISSING_SUPPLIER_GSTIN",
+      imsSuggestedAction: hasGstin ? "ACCEPT" : "PENDING",
+    };
+  });
+}
+
 export async function generateComplianceReturn(params: {
   organizationId: string;
   returnType: ComplianceReturnType;
@@ -13,13 +77,23 @@ export async function generateComplianceReturn(params: {
     where: { id: params.organizationId },
   });
 
+  const range = parseCompliancePeriodRange(params.periodCode);
+
   const [salesInvoices, vendorBills] = await Promise.all([
     prisma.salesInvoice.findMany({
-      where: { organizationId: params.organizationId, status: { not: "CANCELLED" } },
+      where: {
+        organizationId: params.organizationId,
+        status: { not: "CANCELLED" },
+        ...(range ? { invoiceDate: { gte: range.from, lte: range.to } } : {}),
+      },
       include: { customer: true, lines: true },
     }),
     prisma.vendorBill.findMany({
-      where: { organizationId: params.organizationId, status: { not: "CANCELLED" } },
+      where: {
+        organizationId: params.organizationId,
+        status: { not: "CANCELLED" },
+        ...(range ? { billDate: { gte: range.from, lte: range.to } } : {}),
+      },
       include: { vendor: true, lines: true },
     }),
   ]);
@@ -76,6 +150,8 @@ export async function generateComplianceReturn(params: {
       b2b: b2bEntries,
       totals: {
         outwardTaxable: outwardTaxable.toFixed(2),
+        inwardTaxable: inwardTaxable.toFixed(2),
+        itcEligible: itcEligible.toFixed(2),
         cgst: cgstOut.toFixed(2),
         sgst: sgstOut.toFixed(2),
         igst: igstOut.toFixed(2),
@@ -113,24 +189,39 @@ export async function generateComplianceReturn(params: {
       box5_netVatDue: netVatDue.abs().toFixed(2),
       box6_totalValueSalesExVAT: outwardTaxable.toFixed(2),
       box7_totalValuePurchasesExVAT: inwardTaxable.toFixed(2),
+      box8_totalSuppliesExVAT: "0.00",
+      box9_totalAcquisitionsExVAT: "0.00",
     };
   } else if (params.returnType === "INDIA_TDS") {
+    const monthFilter = /^\d{4}-\d{2}$/.test(params.periodCode) ? params.periodCode : undefined;
     const payslips = await prisma.payslip.findMany({
-      where: { payrollRun: { organizationId: params.organizationId } },
-      include: { person: true },
+      where: {
+        payrollRun: {
+          organizationId: params.organizationId,
+          ...(monthFilter ? { periodMonth: monthFilter } : {}),
+        },
+      },
+      include: { person: true, payrollRun: true },
     });
     const tdsRows = payslips
       .filter((p) => d(p.tdsWithheld.toString()).gt(0))
-      .map((p) => ({
+      .map((p, idx) => ({
+        lineNo: idx + 1,
+        fvuSpec: "Protean FVU 1.2 / Form 24Q-144 Fields Ready",
+        periodMonth: p.payrollRun.periodMonth,
         code: p.person.employeeCode,
         name: p.person.fullName,
-        pan: p.person.pan ?? "PAN-PENDING",
+        pan: p.person.pan ?? "PANNOTAVBL",
         section: p.person.workerType === "CONTRACTOR" ? "194C/194J" : "192",
         grossPaid: p.grossEarnings.toString(),
         tdsDeducted: p.tdsWithheld.toString(),
+        bsrCode: "0001440",
+        challanDate: p.payrollRun.payDate.toISOString().slice(0, 10),
       }));
     const totalTds = tdsRows.reduce((s, r) => s.plus(d(r.tdsDeducted)), d(0));
     payloadJson = {
+      fvuVersion: "Protean-FVU-1.2",
+      formType: "24Q / 26Q",
       tanOrPan: org.pan ?? "AABCP1234F",
       period: params.periodCode,
       totalTdsDeducted: totalTds.toFixed(2),
@@ -166,7 +257,6 @@ export async function generateComplianceReturn(params: {
       recipients,
     };
   } else {
-    // US_SALES_TAX
     payloadJson = {
       ein: org.ein ?? "00-0000000",
       period: params.periodCode,

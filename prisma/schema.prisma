@@ -286,6 +286,32 @@ enum AnomalySeverity {
   CRITICAL
 }
 
+enum VoucherEntryMode {
+  STANDARD
+  OPTIONAL
+  MEMORANDUM
+  REVERSING
+  POST_DATED
+}
+
+enum InvoiceKind {
+  STANDARD
+  RETAINER
+  PROGRESS
+}
+
+enum QualityStatus {
+  PENDING
+  PASSED
+  FAILED
+  CONDITIONAL
+}
+
+enum PortalPartyRole {
+  CUSTOMER
+  VENDOR
+}
+
 // ============================================================================
 // CORE ORGANIZATION, AUTH & GOVERNANCE
 // ============================================================================
@@ -299,11 +325,39 @@ model Organization {
   defaultUxMode    UxMode    @default(MODERN)
   gstin            String?
   pan              String?
-  ein              String?
-  vatNumber        String?
-  addressJson      Json?
-  createdAt        DateTime  @default(now())
-  updatedAt        DateTime  @updatedAt
+  ein                 String?
+  vatNumber           String?
+  msmeUdyamNumber     String?
+  logoUrl             String?
+  enableEditLogLocked Boolean   @default(true)
+  templatePrefsJson   Json?
+  addressJson         Json?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  memberships         OrganizationMembership[]
+  portalTokens        PortalAccessToken[]
+  subscriptionAddons  SubscriptionAddon[]
+  coupons             Coupon[]
+  dunningRules        DunningRule[]
+  rfqs                RequestForQuote[]
+  travelTrips         TravelTrip[]
+  landedCosts         LandedCostAllocation[]
+  qualityTemplates    QualityTemplate[]
+  qualityRules        QualityRule[]
+  qualityInspections  QualityInspection[]
+  erpProjects         ErpProject[]
+  timesheetEntries    TimesheetEntry[]
+  documentFiles       DocumentFile[]
+  customFieldDefs     CustomFieldDef[]
+  reportingTags       ReportingTag[]
+  workflowRules       WorkflowRule[]
+  webhookEndpoints    WebhookEndpoint[]
+  contributionFunds   ContributionFund[]
+  donors              Donor[]
+  donations           Donation[]
+  salesRoutes         SalesRoute[]
+  journeyPlans        JourneyPlan[]
 
   users               User[]
   fiscalYears         FiscalYear[]
@@ -446,7 +500,8 @@ model User {
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
-  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization     Organization             @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  memberships      OrganizationMembership[]
   createdVouchers  Voucher[]         @relation("VoucherCreatedBy")
   postedVouchers   Voucher[]         @relation("VoucherPostedBy")
   approvalActions  ApprovalAction[]
@@ -731,7 +786,9 @@ model Voucher {
   voucherType      VoucherType
   postingDate      DateTime
   referenceNumber  String?
-  status           VoucherStatus @default(DRAFT)
+  status           VoucherStatus    @default(DRAFT)
+  entryMode        VoucherEntryMode @default(STANDARD)
+  recurringRule    Json?
   sourceEntityType String?
   sourceEntityId   String?
   currencyCode     String        @default("INR")
@@ -958,6 +1015,9 @@ model Party {
   phone               String?
   creditLimit         Decimal   @default(0) @db.Decimal(18, 4)
   paymentTermsDays    Int       @default(30)
+  msmeUdyamNumber     String?
+  interestRatePct     Decimal   @default(0) @db.Decimal(6, 2)
+  customerGroup       String?
   receivableAccountId String?
   payableAccountId    String?
   salespersonRef      String?
@@ -1135,6 +1195,7 @@ model SalesInvoice {
   amountPaid      Decimal        @default(0) @db.Decimal(18, 4)
   balanceDue      Decimal        @db.Decimal(18, 4)
   status          DocumentStatus @default(POSTED)
+  invoiceKind     InvoiceKind    @default(STANDARD)
   taxRegime       TaxRegime
   taxSnapshotJson Json
   costCentreId    String?
@@ -2901,4 +2962,414 @@ model BackupJob {
   createdAt      DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+// ============================================================================
+// PARITY EXTENSIONS (MULTI-ORG, PORTALS, RFQ, QUALITY, PROJECTS, CUSTOMIZATION)
+// ============================================================================
+
+model OrganizationMembership {
+  id             String   @id @default(cuid())
+  userId         String
+  organizationId String
+  role           Role     @default(ACCOUNTANT)
+  isDefault      Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId])
+  @@index([organizationId])
+}
+
+model PortalAccessToken {
+  id             String          @id @default(cuid())
+  organizationId String
+  partyId        String
+  portalRole     PortalPartyRole
+  token          String          @unique
+  expiresAt      DateTime?
+  isActive       Boolean         @default(true)
+  createdAt      DateTime        @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, partyId])
+}
+
+model SubscriptionAddon {
+  id             String   @id @default(cuid())
+  organizationId String
+  code           String
+  name           String
+  unitPrice      Decimal  @db.Decimal(18, 4)
+  currencyCode   String   @default("INR")
+  isRecurring    Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, code])
+}
+
+model Coupon {
+  id              String    @id @default(cuid())
+  organizationId  String
+  code            String
+  discountType    String    @default("PERCENT")
+  discountValue   Decimal   @db.Decimal(18, 4)
+  maxRedemptions  Int       @default(100)
+  redemptionCount Int       @default(0)
+  validUntil      DateTime?
+  isActive        Boolean   @default(true)
+  createdAt       DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, code])
+}
+
+model DunningRule {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  daysAfterDue   Int
+  actionType     String   @default("EMAIL_REMINDER")
+  retryPayment   Boolean  @default(false)
+  pauseOnMax     Boolean  @default(true)
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+model RequestForQuote {
+  id             String   @id @default(cuid())
+  organizationId String
+  rfqNumber      String
+  title          String
+  requiredByDate DateTime
+  status         String   @default("OPEN")
+  awardedPoId    String?
+  createdAt      DateTime @default(now())
+
+  organization Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  invites      RfqVendorInvite[]
+  quoteLines   RfqQuoteLine[]
+
+  @@unique([organizationId, rfqNumber])
+}
+
+model RfqVendorInvite {
+  id           String   @id @default(cuid())
+  rfqId        String
+  vendorId     String
+  score        Decimal  @default(0) @db.Decimal(6, 2)
+  quotedTotal  Decimal? @db.Decimal(18, 4)
+  leadTimeDays Int?
+  status       String   @default("INVITED")
+
+  rfq RequestForQuote @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+}
+
+model RfqQuoteLine {
+  id          String  @id @default(cuid())
+  rfqId       String
+  vendorId    String
+  itemCode    String?
+  description String
+  quantity    Decimal @db.Decimal(18, 4)
+  unitPrice   Decimal @db.Decimal(18, 4)
+  taxRatePct  Decimal @default(0) @db.Decimal(8, 4)
+
+  rfq RequestForQuote @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+}
+
+model TravelTrip {
+  id              String   @id @default(cuid())
+  organizationId  String
+  tripNumber      String
+  employeeName    String
+  destination     String
+  startDate       DateTime
+  endDate         DateTime
+  estimatedBudget Decimal  @db.Decimal(18, 4)
+  status          String   @default("APPROVED")
+  createdAt       DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, tripNumber])
+}
+
+model LandedCostAllocation {
+  id             String   @id @default(cuid())
+  organizationId String
+  grnId          String
+  costLabel      String
+  amount         Decimal  @db.Decimal(18, 4)
+  allocationMode String   @default("VALUE")
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+model QualityTemplate {
+  id               String   @id @default(cuid())
+  organizationId   String
+  code             String
+  name             String
+  sampleSizePct    Decimal  @default(10) @db.Decimal(5, 2)
+  checklistJson    Json
+  createdAt        DateTime @default(now())
+
+  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  inspections  QualityInspection[]
+
+  @@unique([organizationId, code])
+}
+
+model QualityRule {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  triggerOn      String   @default("GRN_POST")
+  blockOnFail    Boolean  @default(true)
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+model QualityInspection {
+  id               String        @id @default(cuid())
+  organizationId   String
+  inspectionNumber String
+  templateId       String?
+  sourceType       String
+  sourceId         String
+  itemId           String?
+  inspectedQty     Decimal       @db.Decimal(18, 4)
+  passedQty        Decimal       @db.Decimal(18, 4)
+  failedQty        Decimal       @default(0) @db.Decimal(18, 4)
+  status           QualityStatus @default(PENDING)
+  inspectorName    String?
+  remarks          String?
+  inspectedAt      DateTime      @default(now())
+
+  organization Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  template     QualityTemplate?        @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  lines        QualityInspectionLine[]
+
+  @@unique([organizationId, inspectionNumber])
+}
+
+model QualityInspectionLine {
+  id           String  @id @default(cuid())
+  inspectionId String
+  parameter    String
+  expectedSpec String
+  observedVal  String
+  passed       Boolean @default(true)
+
+  inspection QualityInspection @relation(fields: [inspectionId], references: [id], onDelete: Cascade)
+}
+
+model ErpProject {
+  id             String   @id @default(cuid())
+  organizationId String
+  code           String
+  name           String
+  customerId     String?
+  costCentreId   String?
+  budgetAmount   Decimal  @default(0) @db.Decimal(18, 4)
+  hourlyRate     Decimal  @default(0) @db.Decimal(18, 4)
+  status         String   @default("ACTIVE")
+  createdAt      DateTime @default(now())
+
+  organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  tasks        ProjectTask[]
+  timesheets   TimesheetEntry[]
+
+  @@unique([organizationId, code])
+}
+
+model ProjectTask {
+  id        String  @id @default(cuid())
+  projectId String
+  name      String
+  isBillable Boolean @default(true)
+
+  project ErpProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+}
+
+model TimesheetEntry {
+  id              String   @id @default(cuid())
+  organizationId  String
+  projectId       String
+  personName      String
+  taskName        String
+  workDate        DateTime
+  hours           Decimal  @db.Decimal(8, 2)
+  billableRate    Decimal  @default(0) @db.Decimal(18, 4)
+  isBillable      Boolean  @default(true)
+  status          String   @default("SUBMITTED")
+  salesInvoiceId  String?
+  createdAt       DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  project      ErpProject   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+}
+
+model DocumentFile {
+  id             String   @id @default(cuid())
+  organizationId String
+  folder         String   @default("General")
+  fileName       String
+  mimeType       String
+  sizeBytes      Int
+  entityType     String?
+  entityId       String?
+  dataUrl        String?
+  externalUrl    String?
+  uploadedBy     String?
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+model CustomFieldDef {
+  id             String   @id @default(cuid())
+  organizationId String
+  moduleName     String
+  fieldKey       String
+  label          String
+  fieldType      String   @default("TEXT")
+  optionsJson    Json?
+  isRequired     Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, moduleName, fieldKey])
+}
+
+model ReportingTag {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  valuesJson     Json
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, name])
+}
+
+model WorkflowRule {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  moduleName     String
+  triggerEvent   String
+  conditionJson  Json
+  actionType     String
+  actionConfig   Json
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+model WebhookEndpoint {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  eventName      String
+  targetUrl      String
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+model ContributionFund {
+  id             String   @id @default(cuid())
+  organizationId String
+  code           String
+  name           String
+  targetAmount   Decimal  @default(0) @db.Decimal(18, 4)
+  collectedTotal Decimal  @default(0) @db.Decimal(18, 4)
+  isRestricted   Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  donations    Donation[]
+
+  @@unique([organizationId, code])
+}
+
+model Donor {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  email          String?
+  panOrTaxId     String?
+  donorType      String   @default("INDIVIDUAL")
+  isForeign      Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  donations    Donation[]
+}
+
+model Donation {
+  id             String   @id @default(cuid())
+  organizationId String
+  receiptNumber  String
+  fundId         String
+  donorId        String
+  donationDate   DateTime
+  amount         Decimal  @db.Decimal(18, 4)
+  currencyCode   String   @default("INR")
+  form10bdRef    String?
+  createdAt      DateTime @default(now())
+
+  organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  fund         ContributionFund @relation(fields: [fundId], references: [id])
+  donor        Donor            @relation(fields: [donorId], references: [id])
+
+  @@unique([organizationId, receiptNumber])
+}
+
+model SalesRoute {
+  id              String   @id @default(cuid())
+  organizationId  String
+  code            String
+  name            String
+  regionName      String
+  salespersonName String?
+  createdAt       DateTime @default(now())
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  plans        JourneyPlan[]
+
+  @@unique([organizationId, code])
+}
+
+model JourneyPlan {
+  id             String   @id @default(cuid())
+  organizationId String
+  routeId        String
+  planDate       DateTime
+  targetVisits   Int      @default(10)
+  actualVisits   Int      @default(0)
+  collectedAmt   Decimal  @default(0) @db.Decimal(18, 4)
+  status         String   @default("PLANNED")
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  route        SalesRoute   @relation(fields: [routeId], references: [id], onDelete: Cascade)
 }

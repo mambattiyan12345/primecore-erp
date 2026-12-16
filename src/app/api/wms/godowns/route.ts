@@ -9,7 +9,8 @@ export async function GET() {
     const godowns = await prisma.godown.findMany({
       where: { organizationId: session.organizationId },
       include: {
-        bins: { orderBy: { binCode: "asc" } },
+        zones: { orderBy: { code: "asc" } },
+        bins: { include: { zone: true }, orderBy: { binCode: "asc" } },
       },
       orderBy: { code: "asc" },
     });
@@ -27,15 +28,30 @@ export async function POST(req: Request) {
     const session = await requireSession("wms:operate");
     const body = await req.json();
 
+    if (body.kind === "ZONE") {
+      const schema = z.object({
+        godownId: z.string().min(1),
+        code: z.string().min(2),
+        name: z.string().min(2),
+      });
+      const input = schema.parse(body);
+      const zone = await prisma.storageZone.create({
+        data: { godownId: input.godownId, code: input.code.trim(), name: input.name.trim() },
+      });
+      return NextResponse.json({ zone }, { status: 201 });
+    }
+
     if (body.kind === "BIN") {
       const schema = z.object({
         godownId: z.string().min(1),
+        zoneId: z.string().nullable().optional(),
         binCode: z.string().min(2),
       });
       const input = schema.parse(body);
       const bin = await prisma.storageBin.create({
         data: {
           godownId: input.godownId,
+          zoneId: input.zoneId ?? null,
           binCode: input.binCode.trim(),
         },
       });

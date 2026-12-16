@@ -81,6 +81,15 @@ export async function POST(req: Request) {
         });
       }
 
+      await tx.organizationMembership.create({
+        data: {
+          userId: user.id,
+          organizationId: org.id,
+          role: "OWNER",
+          isDefault: true,
+        },
+      });
+
       await seedDefaultCoa(tx, org.id, org.baseCurrencyCode);
 
       return { org, user };

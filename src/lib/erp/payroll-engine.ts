@@ -203,6 +203,9 @@ export async function executePayrollRun(params: {
   salaryExpenseAccountId: string;
   statutoryPayableAccountId: string;
   salaryPayableOrBankAccountId: string;
+  runType?: "REGULAR" | "OFF_CYCLE" | "BONUS" | "FULL_AND_FINAL";
+  personId?: string;
+  bonusAmount?: string;
   actorId: string;
 }) {
   return prisma.$transaction(async (tx) => {
@@ -212,10 +215,14 @@ export async function executePayrollRun(params: {
     });
 
     const people = await tx.person.findMany({
-      where: { organizationId: params.organizationId, isActive: true },
+      where: {
+        organizationId: params.organizationId,
+        isActive: true,
+        ...(params.personId ? { id: params.personId } : {}),
+      },
       include: {
         attendance: { where: { periodMonth: params.periodMonth } },
-        loans: { where: { status: "ACTIVE" } },
+        loans: { where: { status: "ACTIVE" }, include: { repayments: { where: { isDeducted: false }, orderBy: { dueDate: "asc" }, take: 1 } } },
         taxDeclarations: { orderBy: { updatedAt: "desc" }, take: 1 },
       },
       orderBy: { employeeCode: "asc" },
@@ -267,7 +274,7 @@ export async function executePayrollRun(params: {
         commissionSales = sumMoney(invoices.map((i) => i.subtotal.toString())).toFixed(2);
       }
 
-      const breakdown = computePayslipBreakdown({
+      const rawBreakdown = computePayslipBreakdown({
         workerType: person.workerType,
         monthlyCtcOrFee: person.monthlyCtcOrFee.toString(),
         basicPercent: person.basicPercent.toString(),
@@ -289,6 +296,16 @@ export async function executePayrollRun(params: {
         loanRemainingBalance: loan?.remainingBalance.toString() ?? "0",
         loanMonthlyEmi: loan?.monthlyEmi.toString() ?? "0",
       });
+
+      const extraBonus = params.bonusAmount && d(params.bonusAmount).gt(0) ? roundMoney(d(params.bonusAmount), 2) : d(0);
+      const breakdown: PayslipBreakdown = extraBonus.gt(0)
+        ? {
+            ...rawBreakdown,
+            commissionOrOt: roundMoney(d(rawBreakdown.commissionOrOt).plus(extraBonus), 2).toFixed(2),
+            grossEarnings: roundMoney(d(rawBreakdown.grossEarnings).plus(extraBonus), 2).toFixed(2),
+            netPayable: roundMoney(d(rawBreakdown.netPayable).plus(extraBonus), 2).toFixed(2),
+          }
+        : rawBreakdown;
 
       const empContrib = d(breakdown.employerEpf).plus(d(breakdown.employerEsi));
       const personExpense = roundMoney(d(breakdown.grossEarnings).plus(empContrib), 2);
@@ -327,6 +344,12 @@ export async function executePayrollRun(params: {
             status: nextRem.lte(0) ? "CLOSED" : "ACTIVE",
           },
         });
+        if (loan.repayments?.[0]) {
+          await tx.loanRepaymentSchedule.update({
+            where: { id: loan.repayments[0].id },
+            data: { isDeducted: true, deductedAt: new Date() },
+          });
+        }
       }
 
       payslipPayloads.push({
@@ -537,5 +560,74 @@ export async function disbursePayrollRun(params: {
     );
 
     return voucher;
+  });
+}
+
+export async function reversePayrollRun(params: {
+  organizationId: string;
+  payrollRunId: string;
+  reversalDate: string;
+  actorId: string;
+}) {
+  return prisma.$transaction(async (tx) => {
+    const run = await tx.payrollRun.findFirstOrThrow({
+      where: { id: params.payrollRunId, organizationId: params.organizationId },
+      include: { voucher: { include: { lines: true } } },
+    });
+
+    if (run.status === "DRAFT") {
+      throw new Error("Payroll run is already drafted/reversed");
+    }
+
+    let reversalVoucher = null;
+    if (run.voucher) {
+      const invertedLines = run.voucher.lines.map((l) => ({
+        accountId: l.accountId,
+        costCentreId: l.costCentreId,
+        partyRef: l.partyRef,
+        debitAmount: l.creditAmount.toString(),
+        creditAmount: l.debitAmount.toString(),
+        narration: `Reversal of ${run.runNumber}: ${l.narration ?? ""}`.trim(),
+      }));
+      const res = await createAndPostVoucher(
+        {
+          organizationId: params.organizationId,
+          voucherType: "PAYROLL",
+          postingDate: params.reversalDate,
+          referenceNumber: `REV-${run.runNumber}`,
+          currencyCode: run.voucher.currencyCode,
+          exchangeRate: "1",
+          narration: `Reversal of Payroll Run ${run.runNumber} (${run.periodMonth})`,
+          postImmediately: true,
+          sourceEntityType: "PayrollReversal",
+          sourceEntityId: run.id,
+          lines: invertedLines,
+        },
+        params.actorId,
+        tx
+      );
+      reversalVoucher = res.voucher;
+    }
+
+    const updatedRun = await tx.payrollRun.update({
+      where: { id: run.id },
+      data: { status: "DRAFT" },
+    });
+
+    await recordEditLog(
+      {
+        organizationId: params.organizationId,
+        entityType: "PayrollRun",
+        entityId: run.id,
+        action: "CANCEL",
+        previousJson: { status: run.status, voucherNumber: run.voucher?.voucherNumber },
+        nextJson: { status: "DRAFT", reversalVoucherNumber: reversalVoucher?.voucherNumber },
+        reason: `Reversed Payroll Run ${run.runNumber}`,
+        actorId: params.actorId,
+      },
+      tx
+    );
+
+    return { run: updatedRun, reversalVoucher };
   });
 }

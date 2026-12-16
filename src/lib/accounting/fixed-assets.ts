@@ -147,3 +147,124 @@ export async function runMonthlyDepreciation(params: {
     return { postedVoucher: voucher, schedulesCreated: results };
   });
 }
+
+/**
+ * Disposes an ACTIVE FixedAsset, computes exact Gain/Loss vs. Book Value,
+ * posts a balanced disposal Journal Voucher, and records AssetDisposal.
+ */
+export async function disposeFixedAsset(params: {
+  organizationId: string;
+  assetId: string;
+  disposalDate: string;
+  saleProceeds: string;
+  bankOrDebtorAccountId: string;
+  gainLossAccountId: string;
+  actorId: string;
+}) {
+  return prisma.$transaction(async (tx) => {
+    const org = await tx.organization.findUniqueOrThrow({
+      where: { id: params.organizationId },
+      select: { baseCurrencyCode: true },
+    });
+    const asset = await tx.fixedAsset.findFirstOrThrow({
+      where: { id: params.assetId, organizationId: params.organizationId },
+      include: { category: true },
+    });
+    if (asset.status === "DISPOSED") {
+      throw new Error("Asset is already disposed");
+    }
+
+    const proceeds = roundMoney(params.saleProceeds, 2);
+    const cost = roundMoney(asset.acquisitionCost.toString(), 2);
+    const accum = roundMoney(asset.accumulatedDepr.toString(), 2);
+    const bookVal = roundMoney(asset.currentBookValue.toString(), 2);
+    const gainOrLoss = roundMoney(proceeds.minus(bookVal), 2);
+
+    const lines: Array<{
+      accountId: string;
+      costCentreId: string | null;
+      debitAmount: string;
+      creditAmount: string;
+      narration: string;
+    }> = [];
+
+    if (proceeds.gt(0)) {
+      lines.push({
+        accountId: params.bankOrDebtorAccountId,
+        costCentreId: asset.costCentreId,
+        debitAmount: toDbDecimal(proceeds),
+        creditAmount: "0.0000",
+        narration: `Disposal proceeds for ${asset.assetCode}`,
+      });
+    }
+    if (accum.gt(0)) {
+      lines.push({
+        accountId: asset.category.accumDeprAccountId,
+        costCentreId: asset.costCentreId,
+        debitAmount: toDbDecimal(accum),
+        creditAmount: "0.0000",
+        narration: `Reverse accumulated depreciation ${asset.assetCode}`,
+      });
+    }
+    lines.push({
+      accountId: asset.category.assetAccountId,
+      costCentreId: asset.costCentreId,
+      debitAmount: "0.0000",
+      creditAmount: toDbDecimal(cost),
+      narration: `Derecognize gross cost ${asset.assetCode}`,
+    });
+
+    if (gainOrLoss.gt(0)) {
+      lines.push({
+        accountId: params.gainLossAccountId,
+        costCentreId: asset.costCentreId,
+        debitAmount: "0.0000",
+        creditAmount: toDbDecimal(gainOrLoss),
+        narration: `Gain on disposal of ${asset.assetCode}`,
+      });
+    } else if (gainOrLoss.lt(0)) {
+      lines.push({
+        accountId: params.gainLossAccountId,
+        costCentreId: asset.costCentreId,
+        debitAmount: toDbDecimal(gainOrLoss.abs()),
+        creditAmount: "0.0000",
+        narration: `Loss on disposal of ${asset.assetCode}`,
+      });
+    }
+
+    const { voucher } = await createAndPostVoucher(
+      {
+        organizationId: params.organizationId,
+        voucherType: "JOURNAL",
+        postingDate: params.disposalDate,
+        currencyCode: org.baseCurrencyCode,
+        exchangeRate: "1",
+        narration: `Asset Disposal ${asset.assetCode} (${asset.name})`,
+        postImmediately: true,
+        sourceEntityType: "AssetDisposal",
+        sourceEntityId: asset.id,
+        lines,
+      },
+      params.actorId,
+      tx
+    );
+
+    const disposal = await tx.assetDisposal.create({
+      data: {
+        assetId: asset.id,
+        disposalDate: new Date(params.disposalDate),
+        proceedsAmount: toDbDecimal(proceeds),
+        bookValueAtSale: toDbDecimal(bookVal),
+        gainOrLoss: toDbDecimal(gainOrLoss),
+        voucherId: voucher.id,
+      },
+    });
+
+    await tx.fixedAsset.update({
+      where: { id: asset.id },
+      data: { status: "DISPOSED", currentBookValue: "0.0000" },
+    });
+
+    return { disposal, voucher };
+  });
+}

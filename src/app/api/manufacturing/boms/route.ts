@@ -28,6 +28,7 @@ export async function GET() {
           outputItem: true,
           routing: true,
           components: { include: { item: true }, orderBy: { lineOrder: "asc" } },
+          byProducts: { include: { item: true } },
         },
         orderBy: { bomCode: "asc" },
       }),
@@ -121,6 +122,15 @@ export async function POST(req: Request) {
             })
           )
           .min(1),
+        byProducts: z
+          .array(
+            z.object({
+              itemId: z.string().min(1),
+              qtyPerBatch: z.string().refine((v) => d(v).gt(0)),
+              recoveryValue: z.string().default("0"),
+            })
+          )
+          .optional(),
       });
       const input = schema.parse(body);
       const bom = await prisma.billOfMaterial.create({
@@ -140,8 +150,19 @@ export async function POST(req: Request) {
               scrapPercent: toDbDecimal(c.scrapPercent, 2),
             })),
           },
+          ...(input.byProducts && input.byProducts.length > 0
+            ? {
+                byProducts: {
+                  create: input.byProducts.map((bp) => ({
+                    itemId: bp.itemId,
+                    qtyPerBatch: toDbDecimal(bp.qtyPerBatch),
+                    recoveryValue: toDbDecimal(bp.recoveryValue),
+                  })),
+                },
+              }
+            : {}),
         },
-        include: { outputItem: true, components: { include: { item: true } } },
+        include: { outputItem: true, components: { include: { item: true } }, byProducts: { include: { item: true } } },
       });
       return NextResponse.json({ bom }, { status: 201 });
     }

@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 
 export default function AnomaliesForecastPage() {
-  const [alerts, setAlerts] = useState<Array<{ id: string; ruleCode: string; severity: string; message: string }>>([]);
+  const [alerts, setAlerts] = useState<Array<{ id: string; ruleCode: string; severity: string; message: string; isResolved: boolean }>>([]);
   const [forecasts, setForecasts] = useState<Array<{ id: string; horizonDays: number; openingCash: string; projectedInflow: string; projectedOutflow: string; projectedClosing: string; lines: Array<{ id: string; bucketLabel: string; inflowAmount: string; outflowAmount: string; netCashflow: string }> }>>([]);
 
   async function load() {
@@ -27,6 +27,15 @@ export default function AnomaliesForecastPage() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ kind: "ANOMALY_SCAN" }),
+    });
+    await load();
+  }
+
+  async function handleResolve(alertId: string) {
+    await fetch("/api/intelligence", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ alertId, isResolved: true }),
     });
     await load();
   }
@@ -62,11 +71,18 @@ export default function AnomaliesForecastPage() {
             ) : (
               alerts.map((a) => (
                 <div key={a.id} className="rounded border p-2.5">
-                  <div className="flex justify-between font-semibold">
+                  <div className="flex items-center justify-between gap-2 font-semibold">
                     <span>{a.ruleCode}</span>
-                    <Badge variant={a.severity === "CRITICAL" || a.severity === "HIGH" ? "destructive" : "warning"}>
-                      {a.severity}
-                    </Badge>
+                    <div className="flex items-center gap-1.5">
+                      <Badge variant={a.isResolved ? "success" : a.severity === "CRITICAL" || a.severity === "HIGH" ? "destructive" : "warning"}>
+                        {a.isResolved ? "RESOLVED" : a.severity}
+                      </Badge>
+                      {!a.isResolved && (
+                        <Button size="sm" variant="outline" onClick={() => handleResolve(a.id)}>
+                          Resolve
+                        </Button>
+                      )}
+                    </div>
                   </div>
                   <p className="mt-1 text-muted-foreground">{a.message}</p>
                 </div>

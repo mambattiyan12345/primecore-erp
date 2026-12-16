@@ -11,7 +11,10 @@ export async function GET() {
     const [loans, declarations] = await Promise.all([
       prisma.loanAdvance.findMany({
         where: { organizationId: session.organizationId },
-        include: { person: { select: { employeeCode: true, fullName: true } } },
+        include: {
+          person: { select: { employeeCode: true, fullName: true } },
+          repayments: { orderBy: { dueDate: "asc" } },
+        },
         orderBy: { disbursedDate: "desc" },
       }),
       prisma.taxDeclarationPOI.findMany({

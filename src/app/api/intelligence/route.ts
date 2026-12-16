@@ -65,6 +65,28 @@ export async function POST(req: Request) {
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: error.errors[0]?.message }, { status: 400 });
     }
-    return NextResponse.json({ error: "Intelligence operation failed" }, { status: 400 });
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Intelligence operation failed" },
+      { status: 400 }
+    );
+  }
+}
+
+export async function PATCH(req: Request) {
+  try {
+    const session = await requireSession("reports:read");
+    const { alertId, isResolved } = z
+      .object({ alertId: z.string().min(1), isResolved: z.boolean().default(true) })
+      .parse(await req.json());
+    const alert = await prisma.anomalyAlert.update({
+      where: { id: alertId, organizationId: session.organizationId },
+      data: { isResolved },
+    });
+    return NextResponse.json({ alert });
+  } catch (error) {
+    if (error instanceof AuthError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
+    return NextResponse.json({ error: "Failed to update anomaly status" }, { status: 400 });
   }
 }

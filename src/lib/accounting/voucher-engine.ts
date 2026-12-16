@@ -45,6 +45,9 @@ export const createVoucherSchema = z
       "FOREX_REVAL",
       "DEF_REV",
     ]),
+    entryMode: z
+      .enum(["STANDARD", "OPTIONAL", "MEMORANDUM", "REVERSING", "POST_DATED"])
+      .default("STANDARD"),
     postingDate: z.string().min(1),
     referenceNumber: z.string().nullable().optional(),
     currencyCode: z.string().min(3).max(5).default("INR"),
@@ -185,14 +188,21 @@ export async function createAndPostVoucher(
       tx
     );
 
+    const isProvisional =
+      parsed.entryMode === "OPTIONAL" ||
+      parsed.entryMode === "MEMORANDUM" ||
+      parsed.entryMode === "POST_DATED";
+    const shouldPost = parsed.postImmediately && !isProvisional;
+
     const voucher = await tx.voucher.create({
       data: {
         organizationId: parsed.organizationId,
         voucherNumber,
         voucherType: parsed.voucherType,
+        entryMode: parsed.entryMode,
         postingDate,
         referenceNumber: parsed.referenceNumber ?? null,
-        status: parsed.postImmediately ? "POSTED" : "DRAFT",
+        status: shouldPost ? "POSTED" : "DRAFT",
         sourceEntityType: parsed.sourceEntityType ?? null,
         sourceEntityId: parsed.sourceEntityId ?? null,
         currencyCode: parsed.currencyCode,
@@ -205,8 +215,8 @@ export async function createAndPostVoucher(
           | undefined,
         narration: parsed.narration ?? null,
         createdById: actorId,
-        postedById: parsed.postImmediately ? actorId : null,
-        postedAt: parsed.postImmediately ? new Date() : null,
+        postedById: shouldPost ? actorId : null,
+        postedAt: shouldPost ? new Date() : null,
         lines: {
           create: computedLines,
         },
@@ -223,7 +233,7 @@ export async function createAndPostVoucher(
     });
 
     let approvalRequest = null;
-    if (parsed.postImmediately) {
+    if (shouldPost) {
       approvalRequest = await evaluateAndTriggerApproval(
         {
           organizationId: parsed.organizationId,

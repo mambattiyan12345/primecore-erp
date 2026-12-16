@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { AuthError, requireSession } from "@/lib/auth/session";
-import { d, toDbDecimal } from "@/lib/decimal";
+import { d, divMoney, toDbDecimal, toMoneyString } from "@/lib/decimal";
 import {
   createCustomerSubscription,
   recognizeDueDeferredRevenue,
@@ -11,7 +11,7 @@ import {
 export async function GET() {
   try {
     const session = await requireSession("sales:read");
-    const [plans, subscriptions] = await Promise.all([
+    const [plans, subscriptions, addons, coupons, dunningRules] = await Promise.all([
       prisma.subscriptionPlan.findMany({
         where: { organizationId: session.organizationId },
         include: {
@@ -31,9 +31,47 @@ export async function GET() {
         },
         orderBy: { createdAt: "desc" },
       }),
+      prisma.subscriptionAddon.findMany({
+        where: { organizationId: session.organizationId },
+        orderBy: { code: "asc" },
+      }),
+      prisma.coupon.findMany({
+        where: { organizationId: session.organizationId },
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.dunningRule.findMany({
+        where: { organizationId: session.organizationId },
+        orderBy: { daysAfterDue: "asc" },
+      }),
     ]);
 
-    return NextResponse.json({ plans, subscriptions });
+    const activeSubs = subscriptions.filter((s) => s.status === "ACTIVE");
+    const mrr = activeSubs.reduce((acc, s) => {
+      const price = d(s.plan.price.toString());
+      const monthly =
+        s.plan.billingInterval === "ANNUAL"
+          ? divMoney(price, 12, 4)
+          : s.plan.billingInterval === "QUARTERLY"
+          ? divMoney(price, 3, 4)
+          : price;
+      return acc.plus(monthly);
+    }, d(0));
+    const arr = mrr.times(12);
+    const churnCount = subscriptions.filter((s) => s.status === "CANCELLED").length;
+
+    return NextResponse.json({
+      plans,
+      subscriptions,
+      addons,
+      coupons,
+      dunningRules,
+      metrics: {
+        activeCount: activeSubs.length,
+        churnCount,
+        mrr: toMoneyString(mrr),
+        arr: toMoneyString(arr),
+      },
+    });
   } catch (error) {
     if (error instanceof AuthError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
@@ -71,6 +109,79 @@ export async function POST(req: Request) {
         },
       });
       return NextResponse.json({ plan }, { status: 201 });
+    }
+
+    if (body.kind === "ADDON") {
+      const schema = z.object({
+        code: z.string().min(2),
+        name: z.string().min(2),
+        unitPrice: z.string().refine((v) => d(v).gt(0)),
+        isRecurring: z.boolean().default(true),
+      });
+      const input = schema.parse(body);
+      const addon = await prisma.subscriptionAddon.create({
+        data: {
+          organizationId: session.organizationId,
+          code: input.code.trim().toUpperCase(),
+          name: input.name.trim(),
+          unitPrice: toDbDecimal(input.unitPrice),
+          isRecurring: input.isRecurring,
+        },
+      });
+      return NextResponse.json({ addon }, { status: 201 });
+    }
+
+    if (body.kind === "COUPON") {
+      const schema = z.object({
+        code: z.string().min(2),
+        discountType: z.enum(["PERCENT", "FIXED"]).default("PERCENT"),
+        discountValue: z.string().refine((v) => d(v).gt(0)),
+        maxRedemptions: z.coerce.number().int().positive().default(100),
+      });
+      const input = schema.parse(body);
+      const coupon = await prisma.coupon.create({
+        data: {
+          organizationId: session.organizationId,
+          code: input.code.trim().toUpperCase(),
+          discountType: input.discountType,
+          discountValue: toDbDecimal(input.discountValue),
+          maxRedemptions: input.maxRedemptions,
+        },
+      });
+      return NextResponse.json({ coupon }, { status: 201 });
+    }
+
+    if (body.kind === "DUNNING_RULE") {
+      const schema = z.object({
+        name: z.string().min(2),
+        daysAfterDue: z.coerce.number().int().positive(),
+        actionType: z.string().default("EMAIL_REMINDER"),
+        retryPayment: z.boolean().default(true),
+      });
+      const input = schema.parse(body);
+      const dunningRule = await prisma.dunningRule.create({
+        data: {
+          organizationId: session.organizationId,
+          name: input.name,
+          daysAfterDue: input.daysAfterDue,
+          actionType: input.actionType,
+          retryPayment: input.retryPayment,
+        },
+      });
+      return NextResponse.json({ dunningRule }, { status: 201 });
+    }
+
+    if (body.kind === "STATUS") {
+      const schema = z.object({
+        subscriptionId: z.string().min(1),
+        status: z.enum(["ACTIVE", "PAUSED", "CANCELLED", "EXPIRED"]),
+      });
+      const input = schema.parse(body);
+      const updated = await prisma.customerSubscription.update({
+        where: { id: input.subscriptionId, organizationId: session.organizationId },
+        data: { status: input.status },
+      });
+      return NextResponse.json({ subscription: updated });
     }
 
     if (body.kind === "SUBSCRIBE") {

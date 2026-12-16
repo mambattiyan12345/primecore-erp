@@ -3,7 +3,18 @@ import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { AuthError, requireSession } from "@/lib/auth/session";
 import { d, toDbDecimal } from "@/lib/decimal";
-import { runMonthlyDepreciation } from "@/lib/accounting/fixed-assets";
+import { disposeFixedAsset, runMonthlyDepreciation } from "@/lib/accounting/fixed-assets";
+
+const createCategorySchema = z.object({
+  action: z.literal("CREATE_CATEGORY"),
+  name: z.string().min(2),
+  method: z.enum(["SLM", "WDV"]).default("SLM"),
+  ratePercent: z.string().refine((v) => d(v).gte(0)),
+  usefulLifeMonths: z.coerce.number().int().positive().default(60),
+  assetAccountId: z.string().min(1),
+  accumDeprAccountId: z.string().min(1),
+  deprExpenseAccountId: z.string().min(1),
+});
 
 const createAssetSchema = z.object({
   categoryId: z.string().min(1),
@@ -14,11 +25,21 @@ const createAssetSchema = z.object({
   salvageValue: z.string().refine((v) => d(v).gte(0)).default("0"),
   costCentreId: z.string().nullable().optional(),
   location: z.string().nullable().optional(),
+  serialTag: z.string().nullable().optional(),
 });
 
 const runDeprSchema = z.object({
   action: z.literal("RUN_DEPRECIATION"),
   periodDate: z.string().min(1),
+});
+
+const disposeSchema = z.object({
+  action: z.literal("DISPOSE"),
+  assetId: z.string().min(1),
+  disposalDate: z.string().min(1),
+  saleProceeds: z.string().refine((v) => d(v).gte(0)),
+  bankOrDebtorAccountId: z.string().min(1),
+  gainLossAccountId: z.string().min(1),
 });
 
 export async function GET() {
@@ -33,7 +54,8 @@ export async function GET() {
         include: {
           category: true,
           costCentre: true,
-          schedules: { orderBy: { periodDate: "desc" }, take: 3 },
+          schedules: { orderBy: { periodDate: "desc" }, take: 12 },
+          disposals: true,
         },
         orderBy: { assetCode: "asc" },
       }),
@@ -53,11 +75,38 @@ export async function POST(req: Request) {
     const session = await requireSession("assets:manage");
     const body = await req.json();
 
+    if (body.action === "CREATE_CATEGORY") {
+      const input = createCategorySchema.parse(body);
+      const category = await prisma.fixedAssetCategory.create({
+        data: {
+          organizationId: session.organizationId,
+          name: input.name,
+          method: input.method,
+          ratePercent: toDbDecimal(input.ratePercent, 2),
+          usefulLifeMonths: input.usefulLifeMonths,
+          assetAccountId: input.assetAccountId,
+          accumDeprAccountId: input.accumDeprAccountId,
+          deprExpenseAccountId: input.deprExpenseAccountId,
+        },
+      });
+      return NextResponse.json({ category }, { status: 201 });
+    }
+
     if (body.action === "RUN_DEPRECIATION") {
       const { periodDate } = runDeprSchema.parse(body);
       const result = await runMonthlyDepreciation({
         organizationId: session.organizationId,
         periodDate,
+        actorId: session.userId,
+      });
+      return NextResponse.json(result, { status: 201 });
+    }
+
+    if (body.action === "DISPOSE") {
+      const input = disposeSchema.parse(body);
+      const result = await disposeFixedAsset({
+        organizationId: session.organizationId,
+        ...input,
         actorId: session.userId,
       });
       return NextResponse.json(result, { status: 201 });
@@ -76,6 +125,7 @@ export async function POST(req: Request) {
         currentBookValue: toDbDecimal(input.acquisitionCost),
         costCentreId: input.costCentreId ?? null,
         location: input.location ?? null,
+        serialTag: input.serialTag ?? null,
       },
       include: { category: true },
     });
