@@ -1,0 +1,325 @@
+import type { AccountNature, BalanceSide, Prisma } from "@prisma/client";
+
+export interface DefaultAccountGroupSpec {
+  code: string;
+  name: string;
+  nature: AccountNature;
+  parentCode?: string;
+  scheduleIIICode: string;
+  accounts?: Array<{
+    code: string;
+    name: string;
+    isBankOrCash?: boolean;
+    isControlAccount?: boolean;
+    openingSide?: BalanceSide;
+    taxCode?: string;
+  }>;
+}
+
+/**
+ * Complete 28 TallyPrime Account Groups (15 Primary + 13 Sub-Groups)
+ * mapped to Schedule III financial reporting lines.
+ */
+export const TALLY_28_GROUPS: DefaultAccountGroupSpec[] = [
+  // 1-15 Primary Groups
+  {
+    code: "GRP-CAP",
+    name: "Capital Account",
+    nature: "EQUITY",
+    scheduleIIICode: "BS_EQ_CAP",
+    accounts: [
+      { code: "3000", name: "Equity Share Capital", openingSide: "CR" },
+    ],
+  },
+  {
+    code: "GRP-LOAN-LIAB",
+    name: "Loans (Liability)",
+    nature: "LIABILITY",
+    scheduleIIICode: "BS_NCL_BORR",
+  },
+  {
+    code: "GRP-CL",
+    name: "Current Liabilities",
+    nature: "LIABILITY",
+    scheduleIIICode: "BS_CL_OTHER",
+    accounts: [
+      { code: "2200", name: "Unearned / Deferred Subscription Revenue", openingSide: "CR" },
+      { code: "2300", name: "Net Salaries & Contractor Payable", openingSide: "CR" },
+    ],
+  },
+  {
+    code: "GRP-FA",
+    name: "Fixed Assets",
+    nature: "ASSET",
+    scheduleIIICode: "BS_NCA_PPE",
+    accounts: [
+      { code: "1500", name: "Plant & Machinery", openingSide: "DR" },
+      { code: "1510", name: "Computer & IT Equipment", openingSide: "DR" },
+      { code: "1590", name: "Accumulated Depreciation", openingSide: "CR" },
+    ],
+  },
+  {
+    code: "GRP-INV",
+    name: "Investments",
+    nature: "ASSET",
+    scheduleIIICode: "BS_NCA_INV",
+  },
+  {
+    code: "GRP-CA",
+    name: "Current Assets",
+    nature: "ASSET",
+    scheduleIIICode: "BS_CA_OTHER",
+  },
+  {
+    code: "GRP-BRANCH",
+    name: "Branch / Divisions",
+    nature: "ASSET",
+    scheduleIIICode: "BS_CA_OTHER",
+  },
+  {
+    code: "GRP-MISC-EXP",
+    name: "Misc. Expenses (ASSET)",
+    nature: "ASSET",
+    scheduleIIICode: "BS_NCA_OTHER",
+  },
+  {
+    code: "GRP-SUSPENSE",
+    name: "Suspense A/c",
+    nature: "LIABILITY",
+    scheduleIIICode: "BS_CL_OTHER",
+  },
+  {
+    code: "GRP-REV",
+    name: "Sales Accounts",
+    nature: "INCOME",
+    scheduleIIICode: "PL_REV_OPS",
+    accounts: [
+      { code: "4000", name: "Sales Revenue - Domestic", openingSide: "CR" },
+      { code: "4010", name: "Sales Revenue - Export", openingSide: "CR" },
+    ],
+  },
+  {
+    code: "GRP-PURCH",
+    name: "Purchase Accounts",
+    nature: "EXPENSE",
+    scheduleIIICode: "PL_EXP_COGS",
+    accounts: [
+      { code: "5000", name: "Cost of Goods Sold / Purchases", openingSide: "DR" },
+    ],
+  },
+  {
+    code: "GRP-DIR-INC",
+    name: "Direct Incomes",
+    nature: "INCOME",
+    scheduleIIICode: "PL_REV_OPS",
+    accounts: [
+      { code: "4300", name: "Scrap & By-Product Recovery Income", openingSide: "CR" },
+    ],
+  },
+  {
+    code: "GRP-IND-INC",
+    name: "Indirect Incomes",
+    nature: "INCOME",
+    scheduleIIICode: "PL_REV_OTHER",
+    accounts: [
+      { code: "4200", name: "Realized / Unrealized Forex Gain", openingSide: "CR" },
+    ],
+  },
+  {
+    code: "GRP-DIR-EXP",
+    name: "Direct Expenses",
+    nature: "EXPENSE",
+    scheduleIIICode: "PL_EXP_COGM",
+    accounts: [
+      { code: "5100", name: "Manufacturing Overhead Absorption", openingSide: "CR" },
+    ],
+  },
+  {
+    code: "GRP-IND-EXP",
+    name: "Indirect Expenses",
+    nature: "EXPENSE",
+    scheduleIIICode: "PL_EXP_OTHER",
+    accounts: [
+      { code: "6000", name: "Salaries & Wages", openingSide: "DR" },
+      { code: "6100", name: "Office Rent & Utilities", openingSide: "DR" },
+      { code: "6200", name: "Depreciation Expense", openingSide: "DR" },
+      { code: "6300", name: "Realized / Unrealized Forex Loss", openingSide: "DR" },
+    ],
+  },
+
+  // 16-28 Sub-Groups
+  {
+    code: "GRP-RESERVES",
+    name: "Reserves & Surplus",
+    nature: "EQUITY",
+    parentCode: "GRP-CAP",
+    scheduleIIICode: "BS_EQ_RES",
+    accounts: [
+      { code: "3100", name: "Retained Earnings / Surplus", openingSide: "CR" },
+    ],
+  },
+  {
+    code: "GRP-BANK-OD",
+    name: "Bank OD A/c",
+    nature: "LIABILITY",
+    parentCode: "GRP-LOAN-LIAB",
+    scheduleIIICode: "BS_CL_BORR",
+  },
+  {
+    code: "GRP-SEC-LOAN",
+    name: "Secured Loans",
+    nature: "LIABILITY",
+    parentCode: "GRP-LOAN-LIAB",
+    scheduleIIICode: "BS_NCL_BORR",
+  },
+  {
+    code: "GRP-UNSEC-LOAN",
+    name: "Unsecured Loans",
+    nature: "LIABILITY",
+    parentCode: "GRP-LOAN-LIAB",
+    scheduleIIICode: "BS_NCL_BORR",
+  },
+  {
+    code: "GRP-CL-TAX",
+    name: "Duties & Taxes",
+    nature: "LIABILITY",
+    parentCode: "GRP-CL",
+    scheduleIIICode: "BS_CL_TAX",
+    accounts: [
+      { code: "2100", name: "Output GST / Sales Tax / VAT Payable", openingSide: "CR", taxCode: "OUTPUT_TAX" },
+      { code: "2150", name: "Statutory Payroll Payables (EPF/ESI/PT/TDS)", openingSide: "CR" },
+    ],
+  },
+  {
+    code: "GRP-PROVISIONS",
+    name: "Provisions",
+    nature: "LIABILITY",
+    parentCode: "GRP-CL",
+    scheduleIIICode: "BS_CL_PROV",
+  },
+  {
+    code: "GRP-CL-AP",
+    name: "Sundry Creditors",
+    nature: "LIABILITY",
+    parentCode: "GRP-CL",
+    scheduleIIICode: "BS_CL_TP",
+    accounts: [
+      { code: "2000", name: "Accounts Payable Control", isControlAccount: true, openingSide: "CR" },
+    ],
+  },
+  {
+    code: "GRP-STOCK",
+    name: "Stock-in-Hand",
+    nature: "ASSET",
+    parentCode: "GRP-CA",
+    scheduleIIICode: "BS_CA_INV",
+    accounts: [
+      { code: "1300", name: "Inventory / Stock-in-Hand", isControlAccount: true, openingSide: "DR" },
+      { code: "1400", name: "Work-in-Progress (WIP)", openingSide: "DR" },
+    ],
+  },
+  {
+    code: "GRP-DEPOSITS",
+    name: "Deposits (Asset)",
+    nature: "ASSET",
+    parentCode: "GRP-CA",
+    scheduleIIICode: "BS_CA_OTHER",
+  },
+  {
+    code: "GRP-LOAN-ADV",
+    name: "Loans & Advances (Asset)",
+    nature: "ASSET",
+    parentCode: "GRP-CA",
+    scheduleIIICode: "BS_CA_LOANS",
+    accounts: [
+      { code: "1200", name: "Input GST / VAT Credit Receivable", openingSide: "DR", taxCode: "INPUT_TAX" },
+    ],
+  },
+  {
+    code: "GRP-CA-AR",
+    name: "Sundry Debtors",
+    nature: "ASSET",
+    parentCode: "GRP-CA",
+    scheduleIIICode: "BS_CA_TR",
+    accounts: [
+      { code: "1100", name: "Accounts Receivable Control", isControlAccount: true, openingSide: "DR" },
+    ],
+  },
+  {
+    code: "GRP-CA-CASH",
+    name: "Cash-in-Hand",
+    nature: "ASSET",
+    parentCode: "GRP-CA",
+    scheduleIIICode: "BS_CA_CASH",
+    accounts: [
+      { code: "1000", name: "Cash-in-Hand", isBankOrCash: true, openingSide: "DR" },
+      { code: "1020", name: "Petty Cash Account", isBankOrCash: true, openingSide: "DR" },
+    ],
+  },
+  {
+    code: "GRP-CA-BANK",
+    name: "Bank Accounts",
+    nature: "ASSET",
+    parentCode: "GRP-CA",
+    scheduleIIICode: "BS_CA_CASH",
+    accounts: [
+      { code: "1010", name: "Primary Operating Bank Account", isBankOrCash: true, openingSide: "DR" },
+      { code: "1030", name: "POS Card & UPI Clearing Account", isBankOrCash: true, openingSide: "DR" },
+    ],
+  },
+];
+
+export const DEFAULT_COA_SPEC = TALLY_28_GROUPS;
+
+export async function seedDefaultCoa(
+  tx: Prisma.TransactionClient,
+  organizationId: string,
+  baseCurrencyCode: string
+) {
+  const groupIdByCode = new Map<string, string>();
+  const accountMap = new Map<string, string>();
+
+  // Pass 1: Create/upsert all 28 groups
+  for (const grp of TALLY_28_GROUPS) {
+    const parentId = grp.parentCode ? groupIdByCode.get(grp.parentCode) ?? null : null;
+    const group = await tx.accountGroup.upsert({
+      where: { organizationId_code: { organizationId, code: grp.code } },
+      create: {
+        organizationId,
+        code: grp.code,
+        name: grp.name,
+        nature: grp.nature,
+        parentId,
+        scheduleIIICode: grp.scheduleIIICode,
+        isSystem: true,
+      },
+      update: { parentId },
+    });
+    groupIdByCode.set(grp.code, group.id);
+  }
+
+  // Pass 2: Seed mandatory ERP system ledgers
+  for (const grp of TALLY_28_GROUPS) {
+    const groupId = groupIdByCode.get(grp.code)!;
+    for (const acc of grp.accounts ?? []) {
+      const ledger = await tx.ledgerAccount.upsert({
+        where: { organizationId_code: { organizationId, code: acc.code } },
+        create: {
+          organizationId,
+          code: acc.code,
+          name: acc.name,
+          groupId,
+          currencyCode: baseCurrencyCode,
+          isBankOrCash: Boolean(acc.isBankOrCash),
+          isControlAccount: Boolean(acc.isControlAccount),
+          openingSide: acc.openingSide ?? "DR",
+          taxCode: acc.taxCode ?? null,
+        },
+        update: {},
+      });
+      accountMap.set(acc.code, ledger.id);
+    }
+  }
+
+  return accountMap;
+}

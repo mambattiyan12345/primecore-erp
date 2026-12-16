@@ -1,0 +1,98 @@
+"use client";
+
+import React, { createContext, useContext, useState, useEffect, useCallback } from "react";
+import type { ErpRole, ErpUxMode } from "@/types/auth";
+import type { SupportedTaxRegime } from "@/types/tax";
+
+interface ErpContextValue {
+  user: {
+    id: string;
+    email: string;
+    fullName: string;
+    role: ErpRole;
+  };
+  organization: {
+    id: string;
+    name: string;
+    baseCurrencyCode: string;
+  };
+  uxMode: ErpUxMode;
+  setUxMode: (mode: ErpUxMode) => Promise<void>;
+  activeTaxRegime: SupportedTaxRegime;
+  setActiveTaxRegime: (regime: SupportedTaxRegime) => Promise<void>;
+  goToOpen: boolean;
+  setGoToOpen: React.Dispatch<React.SetStateAction<boolean>>;
+}
+
+const ErpContext = createContext<ErpContextValue | null>(null);
+
+export function ErpProvider({
+  initialUser,
+  initialOrganization,
+  initialUxMode,
+  initialTaxRegime,
+  children,
+}: {
+  initialUser: ErpContextValue["user"];
+  initialOrganization: ErpContextValue["organization"];
+  initialUxMode: ErpUxMode;
+  initialTaxRegime: SupportedTaxRegime;
+  children: React.ReactNode;
+}) {
+  const [uxMode, setUxModeState] = useState<ErpUxMode>(initialUxMode);
+  const [activeTaxRegime, setActiveTaxRegimeState] =
+    useState<SupportedTaxRegime>(initialTaxRegime);
+  const [goToOpen, setGoToOpen] = useState(false);
+
+  const setUxMode = useCallback(async (mode: ErpUxMode) => {
+    setUxModeState(mode);
+    await fetch("/api/organization/context", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preferredUxMode: mode }),
+    });
+  }, []);
+
+  const setActiveTaxRegime = useCallback(async (regime: SupportedTaxRegime) => {
+    setActiveTaxRegimeState(regime);
+    await fetch("/api/organization/context", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ activeTaxRegime: regime }),
+    });
+  }, []);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (uxMode === "POWER") {
+      root.classList.add("power-mode");
+    } else {
+      root.classList.remove("power-mode");
+    }
+  }, [uxMode]);
+
+  return (
+    <ErpContext.Provider
+      value={{
+        user: initialUser,
+        organization: initialOrganization,
+        uxMode,
+        setUxMode,
+        activeTaxRegime,
+        setActiveTaxRegime,
+        goToOpen,
+        setGoToOpen,
+      }}
+    >
+      {children}
+    </ErpContext.Provider>
+  );
+}
+
+export function useErp() {
+  const ctx = useContext(ErpContext);
+  if (!ctx) {
+    throw new Error("useErp must be used inside ErpProvider");
+  }
+  return ctx;
+}
