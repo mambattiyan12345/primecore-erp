@@ -22,6 +22,12 @@ interface ErpContextValue {
   setActiveTaxRegime: (regime: SupportedTaxRegime) => Promise<void>;
   goToOpen: boolean;
   setGoToOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  findOpen: boolean;
+  setFindOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  altCOpen: boolean;
+  setAltCOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  helpOpen: boolean;
+  setHelpOpen: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
 const ErpContext = createContext<ErpContextValue | null>(null);
@@ -43,6 +49,9 @@ export function ErpProvider({
   const [activeTaxRegime, setActiveTaxRegimeState] =
     useState<SupportedTaxRegime>(initialTaxRegime);
   const [goToOpen, setGoToOpen] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [altCOpen, setAltCOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
 
   const setUxMode = useCallback(async (mode: ErpUxMode) => {
     setUxModeState(mode);
@@ -82,6 +91,12 @@ export function ErpProvider({
         setActiveTaxRegime,
         goToOpen,
         setGoToOpen,
+        findOpen,
+        setFindOpen,
+        altCOpen,
+        setAltCOpen,
+        helpOpen,
+        setHelpOpen,
       }}
     >
       {children}

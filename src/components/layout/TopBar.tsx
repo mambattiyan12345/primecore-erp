@@ -32,6 +32,7 @@ import {
   RefreshCw,
   ScanText,
   Scale,
+  Search,
   ShieldCheck,
   ShoppingBag,
   ShoppingCart,
@@ -59,6 +60,7 @@ export const PHASE1_NAV_ITEMS = [
   { href: "/accounting/fixed-assets", label: "Fixed Assets", shortcut: "A", icon: Building2, section: "Phase 1: Core Financials" },
   { href: "/accounting/forex", label: "Multi-Currency & Forex", shortcut: "X", icon: Coins, section: "Phase 1: Core Financials" },
   { href: "/reports/financials", label: "Financials & Schedule III", shortcut: "R", icon: FileSpreadsheet, section: "Phase 1: Core Financials" },
+  { href: "/reports/suite?report=statistics", label: "Display More Reports", shortcut: "D", icon: FileSpreadsheet, section: "Phase 6–8: Banking, Compliance & AI" },
   { href: "/settings/approvals", label: "Approval Workflows", shortcut: "W", icon: ShieldCheck, section: "Phase 1: Core Financials" },
   { href: "/settings/locking-audit", label: "Locks & MCA Edit Log", shortcut: "L", icon: Lock, section: "Phase 1: Core Financials" },
   { href: "/sales/customers", label: "Customers & Vendors", shortcut: "P", icon: Users, section: "Phase 2: O2C, P2P, Spend & POS" },
@@ -88,8 +90,16 @@ export const PHASE1_NAV_ITEMS = [
 ];
 
 export function TopBar() {
-  const { user, organization, uxMode, setUxMode, activeTaxRegime, setActiveTaxRegime, setGoToOpen } =
-    useErp();
+  const {
+    user,
+    organization,
+    uxMode,
+    setUxMode,
+    activeTaxRegime,
+    setActiveTaxRegime,
+    setGoToOpen,
+    setFindOpen,
+  } = useErp();
   const [dark, setDark] = useState(false);
   const router = useRouter();
 
@@ -121,6 +131,17 @@ export function TopBar() {
           title="Go To (Alt+G)"
         >
           Go To <kbd className="ml-1 rounded bg-muted px-1 py-0.5 text-[10px]">Alt+G</kbd>
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => setFindOpen(true)}
+          className="hidden lg:inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+          title="Find details entered in masters and transactions (Alt+F)"
+        >
+          <Search className="h-3.5 w-3.5" />
+          <span>Find in masters & transactions</span>
+          <kbd className="rounded bg-muted px-1 py-0.5 text-[10px]">Alt+F</kbd>
         </Button>
       </div>
 

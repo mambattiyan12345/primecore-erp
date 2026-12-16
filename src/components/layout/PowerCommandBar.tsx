@@ -1,10 +1,17 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import { ChevronDown, ChevronRight, HelpCircle, Printer, Search, Share2 } from "lucide-react";
 import { useErp } from "@/components/layout/ErpContext";
 import { PHASE1_NAV_ITEMS } from "@/components/layout/TopBar";
+import {
+  COMMON_REPORTS,
+  GO_TO_QUICK_ACTIONS,
+  PREDEFINED_SAVED_VIEWS,
+  REPORT_CATEGORIES,
+} from "@/lib/erp/report-catalog";
 import { Input, Select } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 
@@ -19,10 +26,46 @@ const POWER_SHORTCUTS = [
   { key: "F10", label: "POS", href: "/pos/register" },
 ];
 
+interface CustomSavedView {
+  id: string;
+  label: string;
+  href: string;
+}
+
+interface SearchHit {
+  id: string;
+  kind: string;
+  title: string;
+  subtitle: string;
+  href: string;
+  badge: string;
+}
+
 export function PowerCommandBar() {
-  const { uxMode, goToOpen, setGoToOpen } = useErp();
+  const {
+    uxMode,
+    goToOpen,
+    setGoToOpen,
+    findOpen,
+    setFindOpen,
+    altCOpen,
+    setAltCOpen,
+    helpOpen,
+    setHelpOpen,
+  } = useErp();
+
   const [query, setQuery] = useState("");
-  const [altCOpen, setAltCOpen] = useState(false);
+  const [expandAll, setExpandAll] = useState(false);
+  const [expandedCats, setExpandedCats] = useState<Record<string, boolean>>({});
+  const [showMore, setShowMore] = useState(true);
+  const [showInactive, setShowInactive] = useState(false);
+  const [customViews, setCustomViews] = useState<CustomSavedView[]>([]);
+
+  const [findQuery, setFindQuery] = useState("");
+  const [findResults, setFindResults] = useState<SearchHit[]>([]);
+  const [findLoading, setFindLoading] = useState(false);
+  const [shareToast, setShareToast] = useState<string | null>(null);
+
   const [masterKind, setMasterKind] = useState<"PARTY" | "LEDGER">("PARTY");
   const [mCode, setMCode] = useState("");
   const [mName, setMName] = useState("");
@@ -30,16 +73,88 @@ export function PowerCommandBar() {
   const [mStatus, setMStatus] = useState<string | null>(null);
   const router = useRouter();
 
+  const loadCustomViews = useCallback(() => {
+    try {
+      const raw = window.localStorage.getItem("primecore_saved_views");
+      setCustomViews(raw ? JSON.parse(raw) : []);
+    } catch {
+      setCustomViews([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadCustomViews();
+    window.addEventListener("primecore:saved-views-updated", loadCustomViews);
+    return () => window.removeEventListener("primecore:saved-views-updated", loadCustomViews);
+  }, [loadCustomViews]);
+
+  const handleShare = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      setShareToast("Link copied to clipboard for sharing.");
+    } catch {
+      setShareToast("Copy the browser URL bar to share this report.");
+    }
+    setTimeout(() => setShareToast(null), 2500);
+  }, []);
+
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if ((e.altKey && e.key.toLowerCase() === "g") || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k")) {
         e.preventDefault();
+        setFindOpen(false);
         setGoToOpen((prev) => !prev);
+        return;
+      }
+      if (e.altKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setGoToOpen(false);
+        setFindOpen((prev) => !prev);
         return;
       }
       if (e.altKey && e.key.toLowerCase() === "c") {
         e.preventDefault();
         setAltCOpen((prev) => !prev);
+        return;
+      }
+      if (e.key === "F1") {
+        e.preventDefault();
+        setHelpOpen((prev) => !prev);
+        return;
+      }
+      if (e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        router.push("/settings/locking-audit");
+        return;
+      }
+      if (e.altKey && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        router.push("/settings/backup");
+        return;
+      }
+      if (e.altKey && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        router.push("/accounting/forex");
+        return;
+      }
+      if (e.altKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        router.push("/settings/importers");
+        return;
+      }
+      if (e.altKey && e.key.toLowerCase() === "e") {
+        e.preventDefault();
+        router.push("/reports/suite?report=statistics");
+        return;
+      }
+      if (e.altKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        handleShare();
+        return;
+      }
+      if (e.altKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        window.print();
         return;
       }
       if (e.altKey && e.key === "F7") {
@@ -59,21 +174,49 @@ export function PowerCommandBar() {
       }
       if (e.key === "Escape") {
         if (goToOpen) setGoToOpen(false);
+        if (findOpen) setFindOpen(false);
         if (altCOpen) setAltCOpen(false);
+        if (helpOpen) setHelpOpen(false);
         return;
       }
 
       if (uxMode === "POWER") {
-        const match = POWER_SHORTCUTS.find((s) => s.key === e.key && !e.altKey && !e.ctrlKey);
-        if (match) {
-          e.preventDefault();
-          router.push(match.href);
+        const target = e.target as HTMLElement | null;
+        const isTyping =
+          target &&
+          (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT");
+        if (!isTyping) {
+          const match = POWER_SHORTCUTS.find((s) => s.key === e.key && !e.altKey && !e.ctrlKey);
+          if (match) {
+            e.preventDefault();
+            router.push(match.href);
+          }
         }
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [uxMode, goToOpen, altCOpen, setGoToOpen, router]);
+  }, [uxMode, goToOpen, findOpen, altCOpen, helpOpen, setGoToOpen, setFindOpen, setAltCOpen, setHelpOpen, router, handleShare]);
+
+  useEffect(() => {
+    if (!findOpen) return;
+    const trimmed = findQuery.trim();
+    if (!trimmed) {
+      setFindResults([]);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      setFindLoading(true);
+      try {
+        const res = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}`);
+        const data = await res.json();
+        setFindResults(Array.isArray(data.results) ? data.results : []);
+      } finally {
+        setFindLoading(false);
+      }
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [findOpen, findQuery]);
 
   async function handleInlineMasterCreate(e: React.FormEvent) {
     e.preventDefault();
@@ -112,95 +255,452 @@ export function PowerCommandBar() {
     }
   }
 
-  const filtered = PHASE1_NAV_ITEMS.filter(
-    (item) =>
-      item.label.toLowerCase().includes(query.toLowerCase()) ||
-      item.shortcut.toLowerCase().includes(query.toLowerCase())
-  );
+  const q = query.trim().toLowerCase();
+
+  const filteredSavedViews = useMemo(() => {
+    const combined = [
+      ...PREDEFINED_SAVED_VIEWS,
+      ...customViews.map((v) => ({
+        id: v.id,
+        label: v.label,
+        tag: "(Custom)",
+        scope: "Saved View",
+        href: v.href,
+      })),
+    ];
+    if (!q) return combined;
+    return combined.filter((v) => v.label.toLowerCase().includes(q));
+  }, [customViews, q]);
+
+  const filteredCommon = useMemo(() => {
+    if (!q) return COMMON_REPORTS;
+    return COMMON_REPORTS.filter(
+      (r) =>
+        r.label.toLowerCase().includes(q) ||
+        (r.description ?? "").toLowerCase().includes(q)
+    );
+  }, [q]);
+
+  const filteredCategories = useMemo(() => {
+    const base = showMore ? REPORT_CATEGORIES : REPORT_CATEGORIES.slice(0, 8);
+    if (!q) return base;
+    return base
+      .map((cat) => ({
+        ...cat,
+        items: cat.items.filter(
+          (item) =>
+            (showInactive || !item.inactive) &&
+            (item.label.toLowerCase().includes(q) || cat.label.toLowerCase().includes(q))
+        ),
+      }))
+      .filter((cat) => cat.items.length > 0 || cat.label.toLowerCase().includes(q));
+  }, [q, showMore, showInactive]);
+
+  const filteredModules = useMemo(() => {
+    if (!q) return [];
+    return PHASE1_NAV_ITEMS.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) || item.shortcut.toLowerCase().includes(q)
+    );
+  }, [q]);
+
+  const firstEnterHref = useMemo(() => {
+    if (filteredCommon[0]) return filteredCommon[0].href;
+    if (filteredSavedViews[0]) return filteredSavedViews[0].href;
+    if (filteredCategories[0]?.items[0]) return filteredCategories[0].items[0].href;
+    if (filteredModules[0]) return filteredModules[0].href;
+    return null;
+  }, [filteredCommon, filteredSavedViews, filteredCategories, filteredModules]);
+
+  function navigateGoTo(href: string) {
+    router.push(href);
+    setGoToOpen(false);
+    setQuery("");
+  }
 
   return (
     <>
-      {uxMode === "POWER" && (
-        <div className="no-print flex items-center justify-between border-b bg-[#0b4f6c] px-4 py-1.5 text-xs text-white">
-          <div className="flex items-center gap-2.5 overflow-x-auto">
-            <span className="font-semibold tracking-wide text-amber-300">GATEWAY</span>
-            {POWER_SHORTCUTS.map((sc) => (
-              <Link
-                key={sc.key}
-                href={sc.href}
-                className="flex items-center gap-1 rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
-              >
-                <span className="font-mono font-bold text-amber-200">{sc.key}</span>
-                <span>{sc.label}</span>
-              </Link>
-            ))}
-            <Link href="/manufacturing/production-orders" className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20">
-              <span className="font-mono font-bold text-amber-200">Alt+F7</span> Mfg
-            </Link>
-            <Link href="/payroll/runs" className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20">
-              <span className="font-mono font-bold text-amber-200">Ctrl+F4</span> Payroll
-            </Link>
-          </div>
-          <span className="hidden font-mono text-[11px] text-amber-100 xl:inline">
-            Alt+G/Cmd+K: Go To | Alt+C: Create Master | Ctrl+Enter: Accept
-          </span>
+      {shareToast && (
+        <div className="no-print fixed bottom-4 right-4 z-50 rounded border bg-card px-3 py-2 text-xs shadow-lg">
+          {shareToast}
         </div>
       )}
 
+      {uxMode === "POWER" && (
+        <div className="no-print border-b bg-[#0b4f6c] text-xs text-white">
+          {/* Top Utility Command Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/15 px-4 py-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Link href="/settings/locking-audit" className="rounded px-2 py-0.5 hover:bg-white/15" title="Alt+K">
+                <span className="font-mono font-bold text-amber-200 underline">K</span>: Company
+              </Link>
+              <Link href="/settings/backup" className="rounded px-2 py-0.5 hover:bg-white/15" title="Alt+Y">
+                <span className="font-mono font-bold text-amber-200 underline">Y</span>: Data
+              </Link>
+              <Link href="/accounting/forex" className="rounded px-2 py-0.5 hover:bg-white/15" title="Alt+Z">
+                <span className="font-mono font-bold text-amber-200 underline">Z</span>: Exchange
+              </Link>
+              <button
+                type="button"
+                onClick={() => setGoToOpen(true)}
+                className="rounded bg-white/95 px-2.5 py-0.5 font-semibold text-[#0b4f6c] hover:bg-white"
+                title="Alt+G"
+              >
+                <span className="underline">G</span>: Go To
+              </button>
+              <button
+                type="button"
+                onClick={() => setFindOpen(true)}
+                className="flex items-center gap-1.5 rounded bg-white/15 px-2.5 py-0.5 text-amber-50 hover:bg-white/25"
+                title="Alt+F"
+              >
+                <Search className="h-3 w-3 text-amber-200" />
+                <span>Find details entered in masters and transactions (Alt+F)</span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Link href="/settings/importers" className="rounded px-2 py-0.5 hover:bg-white/15" title="Alt+O">
+                <span className="font-mono font-bold text-amber-200 underline">O</span>: Import
+              </Link>
+              <Link href="/reports/suite?report=statistics" className="rounded px-2 py-0.5 hover:bg-white/15" title="Alt+E">
+                <span className="font-mono font-bold text-amber-200 underline">E</span>: Export
+              </Link>
+              <button
+                type="button"
+                onClick={handleShare}
+                className="flex items-center gap-1 rounded px-2 py-0.5 hover:bg-white/15"
+                title="Alt+M"
+              >
+                <Share2 className="h-3 w-3 text-amber-200" />
+                <span><span className="font-mono font-bold text-amber-200 underline">M</span>: Share</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="flex items-center gap-1 rounded px-2 py-0.5 hover:bg-white/15"
+                title="Alt+P"
+              >
+                <Printer className="h-3 w-3 text-amber-200" />
+                <span><span className="font-mono font-bold text-amber-200 underline">P</span>: Print</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setHelpOpen(true)}
+                className="flex items-center gap-1 rounded px-2 py-0.5 hover:bg-white/15"
+                title="F1"
+              >
+                <HelpCircle className="h-3 w-3 text-amber-200" />
+                <span>F1: Help</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Function Key Voucher Strip */}
+          <div className="flex items-center justify-between px-4 py-1.5">
+            <div className="flex items-center gap-2 overflow-x-auto">
+              <span className="font-semibold tracking-wide text-amber-300">GATEWAY</span>
+              {POWER_SHORTCUTS.map((sc) => (
+                <Link
+                  key={sc.key}
+                  href={sc.href}
+                  className="flex items-center gap-1 rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
+                >
+                  <span className="font-mono font-bold text-amber-200">{sc.key}</span>
+                  <span>{sc.label}</span>
+                </Link>
+              ))}
+              <Link href="/manufacturing/production-orders" className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20">
+                <span className="font-mono font-bold text-amber-200">Alt+F7</span> Mfg
+              </Link>
+              <Link href="/payroll/runs" className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20">
+                <span className="font-mono font-bold text-amber-200">Ctrl+F4</span> Payroll
+              </Link>
+            </div>
+            <span className="hidden font-mono text-[11px] text-amber-100 xl:inline">
+              Alt+G: Go To | Alt+F: Find | Alt+C: Create Master
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Rich List of Reports Go To Dialog */}
       {goToOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 pt-20"
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-10 p-4"
           onClick={() => setGoToOpen(false)}
         >
           <div
-            className="w-full max-w-lg rounded-lg border bg-card p-3 shadow-xl"
+            className="w-full max-w-3xl overflow-hidden rounded-lg border bg-card shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="mb-2 flex items-center justify-between border-b pb-2">
-              <span className="text-xs font-semibold uppercase tracking-wider text-primary">
-                Go To (Alt+G / Cmd+K) — PrimeCore Universal Command
-              </span>
-              <button type="button" onClick={() => setGoToOpen(false)} className="text-xs text-muted-foreground">
+            <div className="flex items-center justify-between bg-[#0b4f6c] px-4 py-2 text-xs font-semibold text-white">
+              <span>Go To — List of Reports (Alt+G / Cmd+K)</span>
+              <button type="button" onClick={() => setGoToOpen(false)} className="text-amber-200 hover:text-white">
                 Esc
               </button>
             </div>
-            <input
-              autoFocus
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Jump to Day Book, Trial Balance, POS, MRP, Payroll, Compliance..."
-              className="mb-2 h-9 w-full rounded border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-primary"
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && filtered[0]) {
-                  router.push(filtered[0].href);
-                  setGoToOpen(false);
-                  setQuery("");
-                }
-              }}
-            />
-            <div className="max-h-72 overflow-y-auto divide-y">
-              {filtered.map((item) => (
-                <button
-                  key={item.href}
-                  type="button"
-                  onClick={() => {
-                    router.push(item.href);
-                    setGoToOpen(false);
-                    setQuery("");
-                  }}
-                  className="flex w-full items-center justify-between px-3 py-2 text-left text-xs hover:bg-accent"
-                >
-                  <span className="font-medium">{item.label}</span>
-                  <kbd className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-                    {item.shortcut}
-                  </kbd>
-                </button>
-              ))}
+
+            <div className="border-b bg-muted/30 p-3 space-y-2">
+              <input
+                autoFocus
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Type report, register, stock query, statistics, dashboard, or module..."
+                className="h-9 w-full rounded border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-primary"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && firstEnterHref) {
+                    navigateGoTo(firstEnterHref);
+                  }
+                }}
+              />
+
+              {/* Quick Actions & Report Toggles matching List of Reports header */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {GO_TO_QUICK_ACTIONS.map((act) =>
+                    "action" in act ? (
+                      <Button
+                        key={act.id}
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs"
+                        onClick={() => {
+                          setGoToOpen(false);
+                          setAltCOpen(true);
+                        }}
+                      >
+                        {act.label} ({act.shortcut})
+                      </Button>
+                    ) : (
+                      <Button
+                        key={act.id}
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs"
+                        onClick={() => navigateGoTo(act.href)}
+                      >
+                        {act.label} ({act.shortcut})
+                      </Button>
+                    )
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={expandAll ? "default" : "outline"}
+                    className="h-7 text-xs"
+                    onClick={() => setExpandAll((p) => !p)}
+                  >
+                    {expandAll ? "Collapse All" : "Expand All"}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs"
+                    onClick={() => setShowMore((p) => !p)}
+                  >
+                    {showMore ? "Show Less" : "Show More"}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={showInactive ? "default" : "outline"}
+                    className="h-7 text-xs"
+                    onClick={() => setShowInactive((p) => !p)}
+                  >
+                    {showInactive ? "Hide Inactive" : "Show Inactive"}
+                  </Button>
+                </div>
+              </div>
+            </div>
+
+            <div className="max-h-[68vh] overflow-y-auto divide-y text-xs">
+              {/* Saved Views */}
+              {filteredSavedViews.length > 0 && (
+                <div className="p-2">
+                  <div className="px-2 py-1 text-[11px] font-bold text-foreground">Saved Views</div>
+                  {filteredSavedViews.map((v) => (
+                    <button
+                      key={v.id}
+                      type="button"
+                      onClick={() => navigateGoTo(v.href)}
+                      className="flex w-full items-center justify-between rounded px-3 py-1.5 text-left hover:bg-amber-400/20"
+                    >
+                      <span className="font-medium">{v.label}</span>
+                      <span className="flex gap-4 text-[11px] italic text-muted-foreground">
+                        <span>{v.tag}</span>
+                        <span>{v.scope}</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Common Reports */}
+              {filteredCommon.length > 0 && (
+                <div className="p-2">
+                  <div className="px-2 py-1 text-[11px] font-bold text-foreground">Common Reports</div>
+                  <div className="grid gap-0.5 sm:grid-cols-2">
+                    {filteredCommon.map((r) => (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() => navigateGoTo(r.href)}
+                        className="flex w-full items-center justify-between rounded px-3 py-1.5 text-left hover:bg-amber-400/20"
+                      >
+                        <span className="font-medium">{r.label}</span>
+                        <span className="text-[10px] text-muted-foreground">Open</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* 20 Report Categories */}
+              <div className="p-2">
+                <div className="px-2 py-1 text-[11px] font-bold text-foreground">
+                  Report Categories ({filteredCategories.length})
+                </div>
+                <div className="space-y-0.5">
+                  {filteredCategories.map((cat) => {
+                    const isOpen = expandAll || Boolean(expandedCats[cat.id]) || Boolean(q);
+                    return (
+                      <div key={cat.id} className="rounded">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedCats((prev) => ({ ...prev, [cat.id]: !prev[cat.id] }))
+                          }
+                          className="flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left font-semibold hover:bg-accent"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            {isOpen ? (
+                              <ChevronDown className="h-3.5 w-3.5 text-primary" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                            )}
+                            {cat.label}
+                          </span>
+                          <span className="text-[10px] text-muted-foreground">
+                            {cat.items.length} reports
+                          </span>
+                        </button>
+                        {isOpen && (
+                          <div className="ml-6 space-y-0.5 border-l pl-2 pb-1">
+                            {cat.items.map((sub) => (
+                              <button
+                                key={sub.id}
+                                type="button"
+                                onClick={() => navigateGoTo(sub.href)}
+                                className="flex w-full items-center justify-between rounded px-2.5 py-1 text-left hover:bg-amber-400/20"
+                              >
+                                <span>{sub.label}</span>
+                                <span className="text-[10px] text-muted-foreground">Go</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Matching Workspace Modules when typing */}
+              {filteredModules.length > 0 && (
+                <div className="p-2">
+                  <div className="px-2 py-1 text-[11px] font-bold text-foreground">
+                    All ERP Consoles & Modules
+                  </div>
+                  {filteredModules.map((item) => (
+                    <button
+                      key={item.href}
+                      type="button"
+                      onClick={() => navigateGoTo(item.href)}
+                      className="flex w-full items-center justify-between rounded px-3 py-1.5 text-left hover:bg-accent"
+                    >
+                      <span>{item.label}</span>
+                      <kbd className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
+                        {item.shortcut}
+                      </kbd>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>
       )}
 
+      {/* Global Find (Alt+F) across Masters and Transactions */}
+      {findOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-14 p-4"
+          onClick={() => setFindOpen(false)}
+        >
+          <div
+            className="w-full max-w-2xl overflow-hidden rounded-lg border bg-card shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between bg-[#0b4f6c] px-4 py-2 text-xs font-semibold text-white">
+              <span>Find Details Entered in Masters and Transactions (Alt+F)</span>
+              <button type="button" onClick={() => setFindOpen(false)} className="text-amber-200 hover:text-white">
+                Esc
+              </button>
+            </div>
+            <div className="p-3 space-y-2">
+              <input
+                autoFocus
+                value={findQuery}
+                onChange={(e) => setFindQuery(e.target.value)}
+                placeholder="Search ledger names, GSTIN/Tax IDs, SKU codes, voucher numbers, invoice/bill numbers, employees..."
+                className="h-9 w-full rounded border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-primary"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && findResults[0]) {
+                    router.push(findResults[0].href);
+                    setFindOpen(false);
+                  }
+                }}
+              />
+              <div className="max-h-80 overflow-y-auto divide-y text-xs">
+                {findLoading && (
+                  <div className="py-4 text-center text-muted-foreground">Searching database...</div>
+                )}
+                {!findLoading && findQuery.trim() && findResults.length === 0 && (
+                  <div className="py-4 text-center text-muted-foreground">No matching masters or transactions found.</div>
+                )}
+                {findResults.map((hit) => (
+                  <button
+                    key={`${hit.kind}-${hit.id}`}
+                    type="button"
+                    onClick={() => {
+                      router.push(hit.href);
+                      setFindOpen(false);
+                    }}
+                    className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left hover:bg-accent"
+                  >
+                    <div>
+                      <div className="font-semibold">{hit.title}</div>
+                      <div className="text-[11px] text-muted-foreground">{hit.subtitle}</div>
+                    </div>
+                    <span className="shrink-0 rounded bg-muted px-2 py-0.5 text-[10px] font-medium">
+                      {hit.badge}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Alt+C Inline Master Creation */}
       {altCOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
@@ -236,6 +736,40 @@ export function PowerCommandBar() {
                 Create Master (Preserve Form)
               </Button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* F1 Help Reference Modal */}
+      {helpOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={() => setHelpOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-lg border bg-card p-4 shadow-xl space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b pb-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-primary">
+                F1 — PrimeCore ERP Keyboard Shortcuts & Navigation
+              </span>
+              <button type="button" onClick={() => setHelpOpen(false)} className="text-xs text-muted-foreground">
+                Esc
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+G / Cmd+K</kbd> Go To Reports</div>
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+F</kbd> Find Masters & Txns</div>
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+C</kbd> Inline Create Master</div>
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">F3</kbd> Company & Locks</div>
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">F4 / F5 / F6 / F7</kbd> Contra/Pay/Rcpt/Jrnl</div>
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">F8 / F9 / F10</kbd> Sales / Purchase / POS</div>
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+F7</kbd> Manufacturing</div>
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Ctrl+F4</kbd> Payroll Run</div>
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+K / Y / Z</kbd> Company / Data / Forex</div>
+              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+O / E / M / P</kbd> Import/Export/Share/Print</div>
+            </div>
           </div>
         </div>
       )}
