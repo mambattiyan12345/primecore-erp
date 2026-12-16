@@ -70,7 +70,7 @@ export default function LoginPage() {
           </div>
           <CardTitle className="text-xl">PrimeCore ERP</CardTitle>
           <CardDescription>
-            TallyPrime Release 7.2 Power + Zoho ERP Modern Cloud Accounting
+            Enterprise Multi-Currency Double-Entry Cloud ERP
           </CardDescription>
         </CardHeader>
         <CardContent>

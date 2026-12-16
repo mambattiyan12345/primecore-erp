@@ -118,7 +118,7 @@ export function TopBar() {
           size="sm"
           onClick={() => setGoToOpen(true)}
           className="hidden sm:inline-flex text-xs"
-          title="TallyPrime Go To (Alt+G)"
+          title="Go To (Alt+G)"
         >
           Go To <kbd className="ml-1 rounded bg-muted px-1 py-0.5 text-[10px]">Alt+G</kbd>
         </Button>
@@ -144,7 +144,7 @@ export function TopBar() {
           </Select>
         </div>
 
-        {/* Dual-Mode UX Toggle: Modern (Zoho) vs Power (TallyPrime) */}
+        {/* Dual-Mode UX Toggle: Modern vs Power */}
         <div className="flex items-center rounded-md border bg-muted p-0.5 text-xs">
           <button
             type="button"
@@ -168,7 +168,7 @@ export function TopBar() {
                 : "text-muted-foreground hover:text-foreground"
             )}
           >
-            Power (Tally)
+            Power
           </button>
         </div>
 

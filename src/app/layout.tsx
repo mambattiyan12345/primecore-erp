@@ -4,7 +4,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "PrimeCore ERP — Open-Source Cloud ERP",
   description:
-    "Unified Multi-Currency Double-Entry Cloud ERP combining TallyPrime Release 7.2 power workflows and Zoho ERP modern UX.",
+    "Unified Multi-Currency Double-Entry Cloud ERP with Keyboard-First Power Mode and Modern SaaS UX.",
 };
 
 export default function RootLayout({

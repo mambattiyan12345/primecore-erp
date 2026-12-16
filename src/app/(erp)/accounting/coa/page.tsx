@@ -110,7 +110,7 @@ export default function CoaPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-xl font-bold">Chart of Accounts (Schedule III & Tally Groups)</h1>
+        <h1 className="text-xl font-bold">Chart of Accounts (Schedule III &amp; Hierarchical Groups)</h1>
         <p className="text-xs text-muted-foreground">
           Multi-currency ledgers mapped to Schedule III reporting lines
         </p>

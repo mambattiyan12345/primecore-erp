@@ -72,7 +72,7 @@ export default function DashboardPage() {
       <div className="grid gap-4 md:grid-cols-2">
         <Card>
           <CardHeader>
-            <CardTitle>Gateway of PrimeCore (TallyPrime Power Mode)</CardTitle>
+            <CardTitle>Gateway of PrimeCore (Keyboard Power Mode)</CardTitle>
             <CardDescription>
               Keyboard-first navigation — use Alt+G or F4–F9 anywhere
             </CardDescription>

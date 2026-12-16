@@ -98,14 +98,14 @@ export default function FinancialsReportPage() {
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
           <div>
             <CardTitle>Balance Sheet</CardTitle>
-            <CardDescription>Toggle between Tally Horizontal T-Format, Zoho Vertical & India Schedule III</CardDescription>
+            <CardDescription>Toggle between Horizontal T-Format, Vertical & India Schedule III</CardDescription>
           </div>
           <div className="flex gap-1 no-print">
             <Button size="sm" variant={bsFormat === "T_FORMAT" ? "default" : "outline"} onClick={() => setBsFormat("T_FORMAT")}>
-              Tally T-Format
+              Horizontal T-Format
             </Button>
             <Button size="sm" variant={bsFormat === "VERTICAL" ? "default" : "outline"} onClick={() => setBsFormat("VERTICAL")}>
-              Zoho Vertical
+              Vertical
             </Button>
             <Button size="sm" variant={bsFormat === "SCHEDULE_III" ? "default" : "outline"} onClick={() => setBsFormat("SCHEDULE_III")}>
               Schedule III

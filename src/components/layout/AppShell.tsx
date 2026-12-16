@@ -22,8 +22,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               Mode:{" "}
               <strong className="text-foreground">
                 {uxMode === "MODERN"
-                  ? "Modern Mode (Zoho ERP UX)"
-                  : "Power Mode (TallyPrime Keyboard UX)"}
+                  ? "Modern Mode (SaaS UX)"
+                  : "Power Mode (Keyboard-First UX)"}
               </strong>
             </span>
             <span>
