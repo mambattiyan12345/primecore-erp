@@ -347,7 +347,7 @@ export async function createAndPostSalesInvoice(params: {
     );
 
     return invoice;
-  });
+  }, { maxWait: 10000, timeout: 30000 });
 }
 
 /**
@@ -520,5 +520,5 @@ export async function recordCustomerPayment(params: {
     }
 
     return payment;
-  });
+  }, { maxWait: 10000, timeout: 30000 });
 }

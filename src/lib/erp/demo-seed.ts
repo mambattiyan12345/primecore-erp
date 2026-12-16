@@ -114,9 +114,10 @@ export async function seedDemoOrganization(prismaClient: PrismaClient) {
     });
   }
 
-  const accounts = await prismaClient.$transaction(async (tx) => {
-    return seedDefaultCoa(tx, org.id, org.baseCurrencyCode);
-  });
+  const accounts = await prismaClient.$transaction(
+    async (tx) => seedDefaultCoa(tx, org.id, org.baseCurrencyCode),
+    { maxWait: 15000, timeout: 60000 }
+  );
 
   for (const regime of ["INDIA_GST", "US_SALES_TAX", "UK_EU_VAT", "GLOBAL_CUSTOM"] as const) {
     await prismaClient.taxRegimeConfig.upsert({

@@ -244,5 +244,5 @@ export async function checkoutPosSale(params: {
     );
 
     return posInvoice;
-  });
+  }, { maxWait: 10000, timeout: 30000 });
 }

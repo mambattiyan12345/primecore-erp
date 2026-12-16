@@ -84,7 +84,7 @@ export async function POST(req: Request) {
       await seedDefaultCoa(tx, org.id, org.baseCurrencyCode);
 
       return { org, user };
-    });
+    }, { maxWait: 15000, timeout: 30000 });
 
     await setSessionCookie({
       userId: result.user.id,

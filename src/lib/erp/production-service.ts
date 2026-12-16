@@ -84,7 +84,7 @@ export async function createProductionOrder(params: {
     );
 
     return order;
-  });
+  }, { maxWait: 10000, timeout: 30000 });
 }
 
 export async function logJobCardTime(params: {
@@ -377,5 +377,5 @@ export async function postProductionJournal(params: {
     });
 
     return journal;
-  });
+  }, { maxWait: 10000, timeout: 30000 });
 }

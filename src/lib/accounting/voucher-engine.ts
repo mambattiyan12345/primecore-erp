@@ -271,5 +271,5 @@ export async function createAndPostVoucher(
   if (externalTx) {
     return runInTx(externalTx);
   }
-  return prisma.$transaction(runInTx);
+  return prisma.$transaction(runInTx, { maxWait: 10000, timeout: 30000 });
 }

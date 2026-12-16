@@ -143,7 +143,7 @@ export async function createCustomerSubscription(params: {
     );
 
     return subscription;
-  });
+  }, { maxWait: 10000, timeout: 30000 });
 }
 
 export async function recognizeDueDeferredRevenue(params: {

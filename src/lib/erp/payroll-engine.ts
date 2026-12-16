@@ -432,7 +432,7 @@ export async function executePayrollRun(params: {
     );
 
     return payrollRun;
-  });
+  }, { maxWait: 10000, timeout: 30000 });
 }
 
 export async function loadRegimePayHeadPresets(

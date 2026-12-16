@@ -276,50 +276,88 @@ export async function seedDefaultCoa(
   organizationId: string,
   baseCurrencyCode: string
 ) {
-  const groupIdByCode = new Map<string, string>();
-  const accountMap = new Map<string, string>();
+  // Pass 1: Create primary groups in one batch, then sub-groups in one batch
+  const primarySpecs = TALLY_28_GROUPS.filter((g) => !g.parentCode);
+  const subSpecs = TALLY_28_GROUPS.filter((g) => Boolean(g.parentCode));
 
-  // Pass 1: Create/upsert all 28 groups
-  for (const grp of TALLY_28_GROUPS) {
-    const parentId = grp.parentCode ? groupIdByCode.get(grp.parentCode) ?? null : null;
-    const group = await tx.accountGroup.upsert({
-      where: { organizationId_code: { organizationId, code: grp.code } },
-      create: {
-        organizationId,
-        code: grp.code,
-        name: grp.name,
-        nature: grp.nature,
-        parentId,
-        scheduleIIICode: grp.scheduleIIICode,
-        isSystem: true,
-      },
-      update: { parentId },
-    });
-    groupIdByCode.set(grp.code, group.id);
+  await tx.accountGroup.createMany({
+    data: primarySpecs.map((grp) => ({
+      organizationId,
+      code: grp.code,
+      name: grp.name,
+      nature: grp.nature,
+      parentId: null,
+      scheduleIIICode: grp.scheduleIIICode,
+      isSystem: true,
+    })),
+    skipDuplicates: true,
+  });
+
+  const primaryGroups = await tx.accountGroup.findMany({
+    where: { organizationId },
+    select: { id: true, code: true },
+  });
+  const groupIdByCode = new Map(primaryGroups.map((g) => [g.code, g.id]));
+
+  await tx.accountGroup.createMany({
+    data: subSpecs.map((grp) => ({
+      organizationId,
+      code: grp.code,
+      name: grp.name,
+      nature: grp.nature,
+      parentId: grp.parentCode ? groupIdByCode.get(grp.parentCode) ?? null : null,
+      scheduleIIICode: grp.scheduleIIICode,
+      isSystem: true,
+    })),
+    skipDuplicates: true,
+  });
+
+  const allGroups = await tx.accountGroup.findMany({
+    where: { organizationId },
+    select: { id: true, code: true },
+  });
+  for (const g of allGroups) {
+    groupIdByCode.set(g.code, g.id);
   }
 
-  // Pass 2: Seed mandatory ERP system ledgers
+  // Pass 2: Batch-create all mandatory ERP system ledgers
+  const ledgerPayloads: Array<{
+    organizationId: string;
+    code: string;
+    name: string;
+    groupId: string;
+    currencyCode: string;
+    isBankOrCash: boolean;
+    isControlAccount: boolean;
+    openingSide: BalanceSide;
+    taxCode: string | null;
+  }> = [];
+
   for (const grp of TALLY_28_GROUPS) {
     const groupId = groupIdByCode.get(grp.code)!;
     for (const acc of grp.accounts ?? []) {
-      const ledger = await tx.ledgerAccount.upsert({
-        where: { organizationId_code: { organizationId, code: acc.code } },
-        create: {
-          organizationId,
-          code: acc.code,
-          name: acc.name,
-          groupId,
-          currencyCode: baseCurrencyCode,
-          isBankOrCash: Boolean(acc.isBankOrCash),
-          isControlAccount: Boolean(acc.isControlAccount),
-          openingSide: acc.openingSide ?? "DR",
-          taxCode: acc.taxCode ?? null,
-        },
-        update: {},
+      ledgerPayloads.push({
+        organizationId,
+        code: acc.code,
+        name: acc.name,
+        groupId,
+        currencyCode: baseCurrencyCode,
+        isBankOrCash: Boolean(acc.isBankOrCash),
+        isControlAccount: Boolean(acc.isControlAccount),
+        openingSide: acc.openingSide ?? "DR",
+        taxCode: acc.taxCode ?? null,
       });
-      accountMap.set(acc.code, ledger.id);
     }
   }
 
-  return accountMap;
+  await tx.ledgerAccount.createMany({
+    data: ledgerPayloads,
+    skipDuplicates: true,
+  });
+
+  const allAccounts = await tx.ledgerAccount.findMany({
+    where: { organizationId },
+    select: { id: true, code: true },
+  });
+  return new Map(allAccounts.map((a) => [a.code, a.id]));
 }
