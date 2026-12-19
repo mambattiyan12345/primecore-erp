@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -11,6 +11,8 @@ import {
   Briefcase,
   Building2,
   Calculator,
+  ChevronDown,
+  ChevronRight,
   ClipboardCheck,
   Clock,
   Cog,
@@ -29,7 +31,9 @@ import {
   Layers,
   LayoutDashboard,
   Lock,
+  LogOut,
   MapPin,
+  Menu,
   Moon,
   PackageCheck,
   PieChart,
@@ -49,63 +53,94 @@ import {
   UserCheck,
   Users,
   Warehouse,
+  X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useErp } from "@/components/layout/ErpContext";
-import { TAX_REGIME_LIST } from "@/lib/tax/regimes";
+import { TAX_REGIMES, TAX_REGIME_LIST } from "@/lib/tax/regimes";
 import type { SupportedTaxRegime } from "@/types/tax";
-import { Badge, Select } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { isNavItemActive } from "@/lib/ui/nav-utils";
 
-export const PHASE1_NAV_ITEMS = [
-  { href: "/dashboard", label: "Dashboard", shortcut: "Alt+D", icon: LayoutDashboard, section: "Phase 1: Core Financials" },
-  { href: "/accounting/coa", label: "Chart of Accounts", shortcut: "C", icon: BookOpen, section: "Phase 1: Core Financials" },
-  { href: "/accounting/vouchers", label: "Day Book / Vouchers", shortcut: "K", icon: ReceiptText, section: "Phase 1: Core Financials" },
-  { href: "/accounting/vouchers/new", label: "Voucher Entry", shortcut: "F7", icon: Calculator, section: "Phase 1: Core Financials" },
-  { href: "/accounting/cost-centres", label: "Cost Centres", shortcut: "O", icon: GitBranch, section: "Phase 1: Core Financials" },
-  { href: "/accounting/budgets", label: "Budgets & Variance", shortcut: "B", icon: PieChart, section: "Phase 1: Core Financials" },
-  { href: "/accounting/fixed-assets", label: "Fixed Assets", shortcut: "A", icon: Building2, section: "Phase 1: Core Financials" },
-  { href: "/accounting/forex", label: "Multi-Currency & Forex", shortcut: "X", icon: Coins, section: "Phase 1: Core Financials" },
-  { href: "/reports/financials", label: "Financials & Schedule III", shortcut: "R", icon: FileSpreadsheet, section: "Phase 1: Core Financials" },
-  { href: "/reports/suite?report=statistics", label: "Display More Reports", shortcut: "D", icon: FileSpreadsheet, section: "Phase 6–8: Banking, Compliance & AI" },
-  { href: "/settings/approvals", label: "Approval Workflows", shortcut: "W", icon: ShieldCheck, section: "Phase 1: Core Financials" },
-  { href: "/settings/locking-audit", label: "Company, Locks & Edit Log", shortcut: "L", icon: Lock, section: "Phase 1: Core Financials" },
-  { href: "/settings/users", label: "Users & RBAC Roles", shortcut: "U", icon: Users, section: "Phase 1: Core Financials" },
-  { href: "/settings/numbering", label: "Numbering Series", shortcut: "#", icon: FileText, section: "Phase 1: Core Financials" },
-  { href: "/sales/customers", label: "Customers & Vendors", shortcut: "P", icon: Users, section: "Phase 2: O2C, P2P, Spend & POS" },
-  { href: "/sales/invoices", label: "Order-to-Cash (O2C)", shortcut: "F8", icon: ShoppingBag, section: "Phase 2: O2C, P2P, Spend & POS" },
-  { href: "/purchases/bills", label: "Procure-to-Pay (3-Way)", shortcut: "F9", icon: ShoppingCart, section: "Phase 2: O2C, P2P, Spend & POS" },
-  { href: "/sales/subscriptions", label: "Subscriptions & Def. Rev", shortcut: "U", icon: RefreshCw, section: "Phase 2: O2C, P2P, Spend & POS" },
-  { href: "/spend/expenses", label: "Spend & Expenses", shortcut: "E", icon: CreditCard, section: "Phase 2: O2C, P2P, Spend & POS" },
-  { href: "/pos/register", label: "Retail POS Register", shortcut: "F10", icon: Store, section: "Phase 2: O2C, P2P, Spend & POS" },
-  { href: "/sales/routes", label: "Field Sales Routes", shortcut: "R", icon: MapPin, section: "Phase 2: O2C, P2P, Spend & POS" },
-  { href: "/store", label: "Storefront Catalog", shortcut: "M", icon: ShoppingBag, section: "Phase 2: O2C, P2P, Spend & POS" },
-  { href: "/contributions", label: "Contributions & Funds", shortcut: "N", icon: HeartHandshake, section: "Phase 2: O2C, P2P, Spend & POS" },
-  { href: "/wms/items", label: "Items & Stock Valuation", shortcut: "I", icon: Boxes, section: "Phase 3: Advanced WMS" },
-  { href: "/wms/godowns", label: "Godowns & Bins", shortcut: "G", icon: Warehouse, section: "Phase 3: Advanced WMS" },
-  { href: "/wms/putaways", label: "Putaways, Pick & Ship", shortcut: "M", icon: PackageCheck, section: "Phase 3: Advanced WMS" },
-  { href: "/wms/stock-counts", label: "Stock Counts & Transfers", shortcut: "T", icon: ClipboardCheck, section: "Phase 3: Advanced WMS" },
-  { href: "/wms/quality", label: "Quality Inspections & QC", shortcut: "Q", icon: ShieldAlert, section: "Phase 3: Advanced WMS" },
-  { href: "/manufacturing/boms", label: "BOMs & Work Centers", shortcut: "N", icon: Layers, section: "Phase 4: Manufacturing" },
-  { href: "/manufacturing/mrp", label: "MRP Planner", shortcut: "Q", icon: Cog, section: "Phase 4: Manufacturing" },
-  { href: "/manufacturing/production-orders", label: "Production & Job Cards", shortcut: "J", icon: Factory, section: "Phase 4: Manufacturing" },
-  { href: "/manufacturing/job-work", label: "Job Work (Subcontract)", shortcut: "Y", icon: Hammer, section: "Phase 4: Manufacturing" },
-  { href: "/projects", label: "Projects & Timesheets", shortcut: "P", icon: Briefcase, section: "Phase 4: Manufacturing" },
-  { href: "/payroll/people", label: "People & Revisions", shortcut: "H", icon: UserCheck, section: "Phase 5: People & Payroll" },
-  { href: "/payroll/attendance", label: "Leave, Attendance & LOP", shortcut: "A", icon: Clock, section: "Phase 5: People & Payroll" },
-  { href: "/payroll/poi", label: "Loans & POI Declarations", shortcut: "D", icon: FileText, section: "Phase 5: People & Payroll" },
-  { href: "/payroll/runs", label: "Payroll Runs (₹25k EPF)", shortcut: "Z", icon: BadgeIndianRupee, section: "Phase 5: People & Payroll" },
-  { href: "/payroll/ess", label: "Employee Self-Service (ESS)", shortcut: "E", icon: Users, section: "Phase 5: People & Payroll" },
-  { href: "/banking/reconciliation", label: "Bank Reconciliation", shortcut: "B", icon: Scale, section: "Phase 6–8: Banking, Compliance & AI" },
-  { href: "/reports/ledger-book", label: "Drill-Down Ledger Book", shortcut: "V", icon: FileText, section: "Phase 6–8: Banking, Compliance & AI" },
-  { href: "/reports/compliance", label: "Compliance & E-Invoice", shortcut: "F11", icon: FileCode2, section: "Phase 6–8: Banking, Compliance & AI" },
-  { href: "/documents", label: "Document Vault", shortcut: "F", icon: FolderOpen, section: "Phase 6–8: Banking, Compliance & AI" },
-  { href: "/settings/importers", label: "Tally & Zoho Importer", shortcut: "Y", icon: Upload, section: "Phase 6–8: Banking, Compliance & AI" },
-  { href: "/intelligence/anomalies", label: "Anomaly & Cash Forecast", shortcut: "F12", icon: Activity, section: "Phase 6–8: Banking, Compliance & AI" },
-  { href: "/intelligence/doc-parser", label: "Doc Parser (Free/BYOK)", shortcut: "S", icon: ScanText, section: "Phase 6–8: Banking, Compliance & AI" },
-  { href: "/settings/customization", label: "Customization & Workflows", shortcut: "C", icon: Sliders, section: "Phase 6–8: Banking, Compliance & AI" },
-  { href: "/settings/backup", label: "Backup & Restore", shortcut: "U", icon: DatabaseBackup, section: "Phase 6–8: Banking, Compliance & AI" },
+export { isNavItemActive };
+
+export interface ErpNavItem {
+  href: string;
+  label: string;
+  shortcut?: string;
+  icon: React.ComponentType<{ className?: string }>;
+  section: string;
+}
+
+export const ERP_NAV_ITEMS: ErpNavItem[] = [
+  // Overview
+  { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard, section: "Overview" },
+
+  // Accounting & Finance
+  { href: "/accounting/coa", label: "Chart of Accounts", icon: BookOpen, section: "Accounting & Finance" },
+  { href: "/accounting/vouchers", label: "Day Book & Vouchers", icon: ReceiptText, section: "Accounting & Finance" },
+  { href: "/accounting/vouchers/new", label: "Voucher Entry", shortcut: "F7", icon: Calculator, section: "Accounting & Finance" },
+  { href: "/accounting/cost-centres", label: "Cost Centres", icon: GitBranch, section: "Accounting & Finance" },
+  { href: "/accounting/budgets", label: "Budgets & Variance", icon: PieChart, section: "Accounting & Finance" },
+  { href: "/accounting/fixed-assets", label: "Fixed Assets", icon: Building2, section: "Accounting & Finance" },
+  { href: "/accounting/forex", label: "Multi-Currency & Forex", shortcut: "Alt+Z", icon: Coins, section: "Accounting & Finance" },
+  { href: "/banking/reconciliation", label: "Bank Reconciliation", icon: Scale, section: "Accounting & Finance" },
+
+  // Sales & Revenue
+  { href: "/sales/customers", label: "Customers & Vendors", icon: Users, section: "Sales & Revenue" },
+  { href: "/sales/invoices", label: "Sales & Order-to-Cash", shortcut: "F8", icon: ShoppingBag, section: "Sales & Revenue" },
+  { href: "/sales/subscriptions", label: "Subscriptions & Def. Rev", icon: RefreshCw, section: "Sales & Revenue" },
+  { href: "/pos/register", label: "Retail POS Register", shortcut: "F10", icon: Store, section: "Sales & Revenue" },
+  { href: "/sales/routes", label: "Field Sales Routes", icon: MapPin, section: "Sales & Revenue" },
+  { href: "/store", label: "Storefront Catalog", icon: ShoppingBag, section: "Sales & Revenue" },
+  { href: "/contributions", label: "Contributions & Funds", icon: HeartHandshake, section: "Sales & Revenue" },
+
+  // Purchasing & Spend
+  { href: "/purchases/bills", label: "Purchases & 3-Way Match", shortcut: "F9", icon: ShoppingCart, section: "Purchasing & Spend" },
+  { href: "/spend/expenses", label: "Spend & Expenses", icon: CreditCard, section: "Purchasing & Spend" },
+
+  // Inventory & Warehouse
+  { href: "/wms/items", label: "Items & Stock Valuation", icon: Boxes, section: "Inventory & Warehouse" },
+  { href: "/wms/godowns", label: "Godowns & Bins", icon: Warehouse, section: "Inventory & Warehouse" },
+  { href: "/wms/putaways", label: "Putaways, Pick & Ship", icon: PackageCheck, section: "Inventory & Warehouse" },
+  { href: "/wms/stock-counts", label: "Stock Counts & Transfers", icon: ClipboardCheck, section: "Inventory & Warehouse" },
+  { href: "/wms/quality", label: "Quality Inspections", icon: ShieldAlert, section: "Inventory & Warehouse" },
+
+  // Manufacturing & Projects
+  { href: "/manufacturing/boms", label: "BOMs & Work Centers", icon: Layers, section: "Manufacturing & Projects" },
+  { href: "/manufacturing/mrp", label: "MRP Planner", icon: Cog, section: "Manufacturing & Projects" },
+  { href: "/manufacturing/production-orders", label: "Production & Job Cards", shortcut: "Alt+F7", icon: Factory, section: "Manufacturing & Projects" },
+  { href: "/manufacturing/job-work", label: "Job Work (Subcontract)", icon: Hammer, section: "Manufacturing & Projects" },
+  { href: "/projects", label: "Projects & Timesheets", icon: Briefcase, section: "Manufacturing & Projects" },
+
+  // People & Payroll
+  { href: "/payroll/people", label: "Employees & Revisions", icon: UserCheck, section: "People & Payroll" },
+  { href: "/payroll/attendance", label: "Leave & Attendance", icon: Clock, section: "People & Payroll" },
+  { href: "/payroll/poi", label: "Loans & Tax Declarations", icon: FileText, section: "People & Payroll" },
+  { href: "/payroll/runs", label: "Payroll Runs", shortcut: "Ctrl+F4", icon: BadgeIndianRupee, section: "People & Payroll" },
+  { href: "/payroll/ess", label: "Employee Self-Service", icon: Users, section: "People & Payroll" },
+
+  // Reports & Intelligence
+  { href: "/reports/financials", label: "Financial Statements", icon: FileSpreadsheet, section: "Reports & Intelligence" },
+  { href: "/reports/ledger-book", label: "Drill-Down Ledger Book", icon: FileText, section: "Reports & Intelligence" },
+  { href: "/reports/suite?report=statistics", label: "Report Suite", shortcut: "Alt+E", icon: FileSpreadsheet, section: "Reports & Intelligence" },
+  { href: "/reports/compliance", label: "Compliance & E-Invoice", icon: FileCode2, section: "Reports & Intelligence" },
+  { href: "/intelligence/anomalies", label: "Anomaly & Cash Forecast", icon: Activity, section: "Reports & Intelligence" },
+  { href: "/intelligence/doc-parser", label: "Document Parser", icon: ScanText, section: "Reports & Intelligence" },
+  { href: "/documents", label: "Document Vault", icon: FolderOpen, section: "Reports & Intelligence" },
+
+  // Settings & Governance
+  { href: "/settings/approvals", label: "Approval Workflows", icon: ShieldCheck, section: "Settings & Governance" },
+  { href: "/settings/locking-audit", label: "Locks & Audit Log", shortcut: "Alt+K", icon: Lock, section: "Settings & Governance" },
+  { href: "/settings/users", label: "Users & RBAC Roles", icon: Users, section: "Settings & Governance" },
+  { href: "/settings/numbering", label: "Numbering Series", icon: FileText, section: "Settings & Governance" },
+  { href: "/settings/importers", label: "Tally & Zoho Importer", shortcut: "Alt+O", icon: Upload, section: "Settings & Governance" },
+  { href: "/settings/customization", label: "Customization", icon: Sliders, section: "Settings & Governance" },
+  { href: "/settings/backup", label: "Backup & Restore", shortcut: "Alt+Y", icon: DatabaseBackup, section: "Settings & Governance" },
 ];
+
+// Backwards-compatible alias for any callers referencing the previous export name
+export const PHASE1_NAV_ITEMS = ERP_NAV_ITEMS;
 
 export function TopBar() {
   const {
@@ -122,13 +157,27 @@ export function TopBar() {
     setFindOpen,
     setCalcOpen,
     setCompanyModalOpen,
+    mobileNavOpen,
+    setMobileNavOpen,
   } = useErp();
   const [dark, setDark] = useState(false);
   const router = useRouter();
+  const regimeMeta = TAX_REGIMES[activeTaxRegime];
 
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", dark);
-  }, [dark]);
+    setDark(document.documentElement.classList.contains("dark"));
+  }, []);
+
+  function toggleDark() {
+    const next = !dark;
+    setDark(next);
+    document.documentElement.classList.toggle("dark", next);
+    try {
+      window.localStorage.setItem("primecore_theme", next ? "dark" : "light");
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   async function handleLogout() {
     await fetch("/api/auth/logout", { method: "POST" });
@@ -136,94 +185,152 @@ export function TopBar() {
     router.refresh();
   }
 
+  const initials =
+    user.fullName
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((p) => p[0])
+      .join("")
+      .slice(0, 2)
+      .toUpperCase() || "U";
+
   return (
-    <header className="no-print sticky top-0 z-30 flex h-14 items-center justify-between border-b bg-card px-4 shadow-sm">
-      <div className="flex items-center gap-3">
-        <div className="flex items-center gap-2 font-semibold text-sm">
-          <Landmark className="h-5 w-5 text-primary" />
-          <span>PrimeCore ERP</span>
-        </div>
+    <header className="no-print z-30 flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-3 sm:px-4">
+      {/* Left: Brand, Company & Fiscal Year */}
+      <div className="flex min-w-0 items-center gap-2">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="md:hidden"
+          onClick={() => setMobileNavOpen(!mobileNavOpen)}
+          aria-label={mobileNavOpen ? "Close navigation menu" : "Open navigation menu"}
+        >
+          {mobileNavOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+        </Button>
+
+        <Link
+          href="/dashboard"
+          className="flex shrink-0 items-center gap-2 rounded-md py-1 pr-1 text-sm font-semibold tracking-tight text-foreground transition-opacity hover:opacity-90"
+        >
+          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-primary text-primary-foreground shadow-sm">
+            <Landmark className="h-3.5 w-3.5" />
+          </span>
+          <span className="hidden whitespace-nowrap sm:inline">PrimeCore</span>
+        </Link>
+
+        <span className="hidden h-4 w-px bg-border sm:inline-block" aria-hidden="true" />
+
         <button
           type="button"
           onClick={() => setCompanyModalOpen(true)}
-          className="hidden items-center gap-1 rounded border px-2 py-1 text-xs text-muted-foreground hover:bg-accent md:inline-flex"
-          title="Switch or Create Company (F3 / Alt+F3)"
+          className="hidden h-7 max-w-[190px] items-center gap-1.5 rounded-md border border-border bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent md:inline-flex"
+          title={`Switch or Create Company (F3) • Base Currency: ${organization.baseCurrencyCode}`}
         >
-          <span>{organization.name} ({organization.baseCurrencyCode})</span>
-          <kbd className="rounded bg-muted px-1 text-[10px]">F3</kbd>
+          <span className="truncate">{organization.name}</span>
+          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+            {organization.baseCurrencyCode}
+          </span>
+          <kbd className="hidden shrink-0 rounded border border-border bg-muted px-1 font-mono text-[9px] text-muted-foreground xl:inline">
+            F3
+          </kbd>
         </button>
+
         {fiscalYears.length > 0 && (
-          <Select
-            aria-label="Active Financial Year"
-            value={activeFiscalYearId}
-            onChange={(e) => setActiveFiscalYearId(e.target.value)}
-            className="hidden h-8 w-28 text-xs xl:block"
-          >
-            {fiscalYears.map((fy) => (
-              <option key={fy.id} value={fy.id}>
-                {fy.code}{fy.isClosed ? " (Closed)" : ""}
-              </option>
-            ))}
-          </Select>
+          <div className="relative hidden shrink-0 items-center lg:inline-flex">
+            <select
+              aria-label="Active Financial Year"
+              value={activeFiscalYearId}
+              onChange={(e) => setActiveFiscalYearId(e.target.value)}
+              className="h-7 cursor-pointer appearance-none rounded-md border border-border bg-background pl-2 pr-6 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {fiscalYears.map((fy) => (
+                <option key={fy.id} value={fy.id}>
+                  {fy.code}
+                  {fy.isClosed ? " (Closed)" : ""}
+                </option>
+              ))}
+            </select>
+            <ChevronDown className="pointer-events-none absolute right-1.5 h-3 w-3 text-muted-foreground" />
+          </div>
         )}
-        <Button
-          variant="outline"
-          size="sm"
+      </div>
+
+      {/* Center: Command Palette & Quick Find */}
+      <div className="hidden min-w-0 items-center gap-1.5 sm:flex">
+        <button
+          type="button"
           onClick={() => setGoToOpen(true)}
-          className="hidden sm:inline-flex text-xs"
-          title="Go To (Alt+G)"
+          className="inline-flex h-7 items-center gap-2 rounded-md border border-border bg-background px-2.5 text-xs text-muted-foreground transition-colors hover:border-ring/50 hover:bg-accent hover:text-foreground"
+          title="Open Go To & Command Palette (Cmd+K or Alt+G)"
         >
-          Go To <kbd className="ml-1 rounded bg-muted px-1 py-0.5 text-[10px]">Alt+G</kbd>
-        </Button>
+          <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <span className="whitespace-nowrap">Go To reports &amp; modules...</span>
+          <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+            Alt+G
+          </kbd>
+        </button>
         <Button
+          type="button"
           variant="outline"
-          size="sm"
+          size="xs"
           onClick={() => setFindOpen(true)}
-          className="hidden lg:inline-flex items-center gap-1.5 text-xs text-muted-foreground"
-          title="Find details entered in masters and transactions (Alt+F)"
+          className="hidden h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground xl:inline-flex"
+          title="Find in masters and transactions (Alt+F)"
         >
-          <Search className="h-3.5 w-3.5" />
-          <span>Find in masters & transactions</span>
-          <kbd className="rounded bg-muted px-1 py-0.5 text-[10px]">Alt+F</kbd>
-        </Button>
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={() => setCalcOpen((p) => !p)}
-          className="hidden md:inline-flex text-xs"
-          title="Calculator Panel (Ctrl+N)"
-        >
-          <Calculator className="h-3.5 w-3.5" />
+          <span>Find</span>
+          <kbd className="rounded border border-border bg-muted px-1 font-mono text-[9px] text-muted-foreground">
+            Alt+F
+          </kbd>
         </Button>
       </div>
 
-      <div className="flex items-center gap-3">
+      {/* Right: Tax Regime, Mode Toggle, Tools & Account */}
+      <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          onClick={() => setGoToOpen(true)}
+          className="h-7 w-7 sm:hidden"
+          title="Open Go To & Command Palette (Alt+G)"
+          aria-label="Open Go To Command Palette"
+        >
+          <Search className="h-3.5 w-3.5" />
+        </Button>
+
         {/* Live 4-Regime Tax Swapper */}
-        <div className="flex items-center gap-1.5">
-          <span className="hidden text-[11px] font-medium text-muted-foreground lg:inline">
-            Tax Regime:
-          </span>
-          <Select
+        <div
+          className="relative hidden shrink-0 items-center md:inline-flex"
+          title={`${regimeMeta.label} • ID: ${regimeMeta.taxIdLabel} • Code: ${regimeMeta.itemCodeLabel}`}
+        >
+          <select
             aria-label="Live Tax Regime Swapper"
             value={activeTaxRegime}
             onChange={(e) => setActiveTaxRegime(e.target.value as SupportedTaxRegime)}
-            className="h-8 w-44 text-xs"
+            className="h-7 cursor-pointer appearance-none rounded-md border border-border bg-background pl-2.5 pr-6 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {TAX_REGIME_LIST.map((r) => (
               <option key={r.code} value={r.code}>
                 {r.shortLabel}
               </option>
             ))}
-          </Select>
+          </select>
+          <ChevronDown className="pointer-events-none absolute right-1.5 h-3 w-3 text-muted-foreground" />
         </div>
 
         {/* Dual-Mode UX Toggle: Modern vs Power */}
-        <div className="flex items-center rounded-md border bg-muted p-0.5 text-xs">
+        <div
+          className="inline-flex h-7 shrink-0 items-center rounded-md border border-border bg-muted p-0.5 text-[11px]"
+          role="group"
+          aria-label="Interface Mode"
+        >
           <button
             type="button"
             onClick={() => setUxMode("MODERN")}
             className={cn(
-              "rounded px-2.5 py-1 font-medium transition-colors",
+              "h-full whitespace-nowrap rounded-sm px-2 font-medium transition-colors duration-150",
               uxMode === "MODERN"
                 ? "bg-card text-foreground shadow-sm"
                 : "text-muted-foreground hover:text-foreground"
@@ -235,7 +342,7 @@ export function TopBar() {
             type="button"
             onClick={() => setUxMode("POWER")}
             className={cn(
-              "rounded px-2.5 py-1 font-medium transition-colors",
+              "h-full whitespace-nowrap rounded-sm px-2 font-medium transition-colors duration-150",
               uxMode === "POWER"
                 ? "bg-primary text-primary-foreground shadow-sm"
                 : "text-muted-foreground hover:text-foreground"
@@ -245,66 +352,245 @@ export function TopBar() {
           </button>
         </div>
 
-        <div className="hidden items-center gap-2 md:flex">
-          <Badge variant="outline">{user.role}</Badge>
-          <span className="text-xs font-medium">{user.fullName}</span>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          onClick={() => setCalcOpen((p) => !p)}
+          className="hidden h-7 w-7 sm:inline-flex"
+          title="Calculator Panel (Ctrl+N)"
+          aria-label="Toggle Calculator"
+        >
+          <Calculator className="h-3.5 w-3.5" />
+        </Button>
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          onClick={toggleDark}
+          className="h-7 w-7"
+          title={dark ? "Switch to Light Mode" : "Switch to Dark Mode"}
+          aria-label="Toggle theme"
+        >
+          {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+        </Button>
+
+        <span className="hidden h-4 w-px bg-border lg:inline-block" aria-hidden="true" />
+
+        <div
+          className="hidden items-center gap-2 lg:flex"
+          title={`${user.fullName} (${user.email}) — ${user.role}`}
+        >
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary/15 text-[10px] font-semibold text-primary dark:bg-primary/20 dark:text-indigo-300">
+            {initials}
+          </span>
+          <span className="max-w-[110px] truncate text-xs font-medium text-foreground">
+            {user.fullName}
+          </span>
         </div>
 
         <Button
+          type="button"
           variant="ghost"
-          size="sm"
-          onClick={() => setDark((d) => !d)}
-          title="Toggle Light / Dark Mode"
-          aria-label="Toggle theme"
+          size="icon"
+          onClick={handleLogout}
+          className="h-7 w-7 text-muted-foreground hover:text-destructive"
+          title="Sign out"
+          aria-label="Sign out"
         >
-          {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-        </Button>
-
-        <Button variant="ghost" size="sm" onClick={handleLogout} className="text-xs">
-          Sign out
+          <LogOut className="h-3.5 w-3.5" />
         </Button>
       </div>
     </header>
   );
 }
 
-export function ModernSidebar() {
+function SidebarNavContent({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
-  const sections = Array.from(new Set(PHASE1_NAV_ITEMS.map((i) => i.section)));
+  const [filter, setFilter] = useState("");
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+
+  const sections = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    const map = new Map<string, ErpNavItem[]>();
+    for (const item of ERP_NAV_ITEMS) {
+      if (
+        q &&
+        !item.label.toLowerCase().includes(q) &&
+        !item.section.toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+      const list = map.get(item.section) ?? [];
+      list.push(item);
+      map.set(item.section, list);
+    }
+    return Array.from(map.entries());
+  }, [filter]);
 
   return (
-    <aside className="no-print hidden w-60 shrink-0 border-r bg-card md:block">
-      <nav className="flex flex-col gap-3 p-3">
-        {sections.map((section) => (
-          <div key={section} className="flex flex-col gap-1">
-            <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              {section}
-            </div>
-            {PHASE1_NAV_ITEMS.filter((i) => i.section === section).map((item) => {
-              const Icon = item.icon;
-              const active = pathname === item.href;
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  className={cn(
-                    "flex items-center justify-between rounded-md px-2.5 py-2 text-xs font-medium transition-colors",
-                    active
-                      ? "bg-primary text-primary-foreground"
-                      : "text-muted-foreground hover:bg-accent hover:text-foreground"
-                  )}
-                >
-                  <span className="flex items-center gap-2.5">
-                    <Icon className="h-4 w-4" />
-                    {item.label}
-                  </span>
-                  <span className="text-[10px] opacity-70">{item.shortcut}</span>
-                </Link>
-              );
-            })}
+    <div className="flex h-full min-h-0 flex-col">
+      {/* Sidebar Quick Filter */}
+      <div className="shrink-0 border-b border-border/70 p-2.5">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+          <input
+            type="text"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="Filter navigation..."
+            aria-label="Filter navigation"
+            className="h-7 w-full rounded-md border border-border bg-background pl-8 pr-6 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          />
+          {filter && (
+            <button
+              type="button"
+              onClick={() => setFilter("")}
+              aria-label="Clear navigation filter"
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Independently Scrollable Domain Groups */}
+      <nav
+        aria-label="Primary ERP Navigation"
+        className="erp-scroll flex-1 space-y-3 overflow-y-auto px-2.5 py-3"
+      >
+        {sections.length === 0 ? (
+          <div className="px-2 py-6 text-center text-xs text-muted-foreground">
+            No matching modules
           </div>
-        ))}
+        ) : (
+          sections.map(([section, items]) => {
+            const hasActive = items.some((i) => isNavItemActive(pathname, i.href));
+            const isCollapsed = !filter && !hasActive && Boolean(collapsed[section]);
+            return (
+              <div key={section} className="space-y-0.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCollapsed((prev) => ({ ...prev, [section]: !prev[section] }))
+                  }
+                  className="flex w-full items-center justify-between rounded px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground"
+                >
+                  <span>{section}</span>
+                  {isCollapsed ? (
+                    <ChevronRight className="h-3 w-3 opacity-60" />
+                  ) : (
+                    <ChevronDown className="h-3 w-3 opacity-60" />
+                  )}
+                </button>
+
+                {!isCollapsed &&
+                  items.map((item) => {
+                    const Icon = item.icon;
+                    const active = isNavItemActive(pathname, item.href);
+                    return (
+                      <Link
+                        key={item.href}
+                        href={item.href}
+                        onClick={onNavigate}
+                        aria-current={active ? "page" : undefined}
+                        className={cn(
+                          "group relative flex items-center justify-between rounded-md px-2.5 py-1.5 text-xs transition-colors duration-150",
+                          active
+                            ? "bg-primary/10 font-medium text-primary dark:bg-primary/15 dark:text-indigo-300"
+                            : "text-muted-foreground hover:bg-accent/70 hover:text-foreground"
+                        )}
+                      >
+                        {active && (
+                          <span
+                            className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-primary"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Icon
+                            className={cn(
+                              "h-3.5 w-3.5 shrink-0 transition-colors",
+                              active
+                                ? "text-primary dark:text-indigo-300"
+                                : "text-muted-foreground/80 group-hover:text-foreground"
+                            )}
+                          />
+                          <span className="truncate">{item.label}</span>
+                        </span>
+                        {item.shortcut && (
+                          <kbd className="ml-1.5 shrink-0 rounded border border-border/80 bg-muted/70 px-1 py-0.5 font-mono text-[9px] text-muted-foreground">
+                            {item.shortcut}
+                          </kbd>
+                        )}
+                      </Link>
+                    );
+                  })}
+              </div>
+            );
+          })
+        )}
       </nav>
-    </aside>
+    </div>
+  );
+}
+
+export function ModernSidebar({ mobileOnly = false }: { mobileOnly?: boolean }) {
+  const { mobileNavOpen, setMobileNavOpen } = useErp();
+
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        e.preventDefault();
+        setMobileNavOpen(false);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileNavOpen, setMobileNavOpen]);
+
+  return (
+    <>
+      {/* Desktop Independent-Scroll Sidebar */}
+      {!mobileOnly && (
+        <aside className="no-print hidden h-full w-60 shrink-0 flex-col border-r border-border bg-sidebar md:flex">
+          <SidebarNavContent />
+        </aside>
+      )}
+
+      {/* Mobile Drawer Sidebar (available in both Modern & Power Mode on < md) */}
+      {mobileNavOpen && (
+        <div
+          className="no-print fixed inset-0 z-40 flex bg-black/45 backdrop-blur-[2px] md:hidden"
+          onClick={() => setMobileNavOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation Menu"
+        >
+          <aside
+            className="flex h-full w-64 max-w-[82vw] flex-col border-r border-border bg-sidebar shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex h-12 items-center justify-between border-b border-border px-3">
+              <span className="text-xs font-semibold text-foreground">Navigation</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7"
+                onClick={() => setMobileNavOpen(false)}
+                aria-label="Close navigation"
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+            <SidebarNavContent onNavigate={() => setMobileNavOpen(false)} />
+          </aside>
+        </div>
+      )}
+    </>
   );
 }

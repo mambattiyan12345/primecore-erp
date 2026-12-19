@@ -6,6 +6,10 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge, Input, Select } from "@/components/ui/input";
+import { KpiSkeletonGrid, TableSkeleton } from "@/components/ui/skeleton";
+import { PageHeader } from "@/components/shared/PageHeader";
+import { useErp } from "@/components/layout/ErpContext";
+import { formatCurrency } from "@/lib/decimal";
 import {
   COMMON_REPORTS,
   PREDEFINED_SAVED_VIEWS,
@@ -39,6 +43,23 @@ const VOUCHER_TYPES = [
   "DEF_REV",
 ];
 
+function humanizeType(vt: string) {
+  if (vt === "ALL") return "All Voucher Types";
+  if (vt === "POS") return "POS";
+  if (vt === "DEF_REV") return "Deferred Revenue";
+  return vt
+    .toLowerCase()
+    .split("_")
+    .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+    .join(" ");
+}
+
+function isNumericVal(val: unknown): boolean {
+  if (typeof val === "number") return true;
+  if (typeof val === "string" && val.trim() !== "" && /^-?\d+(\.\d+)?$/.test(val.trim())) return true;
+  return false;
+}
+
 function SimpleTable({
   rows,
   emptyText = "No records found.",
@@ -50,34 +71,47 @@ function SimpleTable({
     return <p className="py-3 text-xs text-muted-foreground">{emptyText}</p>;
   }
   const cols = Object.keys(rows[0]).filter((c) => c !== "id");
+  const numericCol = new Set(
+    cols.filter((c) => rows.some((r) => isNumericVal(r[c])))
+  );
   return (
-    <div className="overflow-x-auto rounded border">
+    <div className="erp-scroll overflow-x-auto rounded-lg border border-border">
       <table className="w-full text-left text-xs">
-        <thead className="border-b bg-muted/50 text-[11px] uppercase text-muted-foreground">
+        <thead className="border-b border-border bg-muted/40 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
           <tr>
             {cols.map((col) => (
-              <th key={col} className="px-3 py-2 font-medium whitespace-nowrap">
+              <th
+                key={col}
+                className={`whitespace-nowrap px-3 py-2 font-medium ${
+                  numericCol.has(col) ? "text-right" : ""
+                }`}
+              >
                 {col.replace(/([A-Z])/g, " $1").trim()}
               </th>
             ))}
           </tr>
         </thead>
-        <tbody className="divide-y">
+        <tbody className="divide-y divide-border/70">
           {rows.map((row, idx) => (
-            <tr key={String(row.id ?? idx)} className="hover:bg-muted/30">
+            <tr key={String(row.id ?? idx)} className="transition-colors hover:bg-muted/30">
               {cols.map((col) => {
                 const val = row[col];
                 if (col === "href" && typeof val === "string") {
                   return (
-                    <td key={col} className="px-3 py-1.5">
-                      <Link href={val} className="text-primary hover:underline">
+                    <td key={col} className="px-3 py-2">
+                      <Link href={val} className="font-medium text-primary hover:underline">
                         Open
                       </Link>
                     </td>
                   );
                 }
                 return (
-                  <td key={col} className="px-3 py-1.5 whitespace-nowrap">
+                  <td
+                    key={col}
+                    className={`whitespace-nowrap px-3 py-2 ${
+                      numericCol.has(col) ? "text-right font-mono tabular-nums" : ""
+                    }`}
+                  >
                     {typeof val === "boolean" ? (val ? "Yes" : "No") : String(val ?? "—")}
                   </td>
                 );
@@ -107,6 +141,7 @@ function downloadCsv(filename: string, rows: GenericRow[]) {
 function ReportsSuiteInner() {
   const searchParams = useSearchParams();
   const router = useRouter();
+  const { organization } = useErp();
   const report = searchParams.get("report") ?? "statistics";
   const itemId = searchParams.get("itemId") ?? "";
   const voucherType = searchParams.get("voucherType") ?? "ALL";
@@ -214,54 +249,53 @@ function ReportsSuiteInner() {
   }, [catFilter]);
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-xl font-bold">{data?.title ?? "Display More Reports"}</h1>
-          <p className="text-xs text-muted-foreground">
-            Unified Report Directory, Dashboards, Stock Queries, Registers, Exception & Verification Suite
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 no-print">
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => setViewMode((v) => (v === "DETAILED" ? "CONDENSED" : "DETAILED"))}
-            title="Ctrl+H: Toggle Detailed / Condensed View"
-          >
-            Ctrl+H View: {viewMode}
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => setBasisMode((b) => (b === "POSTED_ONLY" ? "ALL" : "POSTED_ONLY"))}
-            title="Ctrl+B: Basis of Values"
-          >
-            Ctrl+B Basis: {basisMode === "POSTED_ONLY" ? "Posted" : "Incl. Drafts"}
-          </Button>
-          <Input
-            placeholder="Custom view name..."
-            value={viewName}
-            onChange={(e) => setViewName(e.target.value)}
-            className="h-8 w-40 text-xs"
-          />
-          <Button size="sm" variant="outline" onClick={handleSaveView}>
-            Save View
-          </Button>
-          {firstExportableRows.length > 0 && (
+    <div className="space-y-5">
+      <PageHeader
+        title={data?.title ?? "Display More Reports"}
+        description="Unified Report Directory, Dashboards, Stock Queries, Registers, Exception & Verification Suite."
+        actions={
+          <div className="no-print flex flex-wrap items-center gap-2">
             <Button
               size="sm"
               variant="outline"
-              onClick={() => downloadCsv(`primecore-${report}.csv`, firstExportableRows)}
+              onClick={() => setViewMode((v) => (v === "DETAILED" ? "CONDENSED" : "DETAILED"))}
+              title="Ctrl+H: Toggle Detailed / Condensed View"
             >
-              Export CSV
+              View: {viewMode === "DETAILED" ? "Detailed" : "Condensed"}
             </Button>
-          )}
-          <Button size="sm" variant="outline" onClick={() => window.print()}>
-            Print
-          </Button>
-        </div>
-      </div>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setBasisMode((b) => (b === "POSTED_ONLY" ? "ALL" : "POSTED_ONLY"))}
+              title="Ctrl+B: Basis of Values"
+            >
+              Basis: {basisMode === "POSTED_ONLY" ? "Posted" : "Incl. Drafts"}
+            </Button>
+            <Input
+              aria-label="Custom saved view name"
+              placeholder="Custom view name..."
+              value={viewName}
+              onChange={(e) => setViewName(e.target.value)}
+              className="h-8 w-40 text-xs"
+            />
+            <Button size="sm" variant="outline" onClick={handleSaveView}>
+              Save View
+            </Button>
+            {firstExportableRows.length > 0 && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => downloadCsv(`primecore-${report}.csv`, firstExportableRows)}
+              >
+                Export CSV
+              </Button>
+            )}
+            <Button size="sm" variant="outline" onClick={() => window.print()}>
+              Print
+            </Button>
+          </div>
+        }
+      />
 
       {savedNotice && (
         <div className="rounded border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-700 dark:text-emerald-300">
@@ -373,23 +407,26 @@ function ReportsSuiteInner() {
                 >
                   {VOUCHER_TYPES.map((vt) => (
                     <option key={vt} value={vt}>
-                      {vt}
+                      {humanizeType(vt)}
                     </option>
                   ))}
                 </Select>
                 {typeof data?.totalAmountBase === "string" && (
-                  <Badge variant="default">Total Base Value: {data.totalAmountBase}</Badge>
+                  <Badge variant="default" className="font-mono tabular-nums">
+                    Total Base Value: {formatCurrency(data.totalAmountBase, organization.baseCurrencyCode)}
+                  </Badge>
                 )}
               </CardContent>
             </Card>
           )}
 
           {loading ? (
-            <Card>
-              <CardContent className="py-10 text-center text-xs text-muted-foreground">
-                Loading live report from Neon Postgres...
-              </CardContent>
-            </Card>
+            <div className="space-y-4">
+              <KpiSkeletonGrid count={3} />
+              <Card className="overflow-hidden">
+                <TableSkeleton rows={6} cols={5} />
+              </Card>
+            </div>
           ) : data?.error ? (
             <Card>
               <CardContent className="py-6 text-xs text-destructive">{data.error}</CardContent>

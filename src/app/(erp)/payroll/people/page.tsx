@@ -68,26 +68,32 @@ export default function PeoplePage() {
 
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
 
   async function load() {
-    const [pRes, rRes] = await Promise.all([
-      fetch("/api/payroll/people"),
-      fetch("/api/payroll/runs"),
-    ]);
-    if (pRes.ok) {
-      const data = await pRes.json();
-      setPeople(data.people ?? []);
-      setDepartments(data.departments ?? []);
-      setDesignations(data.designations ?? []);
-      setSalaryStructures(data.salaryStructures ?? []);
-      setCostCentres(data.costCentres ?? []);
-      setRevisions(data.revisions ?? []);
-      if (!revPersonId && data.people?.[0]) setRevPersonId(data.people[0].id);
-    }
-    if (rRes.ok) {
-      const rd = await rRes.json();
-      setComponents(rd.salaryComponents ?? []);
-      if (!structCompId && rd.salaryComponents?.[0]) setStructCompId(rd.salaryComponents[0].id);
+    setLoading(true);
+    try {
+      const [pRes, rRes] = await Promise.all([
+        fetch("/api/payroll/people"),
+        fetch("/api/payroll/runs"),
+      ]);
+      if (pRes.ok) {
+        const data = await pRes.json();
+        setPeople(data.people ?? []);
+        setDepartments(data.departments ?? []);
+        setDesignations(data.designations ?? []);
+        setSalaryStructures(data.salaryStructures ?? []);
+        setCostCentres(data.costCentres ?? []);
+        setRevisions(data.revisions ?? []);
+        if (!revPersonId && data.people?.[0]) setRevPersonId(data.people[0].id);
+      }
+      if (rRes.ok) {
+        const rd = await rRes.json();
+        setComponents(rd.salaryComponents ?? []);
+        if (!structCompId && rd.salaryComponents?.[0]) setStructCompId(rd.salaryComponents[0].id);
+      }
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -334,7 +340,7 @@ export default function PeoplePage() {
 
       <div className="grid gap-4 lg:grid-cols-3">
         <div className="lg:col-span-2">
-          <DataGrid columns={columns} data={people} searchPlaceholder="Search workforce..." />
+          <DataGrid columns={columns} data={people} loading={loading} searchPlaceholder="Search workforce..." />
         </div>
 
         <Card>

@@ -2,50 +2,48 @@
 
 import React from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useErp } from "@/components/layout/ErpContext";
-import { ModernSidebar, TopBar } from "@/components/layout/TopBar";
+import { ModernSidebar, TopBar, isNavItemActive } from "@/components/layout/TopBar";
 import { PowerCommandBar } from "@/components/layout/PowerCommandBar";
-import { TAX_REGIMES } from "@/lib/tax/regimes";
 import { GATEWAY_SECTIONS } from "@/lib/erp/report-catalog";
+import { cn } from "@/lib/utils";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const { uxMode, activeTaxRegime, setAltCOpen } = useErp();
-  const regimeMeta = TAX_REGIMES[activeTaxRegime];
+  const { uxMode, setAltCOpen } = useErp();
+  const pathname = usePathname();
 
   return (
-    <div className="flex min-h-screen flex-col">
+    <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
       <TopBar />
-      <PowerCommandBar />
-      <div className="flex flex-1">
-        {uxMode === "MODERN" && <ModernSidebar />}
-        <main className="flex-1 overflow-x-auto p-4 md:p-6">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-md border bg-card/60 px-3 py-1.5 text-xs text-muted-foreground">
-            <span>
-              Mode:{" "}
-              <strong className="text-foreground">
-                {uxMode === "MODERN"
-                  ? "Modern Mode (SaaS UX)"
-                  : "Power Mode (Keyboard-First UX)"}
-              </strong>
-            </span>
-            <span>
-              Active Regime: <strong className="text-foreground">{regimeMeta.label}</strong> | ID:{" "}
-              {regimeMeta.taxIdLabel} | Code: {regimeMeta.itemCodeLabel}
-            </span>
-          </div>
-          {children}
+
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <ModernSidebar mobileOnly={uxMode === "POWER"} />
+
+        <main
+          className={cn(
+            "erp-scroll min-w-0 flex-1 overflow-y-auto",
+            uxMode === "POWER" ? "p-3.5 md:p-5" : "p-4 md:p-6"
+          )}
+        >
+          <div className="mx-auto w-full max-w-[1440px]">{children}</div>
         </main>
 
-        {/* Right-Hand Gateway Menu Panel in Power Mode */}
+        {/* Right-Hand Gateway Panel in Power Mode (Unified Design Dialect, Independent Scroll) */}
         {uxMode === "POWER" && (
-          <aside className="no-print hidden w-60 shrink-0 border-l bg-card lg:block">
-            <div className="bg-[#0b4f6c] px-3 py-2 text-center text-xs font-bold tracking-wide text-white">
-              Gateway Menu
+          <aside className="no-print hidden h-full w-60 shrink-0 flex-col border-l border-border bg-sidebar lg:flex">
+            <div className="flex h-9 shrink-0 items-center justify-between border-b border-border px-3">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-foreground">
+                Gateway Menu
+              </span>
+              <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[9px] text-muted-foreground">
+                Power
+              </kbd>
             </div>
-            <div className="space-y-3 p-3 text-xs">
+            <div className="erp-scroll flex-1 space-y-3.5 overflow-y-auto p-2.5 text-xs">
               {GATEWAY_SECTIONS.map((sec) => (
-                <div key={sec.heading} className="space-y-1">
-                  <div className="px-2 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                <div key={sec.heading} className="space-y-0.5">
+                  <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                     {sec.heading}
                   </div>
                   {sec.items.map((item) =>
@@ -54,19 +52,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                         key={item.label}
                         type="button"
                         onClick={() => setAltCOpen(true)}
-                        className="flex w-full items-center justify-between rounded px-2.5 py-1 text-left font-medium hover:bg-amber-400/20"
+                        className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                       >
-                        <span>{item.label}</span>
-                        <span className="font-mono text-[10px] text-primary">{item.keyHint}</span>
+                        <span className="truncate font-medium">{item.label}</span>
+                        <kbd className="ml-2 shrink-0 rounded border border-border bg-muted px-1 py-0.5 font-mono text-[9px] text-primary dark:text-indigo-300">
+                          {item.keyHint}
+                        </kbd>
                       </button>
                     ) : (
                       <Link
                         key={item.label}
                         href={item.href}
-                        className="flex items-center justify-between rounded px-2.5 py-1 font-medium hover:bg-amber-400/20"
+                        className={cn(
+                          "flex items-center justify-between rounded-md px-2.5 py-1.5 transition-colors",
+                          isNavItemActive(pathname, item.href)
+                            ? "bg-primary/10 font-medium text-primary dark:bg-primary/15 dark:text-indigo-300"
+                            : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                        )}
                       >
-                        <span>{item.label}</span>
-                        <span className="font-mono text-[10px] text-primary">{item.keyHint}</span>
+                        <span className="truncate">{item.label}</span>
+                        <kbd className="ml-2 shrink-0 rounded border border-border bg-muted px-1 py-0.5 font-mono text-[9px] text-muted-foreground">
+                          {item.keyHint}
+                        </kbd>
                       </Link>
                     )
                   )}
@@ -76,6 +83,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </aside>
         )}
       </div>
+
+      {/* Modals + Unobtrusive Bottom Keyboard Status Bar in Power Mode */}
+      <PowerCommandBar />
     </div>
   );
 }

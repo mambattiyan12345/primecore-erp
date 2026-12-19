@@ -63,21 +63,27 @@ export default function WmsItemsPage() {
   const [plId, setPlId] = useState("");
   const [plItemId, setPlItemId] = useState("");
   const [plPrice, setPlPrice] = useState("799");
+  const [loading, setLoading] = useState(true);
 
   async function load() {
-    const res = await fetch("/api/wms/items");
-    if (res.ok) {
-      const data = await res.json();
-      setItems(data.items ?? []);
-      setUoms(data.uoms ?? []);
-      setCategories(data.categories ?? []);
-      setConversions(data.conversions ?? []);
-      setPriceLists(data.priceLists ?? []);
-      if (!uomId && data.uoms?.[0]) setUomId(data.uoms[0].id);
-      if (!convFrom && data.uoms?.[0]) setConvFrom(data.uoms[0].id);
-      if (!convTo && data.uoms?.[0]) setConvTo(data.uoms[data.uoms.length - 1].id);
-      if (!plId && data.priceLists?.[0]) setPlId(data.priceLists[0].id);
-      if (!plItemId && data.items?.[0]) setPlItemId(data.items[0].id);
+    setLoading(true);
+    try {
+      const res = await fetch("/api/wms/items");
+      if (res.ok) {
+        const data = await res.json();
+        setItems(data.items ?? []);
+        setUoms(data.uoms ?? []);
+        setCategories(data.categories ?? []);
+        setConversions(data.conversions ?? []);
+        setPriceLists(data.priceLists ?? []);
+        if (!uomId && data.uoms?.[0]) setUomId(data.uoms[0].id);
+        if (!convFrom && data.uoms?.[0]) setConvFrom(data.uoms[0].id);
+        if (!convTo && data.uoms?.[0]) setConvTo(data.uoms[data.uoms.length - 1].id);
+        if (!plId && data.priceLists?.[0]) setPlId(data.priceLists[0].id);
+        if (!plItemId && data.items?.[0]) setPlItemId(data.items[0].id);
+      }
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -276,7 +282,7 @@ export default function WmsItemsPage() {
         </CardContent>
       </Card>
 
-      <DataGrid columns={columns} data={items} searchPlaceholder="Search items by SKU or name..." />
+      <DataGrid columns={columns} data={items} loading={loading} searchPlaceholder="Search items by SKU or name..." />
     </div>
   );
 }

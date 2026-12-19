@@ -41,6 +41,8 @@ interface ErpContextValue {
   setCalcOpen: React.Dispatch<React.SetStateAction<boolean>>;
   companyModalOpen: boolean;
   setCompanyModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  mobileNavOpen: boolean;
+  setMobileNavOpen: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
 const ErpContext = createContext<ErpContextValue | null>(null);
@@ -73,6 +75,7 @@ export function ErpProvider({
   const [helpOpen, setHelpOpen] = useState(false);
   const [calcOpen, setCalcOpen] = useState(false);
   const [companyModalOpen, setCompanyModalOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const setActiveFiscalYearId = useCallback((id: string) => {
     setActiveFiscalYearIdState(id);
@@ -145,6 +148,8 @@ export function ErpProvider({
         setCalcOpen,
         companyModalOpen,
         setCompanyModalOpen,
+        mobileNavOpen,
+        setMobileNavOpen,
       }}
     >
       {children}

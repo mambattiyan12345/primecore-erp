@@ -53,36 +53,42 @@ export default function FixedAssetsPage() {
   const [gainLossAccountId, setGainLossAccountId] = useState("");
 
   const [message, setMessage] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
 
   async function load() {
-    const [faRes, accRes, ccRes] = await Promise.all([
-      fetch("/api/accounting/fixed-assets"),
-      fetch("/api/accounting/accounts"),
-      fetch("/api/accounting/cost-centres"),
-    ]);
-    if (faRes.ok) {
-      const data = await faRes.json();
-      setCategories(data.categories ?? []);
-      setAssets(data.assets ?? []);
-      if (!categoryId && data.categories?.[0]) setCategoryId(data.categories[0].id);
-      const activeFirst = (data.assets ?? []).find((a: AssetRow) => a.status === "ACTIVE");
-      if (!disposeAssetId && activeFirst) setDisposeAssetId(activeFirst.id);
-    }
-    if (accRes.ok) {
-      const ad = await accRes.json();
-      const accs = ad.accounts ?? [];
-      setAccounts(accs);
-      if (accs.length > 0) {
-        if (!assetAccountId) setAssetAccountId(accs[0].id);
-        if (!accumAccountId) setAccumAccountId(accs[0].id);
-        if (!deprAccountId) setDeprAccountId(accs[accs.length - 1].id);
-        if (!bankOrDebtorAccountId) setBankOrDebtorAccountId(accs[0].id);
-        if (!gainLossAccountId) setGainLossAccountId(accs[accs.length - 1].id);
+    setLoading(true);
+    try {
+      const [faRes, accRes, ccRes] = await Promise.all([
+        fetch("/api/accounting/fixed-assets"),
+        fetch("/api/accounting/accounts"),
+        fetch("/api/accounting/cost-centres"),
+      ]);
+      if (faRes.ok) {
+        const data = await faRes.json();
+        setCategories(data.categories ?? []);
+        setAssets(data.assets ?? []);
+        if (!categoryId && data.categories?.[0]) setCategoryId(data.categories[0].id);
+        const activeFirst = (data.assets ?? []).find((a: AssetRow) => a.status === "ACTIVE");
+        if (!disposeAssetId && activeFirst) setDisposeAssetId(activeFirst.id);
       }
-    }
-    if (ccRes.ok) {
-      const cd = await ccRes.json();
-      setCostCentres(cd.costCentres ?? []);
+      if (accRes.ok) {
+        const ad = await accRes.json();
+        const accs = ad.accounts ?? [];
+        setAccounts(accs);
+        if (accs.length > 0) {
+          if (!assetAccountId) setAssetAccountId(accs[0].id);
+          if (!accumAccountId) setAccumAccountId(accs[0].id);
+          if (!deprAccountId) setDeprAccountId(accs[accs.length - 1].id);
+          if (!bankOrDebtorAccountId) setBankOrDebtorAccountId(accs[0].id);
+          if (!gainLossAccountId) setGainLossAccountId(accs[accs.length - 1].id);
+        }
+      }
+      if (ccRes.ok) {
+        const cd = await ccRes.json();
+        setCostCentres(cd.costCentres ?? []);
+      }
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -302,7 +308,7 @@ export default function FixedAssetsPage() {
         </CardContent>
       </Card>
 
-      <DataGrid columns={columns} data={assets} />
+      <DataGrid columns={columns} data={assets} loading={loading} />
     </div>
   );
 }

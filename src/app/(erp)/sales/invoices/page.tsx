@@ -1,11 +1,17 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input, Select, Badge } from "@/components/ui/input";
+import { Inbox, Plus, Printer, Trash2 } from "lucide-react";
+import { Card, CardContent } from "@/components/ui/card";
+import { Field, Input, Select, Badge } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { SlideOver } from "@/components/ui/slide-over";
+import { TableSkeleton } from "@/components/ui/skeleton";
+import { PageHeader } from "@/components/shared/PageHeader";
 import { useErp } from "@/components/layout/ErpContext";
+import { d, formatCurrency, roundMoney } from "@/lib/decimal";
+import { TAX_REGIMES } from "@/lib/tax/regimes";
 
 interface PartyOption {
   id: string;
@@ -46,22 +52,94 @@ interface SalesDocRow {
   lines?: DocLine[];
 }
 
+type O2cTab = "INVOICES" | "QUOTES" | "ORDERS" | "CHALLANS" | "CREDIT_NOTES" | "PAYMENTS";
+type DocKind = "INVOICE" | "ORDER" | "QUOTE" | "CHALLAN" | "CREDIT_NOTE";
+
+const TAB_TO_DOC_KIND: Record<O2cTab, DocKind> = {
+  INVOICES: "INVOICE",
+  QUOTES: "QUOTE",
+  ORDERS: "ORDER",
+  CHALLANS: "CHALLAN",
+  CREDIT_NOTES: "CREDIT_NOTE",
+  PAYMENTS: "INVOICE",
+};
+
+const DOC_KIND_LABEL: Record<DocKind, string> = {
+  QUOTE: "Sales Quote",
+  ORDER: "Sales Order",
+  CHALLAN: "Delivery Challan",
+  INVOICE: "Sales Invoice",
+  CREDIT_NOTE: "Credit Note",
+};
+
+function humanizeStatus(status: string): string {
+  return status
+    .toLowerCase()
+    .split("_")
+    .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+    .join(" ");
+}
+
+function statusVariant(status: string): "success" | "warning" | "destructive" | "outline" {
+  if (status === "PAID" || status === "CONVERTED" || status === "DELIVERED" || status === "POSTED") {
+    return "success";
+  }
+  if (status === "CANCELLED" || status === "OVERDUE") return "destructive";
+  if (status === "UNPAID" || status === "PARTIAL" || status === "OPEN" || status === "DRAFT") {
+    return "warning";
+  }
+  return "outline";
+}
+
+function EmptyDocState({
+  label,
+  onCreate,
+}: {
+  label: string;
+  onCreate: () => void;
+}) {
+  return (
+    <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
+      <div className="flex h-10 w-10 items-center justify-center rounded-full bg-muted text-muted-foreground">
+        <Inbox className="h-4 w-4" />
+      </div>
+      <div className="text-sm font-medium text-foreground">No {label.toLowerCase()} yet</div>
+      <p className="text-xs text-muted-foreground">
+        Create your first document to start tracking Order-to-Cash activity.
+      </p>
+      <Button size="sm" variant="outline" className="mt-2" onClick={onCreate}>
+        <Plus className="h-3.5 w-3.5" />
+        Create Document
+      </Button>
+    </div>
+  );
+}
+
 export default function O2cInvoicesPage() {
   const { activeTaxRegime, organization } = useErp();
+  const regimeMeta = TAX_REGIMES[activeTaxRegime];
+
   const [customers, setCustomers] = useState<PartyOption[]>([]);
-  const [accounts, setAccounts] = useState<AccountOption[]>([]);
   const [quotes, setQuotes] = useState<SalesDocRow[]>([]);
   const [orders, setOrders] = useState<SalesDocRow[]>([]);
   const [challans, setChallans] = useState<SalesDocRow[]>([]);
   const [invoices, setInvoices] = useState<SalesDocRow[]>([]);
   const [creditNotes, setCreditNotes] = useState<SalesDocRow[]>([]);
   const [payments, setPayments] = useState<SalesDocRow[]>([]);
+  const [loading, setLoading] = useState(true);
 
-  const [tab, setTab] = useState<"INVOICES" | "QUOTES" | "ORDERS" | "CHALLANS" | "CREDIT_NOTES" | "PAYMENTS">("INVOICES");
-  const [docKind, setDocKind] = useState<"INVOICE" | "ORDER" | "QUOTE" | "CHALLAN" | "CREDIT_NOTE">("INVOICE");
+  const [tab, setTab] = useState<O2cTab>("INVOICES");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [docKind, setDocKind] = useState<DocKind>("INVOICE");
   const [customerId, setCustomerId] = useState("");
   const [lines, setLines] = useState<DocLine[]>([
-    { description: "Enterprise ERP Implementation", hsnSacCode: "998314", quantity: "1", unitPrice: "50000", taxRatePct: "18" },
+    {
+      description: "",
+      hsnSacCode: "",
+      quantity: "1",
+      unitPrice: "0",
+      taxRatePct: String(regimeMeta.defaultRates.includes(18) ? 18 : regimeMeta.defaultRates[1] ?? 0),
+    },
   ]);
   const [isInterState, setIsInterState] = useState(false);
 
@@ -70,36 +148,41 @@ export default function O2cInvoicesPage() {
   const [outputTaxAccountId, setOutputTaxAccountId] = useState("");
   const [bankAccountId, setBankAccountId] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   async function load() {
-    const [pRes, aRes, dRes] = await Promise.all([
-      fetch("/api/sales/parties?type=CUSTOMER"),
-      fetch("/api/accounting/accounts"),
-      fetch("/api/sales/documents"),
-    ]);
-    if (pRes.ok) {
-      const pd = await pRes.json();
-      setCustomers(pd.parties ?? []);
-      if (!customerId && pd.parties?.[0]) setCustomerId(pd.parties[0].id);
-    }
-    if (aRes.ok) {
-      const ad = await aRes.json();
-      const accs: AccountOption[] = ad.accounts ?? [];
-      setAccounts(accs);
-      const findCode = (c: string) => accs.find((a) => a.code === c)?.id ?? accs[0]?.id ?? "";
-      if (!receivableAccountId) setReceivableAccountId(findCode("1100"));
-      if (!revenueAccountId) setRevenueAccountId(findCode("4000"));
-      if (!outputTaxAccountId) setOutputTaxAccountId(findCode("2100"));
-      if (!bankAccountId) setBankAccountId(findCode("1010"));
-    }
-    if (dRes.ok) {
-      const dd = await dRes.json();
-      setQuotes(dd.quotes ?? []);
-      setOrders(dd.orders ?? []);
-      setChallans(dd.challans ?? []);
-      setInvoices(dd.invoices ?? []);
-      setCreditNotes(dd.creditNotes ?? []);
-      setPayments(dd.payments ?? []);
+    setLoading(true);
+    try {
+      const [pRes, aRes, dRes] = await Promise.all([
+        fetch("/api/sales/parties?type=CUSTOMER"),
+        fetch("/api/accounting/accounts"),
+        fetch("/api/sales/documents"),
+      ]);
+      if (pRes.ok) {
+        const pd = await pRes.json();
+        setCustomers(pd.parties ?? []);
+        if (!customerId && pd.parties?.[0]) setCustomerId(pd.parties[0].id);
+      }
+      if (aRes.ok) {
+        const ad = await aRes.json();
+        const accs: AccountOption[] = ad.accounts ?? [];
+        const findCode = (c: string) => accs.find((a) => a.code === c)?.id ?? accs[0]?.id ?? "";
+        if (!receivableAccountId) setReceivableAccountId(findCode("1100"));
+        if (!revenueAccountId) setRevenueAccountId(findCode("4000"));
+        if (!outputTaxAccountId) setOutputTaxAccountId(findCode("2100"));
+        if (!bankAccountId) setBankAccountId(findCode("1010"));
+      }
+      if (dRes.ok) {
+        const dd = await dRes.json();
+        setQuotes(dd.quotes ?? []);
+        setOrders(dd.orders ?? []);
+        setChallans(dd.challans ?? []);
+        setInvoices(dd.invoices ?? []);
+        setCreditNotes(dd.creditNotes ?? []);
+        setPayments(dd.payments ?? []);
+      }
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -108,80 +191,143 @@ export default function O2cInvoicesPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const lineSummary = useMemo(() => {
+    const safeD = (v: string) => {
+      try {
+        return d(v);
+      } catch {
+        return d(0);
+      }
+    };
+    let subtotal = d(0);
+    let tax = d(0);
+    for (const l of lines) {
+      const qty = safeD(l.quantity);
+      const price = safeD(l.unitPrice);
+      const rate = safeD(l.taxRatePct);
+      const lineSub = qty.times(price);
+      subtotal = subtotal.plus(lineSub);
+      if (docKind !== "CHALLAN") {
+        tax = tax.plus(lineSub.times(rate).dividedBy(100));
+      }
+    }
+    const subRounded = roundMoney(subtotal, 2);
+    const taxRounded = roundMoney(tax, 2);
+    return {
+      subtotal: subRounded.toFixed(2),
+      tax: taxRounded.toFixed(2),
+      total: subRounded.plus(taxRounded).toFixed(2),
+    };
+  }, [lines, docKind]);
+
+  function openNewDrawer(preferredKind?: DocKind) {
+    setError(null);
+    setDocKind(preferredKind ?? TAB_TO_DOC_KIND[tab]);
+    setDrawerOpen(true);
+  }
+
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-    const today = new Date().toISOString().slice(0, 10);
-    const payload =
-      docKind === "INVOICE"
-        ? {
-            kind: "INVOICE",
-            customerId,
-            invoiceDate: today,
-            dueDate: today,
-            currencyCode: organization.baseCurrencyCode,
-            exchangeRate: "1",
-            isInterState,
-            receivableAccountId,
-            revenueAccountId,
-            outputTaxAccountId,
-            lines,
-          }
-        : docKind === "CREDIT_NOTE"
-        ? {
-            kind: "CREDIT_NOTE",
-            customerId,
-            noteDate: today,
-            currencyCode: organization.baseCurrencyCode,
-            exchangeRate: "1",
-            receivableAccountId,
-            revenueAccountId,
-            outputTaxAccountId,
-            lines,
-          }
-        : docKind === "CHALLAN"
-        ? {
-            kind: "CHALLAN",
-            customerId,
-            dispatchDate: today,
-            lines: lines.map((l) => ({ itemCode: l.itemCode ?? null, description: l.description, quantity: l.quantity })),
-          }
-        : docKind === "ORDER"
-        ? {
-            kind: "ORDER",
-            customerId,
-            orderDate: today,
-            currencyCode: organization.baseCurrencyCode,
-            exchangeRate: "1",
-            isInterState,
-            lines,
-          }
-        : {
-            kind: "QUOTE",
-            customerId,
-            quoteDate: today,
-            currencyCode: organization.baseCurrencyCode,
-            exchangeRate: "1",
-            isInterState,
-            lines,
-          };
+    setSubmitting(true);
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      const payload =
+        docKind === "INVOICE"
+          ? {
+              kind: "INVOICE",
+              customerId,
+              invoiceDate: today,
+              dueDate: today,
+              currencyCode: organization.baseCurrencyCode,
+              exchangeRate: "1",
+              isInterState,
+              receivableAccountId,
+              revenueAccountId,
+              outputTaxAccountId,
+              lines,
+            }
+          : docKind === "CREDIT_NOTE"
+          ? {
+              kind: "CREDIT_NOTE",
+              customerId,
+              noteDate: today,
+              currencyCode: organization.baseCurrencyCode,
+              exchangeRate: "1",
+              receivableAccountId,
+              revenueAccountId,
+              outputTaxAccountId,
+              lines,
+            }
+          : docKind === "CHALLAN"
+          ? {
+              kind: "CHALLAN",
+              customerId,
+              dispatchDate: today,
+              lines: lines.map((l) => ({
+                itemCode: l.itemCode ?? null,
+                description: l.description,
+                quantity: l.quantity,
+              })),
+            }
+          : docKind === "ORDER"
+          ? {
+              kind: "ORDER",
+              customerId,
+              orderDate: today,
+              currencyCode: organization.baseCurrencyCode,
+              exchangeRate: "1",
+              isInterState,
+              lines,
+            }
+          : {
+              kind: "QUOTE",
+              customerId,
+              quoteDate: today,
+              currencyCode: organization.baseCurrencyCode,
+              exchangeRate: "1",
+              isInterState,
+              lines,
+            };
 
-    const res = await fetch("/api/sales/documents", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error ?? "Failed to save O2C document");
-      return;
+      const res = await fetch("/api/sales/documents", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error ?? "Failed to save document");
+        return;
+      }
+      setDrawerOpen(false);
+      setLines([
+        {
+          description: "",
+          hsnSacCode: "",
+          quantity: "1",
+          unitPrice: "0",
+          taxRatePct: String(regimeMeta.defaultRates.includes(18) ? 18 : regimeMeta.defaultRates[1] ?? 0),
+        },
+      ]);
+      const targetTab: Record<DocKind, O2cTab> = {
+        INVOICE: "INVOICES",
+        QUOTE: "QUOTES",
+        ORDER: "ORDERS",
+        CHALLAN: "CHALLANS",
+        CREDIT_NOTE: "CREDIT_NOTES",
+      };
+      setTab(targetTab[docKind]);
+      await load();
+    } finally {
+      setSubmitting(false);
     }
-    await load();
   }
 
   async function convertQuoteToOrder(q: SalesDocRow) {
+    setError(null);
     const today = new Date().toISOString().slice(0, 10);
-    await fetch("/api/sales/documents", {
+    const res = await fetch("/api/sales/documents", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -194,13 +340,19 @@ export default function O2cInvoicesPage() {
         lines: q.lines ?? [],
       }),
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setError(data.error ?? "Failed to convert quote to order");
+      return;
+    }
     setTab("ORDERS");
     await load();
   }
 
   async function convertOrderToChallan(o: SalesDocRow) {
+    setError(null);
     const today = new Date().toISOString().slice(0, 10);
-    await fetch("/api/sales/documents", {
+    const res = await fetch("/api/sales/documents", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -208,16 +360,26 @@ export default function O2cInvoicesPage() {
         customerId: o.customer.id,
         salesOrderId: o.id,
         dispatchDate: today,
-        lines: (o.lines ?? []).map((l) => ({ itemCode: l.itemCode ?? null, description: l.description, quantity: l.quantity })),
+        lines: (o.lines ?? []).map((l) => ({
+          itemCode: l.itemCode ?? null,
+          description: l.description,
+          quantity: l.quantity,
+        })),
       }),
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setError(data.error ?? "Failed to create delivery challan");
+      return;
+    }
     setTab("CHALLANS");
     await load();
   }
 
   async function convertOrderToInvoice(o: SalesDocRow) {
+    setError(null);
     const today = new Date().toISOString().slice(0, 10);
-    await fetch("/api/sales/documents", {
+    const res = await fetch("/api/sales/documents", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -234,6 +396,11 @@ export default function O2cInvoicesPage() {
         lines: o.lines ?? [],
       }),
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setError(data.error ?? "Failed to convert order to invoice");
+      return;
+    }
     setTab("INVOICES");
     await load();
   }
@@ -262,247 +429,609 @@ export default function O2cInvoicesPage() {
     await load();
   }
 
+  const tabs: Array<{ key: O2cTab; label: string; count: number }> = [
+    { key: "INVOICES", label: "Invoices", count: invoices.length },
+    { key: "QUOTES", label: "Quotes", count: quotes.length },
+    { key: "ORDERS", label: "Orders", count: orders.length },
+    { key: "CHALLANS", label: "Challans", count: challans.length },
+    { key: "CREDIT_NOTES", label: "Credit Notes", count: creditNotes.length },
+    { key: "PAYMENTS", label: "Payments", count: payments.length },
+  ];
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-xl font-bold">Order-to-Cash (Quotes, Orders, Challans, Invoices, Credit Notes)</h1>
-          <p className="text-xs text-muted-foreground">
-            Active Regime: {activeTaxRegime} • Automatic SALES/CREDIT_NOTE/RECEIPT vouchers
-          </p>
+    <div className="space-y-5">
+      <PageHeader
+        title="Sales & Order-to-Cash"
+        description={`${regimeMeta.label} · Auto-posts Sales, Credit Note, and Receipt vouchers to the general ledger.`}
+        actions={
+          <Button size="sm" onClick={() => openNewDrawer()}>
+            <Plus className="h-3.5 w-3.5" />
+            New {DOC_KIND_LABEL[TAB_TO_DOC_KIND[tab]]}
+          </Button>
+        }
+      />
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
+        >
+          {error}
         </div>
-        <div className="flex flex-wrap gap-1.5 text-xs">
-          <Badge variant="outline">Quotes: {quotes.length}</Badge>
-          <Badge variant="outline">Orders: {orders.length}</Badge>
-          <Badge variant="outline">Challans: {challans.length}</Badge>
-          <Badge variant="outline">Invoices: {invoices.length}</Badge>
-          <Badge variant="outline">Credit Notes: {creditNotes.length}</Badge>
-        </div>
+      )}
+
+      {/* Segmented Pipeline Tabs with Live Record Counts */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-border pb-3">
+        {tabs.map((t) => {
+          const active = tab === t.key;
+          return (
+            <button
+              key={t.key}
+              type="button"
+              onClick={() => setTab(t.key)}
+              className={
+                active
+                  ? "inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground shadow-sm transition-colors"
+                  : "inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              }
+            >
+              <span>{t.label}</span>
+              <span
+                className={
+                  active
+                    ? "rounded-full bg-white/20 px-1.5 text-[10px] tabular-nums"
+                    : "rounded-full bg-muted px-1.5 text-[10px] tabular-nums text-muted-foreground"
+                }
+              >
+                {t.count}
+              </span>
+            </button>
+          );
+        })}
       </div>
 
-      {error && <div className="rounded border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">{error}</div>}
+      {/* Structured Tabular Document Views */}
+      <Card className="overflow-hidden">
+        {loading ? (
+          <TableSkeleton rows={5} cols={6} />
+        ) : (
+          <CardContent className="p-0">
+            {tab === "INVOICES" &&
+              (invoices.length === 0 ? (
+                <EmptyDocState label="Sales Invoices" onCreate={() => openNewDrawer("INVOICE")} />
+              ) : (
+                <div className="erp-scroll overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border bg-muted/40 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                      <tr>
+                        <th className="px-4 py-2.5">Invoice #</th>
+                        <th className="px-4 py-2.5">Customer</th>
+                        <th className="px-4 py-2.5">Voucher</th>
+                        <th className="px-4 py-2.5 text-right">Grand Total</th>
+                        <th className="px-4 py-2.5 text-right">Balance Due</th>
+                        <th className="px-4 py-2.5">Status</th>
+                        <th className="px-4 py-2.5 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/70">
+                      {invoices.map((inv) => {
+                        const due = Number(inv.balanceDue ?? 0);
+                        return (
+                          <tr key={inv.id} className="transition-colors hover:bg-muted/40">
+                            <td className="px-4 py-3 font-mono font-semibold text-foreground">
+                              {inv.invoiceNumber}
+                            </td>
+                            <td className="px-4 py-3 font-medium text-foreground">
+                              {inv.customer.name}
+                            </td>
+                            <td className="px-4 py-3 font-mono text-muted-foreground">
+                              {inv.voucher?.voucherNumber ?? "—"}
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono tabular-nums text-foreground">
+                              {formatCurrency(inv.grandTotal ?? "0", organization.baseCurrencyCode)}
+                            </td>
+                            <td
+                              className={`px-4 py-3 text-right font-mono tabular-nums ${
+                                due > 0
+                                  ? "font-medium text-amber-700 dark:text-amber-400"
+                                  : "text-muted-foreground"
+                              }`}
+                            >
+                              {formatCurrency(inv.balanceDue ?? "0", organization.baseCurrencyCode)}
+                            </td>
+                            <td className="px-4 py-3">
+                              <Badge variant={statusVariant(inv.status)} dot>
+                                {humanizeStatus(inv.status)}
+                              </Badge>
+                            </td>
+                            <td className="px-4 py-3 text-right">
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                {due > 0 && (
+                                  <Button
+                                    size="xs"
+                                    variant="outline"
+                                    onClick={() => handleCollectPayment(inv)}
+                                  >
+                                    Receive Payment
+                                  </Button>
+                                )}
+                                <Link href={`/print/invoice/${inv.id}`}>
+                                  <Button size="xs" variant="ghost" title="Print Invoice">
+                                    <Printer className="h-3.5 w-3.5" />
+                                    Print
+                                  </Button>
+                                </Link>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ))}
 
-      <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
-          <div>
-            <CardTitle>Create Multi-Line O2C Document</CardTitle>
-            <CardDescription>Full Quote → Order → Challan → Invoice → Credit Note pipeline</CardDescription>
+            {tab === "QUOTES" &&
+              (quotes.length === 0 ? (
+                <EmptyDocState label="Sales Quotes" onCreate={() => openNewDrawer("QUOTE")} />
+              ) : (
+                <div className="erp-scroll overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border bg-muted/40 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                      <tr>
+                        <th className="px-4 py-2.5">Quote #</th>
+                        <th className="px-4 py-2.5">Customer</th>
+                        <th className="px-4 py-2.5 text-right">Total</th>
+                        <th className="px-4 py-2.5">Status</th>
+                        <th className="px-4 py-2.5 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/70">
+                      {quotes.map((q) => (
+                        <tr key={q.id} className="transition-colors hover:bg-muted/40">
+                          <td className="px-4 py-3 font-mono font-semibold text-foreground">
+                            {q.quoteNumber}
+                          </td>
+                          <td className="px-4 py-3 font-medium text-foreground">{q.customer.name}</td>
+                          <td className="px-4 py-3 text-right font-mono tabular-nums text-foreground">
+                            {formatCurrency(q.grandTotal ?? "0", organization.baseCurrencyCode)}
+                          </td>
+                          <td className="px-4 py-3">
+                            <Badge variant={statusVariant(q.status)} dot>
+                              {humanizeStatus(q.status)}
+                            </Badge>
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                onClick={() => convertQuoteToOrder(q)}
+                              >
+                                Convert to Order
+                              </Button>
+                              <Link href={`/print/quote/${q.id}`}>
+                                <Button size="xs" variant="ghost">
+                                  <Printer className="h-3.5 w-3.5" />
+                                  Print
+                                </Button>
+                              </Link>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ))}
+
+            {tab === "ORDERS" &&
+              (orders.length === 0 ? (
+                <EmptyDocState label="Sales Orders" onCreate={() => openNewDrawer("ORDER")} />
+              ) : (
+                <div className="erp-scroll overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border bg-muted/40 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                      <tr>
+                        <th className="px-4 py-2.5">Order #</th>
+                        <th className="px-4 py-2.5">Customer</th>
+                        <th className="px-4 py-2.5 text-right">Total</th>
+                        <th className="px-4 py-2.5">Status</th>
+                        <th className="px-4 py-2.5 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/70">
+                      {orders.map((o) => (
+                        <tr key={o.id} className="transition-colors hover:bg-muted/40">
+                          <td className="px-4 py-3 font-mono font-semibold text-foreground">
+                            {o.orderNumber}
+                          </td>
+                          <td className="px-4 py-3 font-medium text-foreground">{o.customer.name}</td>
+                          <td className="px-4 py-3 text-right font-mono tabular-nums text-foreground">
+                            {formatCurrency(o.grandTotal ?? "0", organization.baseCurrencyCode)}
+                          </td>
+                          <td className="px-4 py-3">
+                            <Badge variant={statusVariant(o.status)} dot>
+                              {humanizeStatus(o.status)}
+                            </Badge>
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                onClick={() => convertOrderToChallan(o)}
+                              >
+                                Create Challan
+                              </Button>
+                              <Button size="xs" onClick={() => convertOrderToInvoice(o)}>
+                                Convert to Invoice
+                              </Button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ))}
+
+            {tab === "CHALLANS" &&
+              (challans.length === 0 ? (
+                <EmptyDocState label="Delivery Challans" onCreate={() => openNewDrawer("CHALLAN")} />
+              ) : (
+                <div className="erp-scroll overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border bg-muted/40 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                      <tr>
+                        <th className="px-4 py-2.5">Challan #</th>
+                        <th className="px-4 py-2.5">Customer</th>
+                        <th className="px-4 py-2.5">Status</th>
+                        <th className="px-4 py-2.5 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/70">
+                      {challans.map((c) => (
+                        <tr key={c.id} className="transition-colors hover:bg-muted/40">
+                          <td className="px-4 py-3 font-mono font-semibold text-foreground">
+                            {c.challanNumber}
+                          </td>
+                          <td className="px-4 py-3 font-medium text-foreground">{c.customer.name}</td>
+                          <td className="px-4 py-3">
+                            <Badge variant={statusVariant(c.status)} dot>
+                              {humanizeStatus(c.status)}
+                            </Badge>
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <Link href={`/print/challan/${c.id}`}>
+                              <Button size="xs" variant="ghost">
+                                <Printer className="h-3.5 w-3.5" />
+                                Print Challan
+                              </Button>
+                            </Link>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ))}
+
+            {tab === "CREDIT_NOTES" &&
+              (creditNotes.length === 0 ? (
+                <EmptyDocState label="Credit Notes" onCreate={() => openNewDrawer("CREDIT_NOTE")} />
+              ) : (
+                <div className="erp-scroll overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border bg-muted/40 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                      <tr>
+                        <th className="px-4 py-2.5">Credit Note #</th>
+                        <th className="px-4 py-2.5">Customer</th>
+                        <th className="px-4 py-2.5">Voucher</th>
+                        <th className="px-4 py-2.5 text-right">Amount</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/70">
+                      {creditNotes.map((cn) => (
+                        <tr key={cn.id} className="transition-colors hover:bg-muted/40">
+                          <td className="px-4 py-3 font-mono font-semibold text-foreground">
+                            {cn.creditNoteNumber}
+                          </td>
+                          <td className="px-4 py-3 font-medium text-foreground">{cn.customer.name}</td>
+                          <td className="px-4 py-3 font-mono text-muted-foreground">
+                            {cn.voucher?.voucherNumber ?? "—"}
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono tabular-nums text-foreground">
+                            {formatCurrency(cn.grandTotal ?? "0", organization.baseCurrencyCode)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ))}
+
+            {tab === "PAYMENTS" &&
+              (payments.length === 0 ? (
+                <EmptyDocState label="Customer Payments" onCreate={() => openNewDrawer("INVOICE")} />
+              ) : (
+                <div className="erp-scroll overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-border bg-muted/40 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                      <tr>
+                        <th className="px-4 py-2.5">Receipt #</th>
+                        <th className="px-4 py-2.5">Customer</th>
+                        <th className="px-4 py-2.5">Voucher</th>
+                        <th className="px-4 py-2.5 text-right">Amount Received</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/70">
+                      {payments.map((p) => (
+                        <tr key={p.id} className="transition-colors hover:bg-muted/40">
+                          <td className="px-4 py-3 font-mono font-semibold text-foreground">
+                            {p.receiptNumber}
+                          </td>
+                          <td className="px-4 py-3 font-medium text-foreground">{p.customer.name}</td>
+                          <td className="px-4 py-3 font-mono text-muted-foreground">
+                            {p.voucher?.voucherNumber ?? "—"}
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+                            {formatCurrency(p.amountReceived ?? "0", organization.baseCurrencyCode)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ))}
+          </CardContent>
+        )}
+      </Card>
+
+      {/* Progressive Disclosure Drawer: Create Multi-Line O2C Document */}
+      <SlideOver
+        open={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        title={`Create ${DOC_KIND_LABEL[docKind]}`}
+        description={`Quote → Order → Challan → Invoice → Credit Note (${regimeMeta.shortLabel})`}
+        size="xl"
+        footer={
+          <div className="flex w-full items-center justify-between gap-4">
+            <div className="text-xs text-muted-foreground">
+              Estimated Total:{" "}
+              <strong className="font-mono text-sm tabular-nums text-foreground">
+                {formatCurrency(lineSummary.total, organization.baseCurrencyCode)}
+              </strong>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setDrawerOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" form="o2c-create-form" size="sm" disabled={submitting}>
+                {submitting ? "Posting..." : `Create ${DOC_KIND_LABEL[docKind]}`}
+              </Button>
+            </div>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={() =>
-              setLines((p) => [
-                ...p,
-                { description: "Additional Service/Item", hsnSacCode: "998314", quantity: "1", unitPrice: "10000", taxRatePct: "18" },
-              ])
-            }
-          >
-            + Add Line
-          </Button>
-        </CardHeader>
-        <CardContent>
-          <form onSubmit={handleCreate} className="space-y-3 text-xs">
-            <div className="grid gap-2 md:grid-cols-4">
-              <Select value={docKind} onChange={(e) => setDocKind(e.target.value as typeof docKind)}>
+        }
+      >
+        <form id="o2c-create-form" onSubmit={handleCreate} className="space-y-5">
+          {error && (
+            <div
+              role="alert"
+              className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              {error}
+            </div>
+          )}
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Document Type" htmlFor="o2c-kind" required>
+              <Select
+                id="o2c-kind"
+                value={docKind}
+                onChange={(e) => setDocKind(e.target.value as DocKind)}
+              >
                 <option value="QUOTE">Sales Quote</option>
                 <option value="ORDER">Sales Order</option>
                 <option value="CHALLAN">Delivery Challan</option>
-                <option value="INVOICE">Sales Invoice (Posts SALES)</option>
+                <option value="INVOICE">Sales Invoice (Auto-Posts Sales Voucher)</option>
                 <option value="CREDIT_NOTE">Credit Note / Sales Return</option>
               </Select>
-              <Select value={customerId} onChange={(e) => setCustomerId(e.target.value)}>
-                {customers.map((c) => <option key={c.id} value={c.id}>{c.code} — {c.name}</option>)}
+            </Field>
+
+            <Field label="Customer" htmlFor="o2c-customer" required>
+              <Select
+                id="o2c-customer"
+                value={customerId}
+                onChange={(e) => setCustomerId(e.target.value)}
+              >
+                {customers.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.code} — {c.name}
+                  </option>
+                ))}
               </Select>
-              {activeTaxRegime === "INDIA_GST" && (
-                <label className="flex items-center gap-1.5">
-                  <input type="checkbox" checked={isInterState} onChange={(e) => setIsInterState(e.target.checked)} />
-                  Inter-State (IGST)
-                </label>
-              )}
-              <Button type="submit">Create &amp; Post {docKind}</Button>
+            </Field>
+          </div>
+
+          {activeTaxRegime === "INDIA_GST" && (
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+              <input
+                type="checkbox"
+                checked={isInterState}
+                onChange={(e) => setIsInterState(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-input accent-primary"
+              />
+              <span>Inter-State Supply (Apply IGST instead of CGST + SGST)</span>
+            </label>
+          )}
+
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-foreground">Line Items</span>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() =>
+                  setLines((p) => [
+                    ...p,
+                    {
+                      description: "",
+                      hsnSacCode: "",
+                      quantity: "1",
+                      unitPrice: "0",
+                      taxRatePct: String(
+                        regimeMeta.defaultRates.includes(18) ? 18 : regimeMeta.defaultRates[1] ?? 0
+                      ),
+                    },
+                  ])
+                }
+              >
+                <Plus className="h-3 w-3" />
+                Add Line
+              </Button>
+            </div>
+
+            <div className="hidden grid-cols-12 gap-2 border-b border-border pb-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground sm:grid">
+              <div className="col-span-4">Description</div>
+              <div className="col-span-2">{regimeMeta.itemCodeLabel}</div>
+              <div className="col-span-1 text-right">Qty</div>
+              <div className="col-span-2 text-right">Unit Price</div>
+              <div className="col-span-2 text-right">Tax %</div>
+              <div className="col-span-1" />
             </div>
 
             {lines.map((line, idx) => (
-              <div key={idx} className="grid gap-2 md:grid-cols-6 items-center">
-                <Input
-                  placeholder="Description"
-                  value={line.description}
-                  onChange={(e) => {
-                    const next = [...lines];
-                    next[idx].description = e.target.value;
-                    setLines(next);
-                  }}
-                  className="md:col-span-2"
-                  required
-                />
-                <Input
-                  placeholder="HSN/SAC"
-                  value={line.hsnSacCode ?? ""}
-                  onChange={(e) => {
-                    const next = [...lines];
-                    next[idx].hsnSacCode = e.target.value;
-                    setLines(next);
-                  }}
-                />
-                <Input
-                  placeholder="Qty"
-                  value={line.quantity}
-                  onChange={(e) => {
-                    const next = [...lines];
-                    next[idx].quantity = e.target.value;
-                    setLines(next);
-                  }}
-                  required
-                />
-                <Input
-                  placeholder="Unit Price"
-                  value={line.unitPrice}
-                  onChange={(e) => {
-                    const next = [...lines];
-                    next[idx].unitPrice = e.target.value;
-                    setLines(next);
-                  }}
-                  required
-                />
-                <div className="flex items-center gap-1">
+              <div key={idx} className="grid grid-cols-1 items-center gap-2 rounded-md border border-border/60 p-2.5 sm:grid-cols-12 sm:border-0 sm:p-0">
+                <div className="space-y-1 sm:col-span-4 sm:space-y-0">
+                  <span className="block text-[11px] font-medium text-muted-foreground sm:hidden">
+                    Description
+                  </span>
                   <Input
-                    placeholder="Tax %"
+                    aria-label={`Line ${idx + 1} Description`}
+                    placeholder="Item or service description"
+                    value={line.description}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setLines((prev) =>
+                        prev.map((row, i) => (i === idx ? { ...row, description: val } : row))
+                      );
+                    }}
+                    required
+                  />
+                </div>
+                <div className="space-y-1 sm:col-span-2 sm:space-y-0">
+                  <span className="block text-[11px] font-medium text-muted-foreground sm:hidden">
+                    {regimeMeta.itemCodeLabel}
+                  </span>
+                  <Input
+                    aria-label={`Line ${idx + 1} ${regimeMeta.itemCodeLabel}`}
+                    placeholder="998314"
+                    value={line.hsnSacCode ?? ""}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setLines((prev) =>
+                        prev.map((row, i) => (i === idx ? { ...row, hsnSacCode: val } : row))
+                      );
+                    }}
+                    className="font-mono"
+                  />
+                </div>
+                <div className="space-y-1 sm:col-span-1 sm:space-y-0">
+                  <span className="block text-[11px] font-medium text-muted-foreground sm:hidden">
+                    Qty
+                  </span>
+                  <Input
+                    aria-label={`Line ${idx + 1} Quantity`}
+                    placeholder="1"
+                    value={line.quantity}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setLines((prev) =>
+                        prev.map((row, i) => (i === idx ? { ...row, quantity: val } : row))
+                      );
+                    }}
+                    className="text-right font-mono tabular-nums"
+                    required
+                  />
+                </div>
+                <div className="space-y-1 sm:col-span-2 sm:space-y-0">
+                  <span className="block text-[11px] font-medium text-muted-foreground sm:hidden">
+                    Unit Price
+                  </span>
+                  <Input
+                    aria-label={`Line ${idx + 1} Unit Price`}
+                    placeholder="0.00"
+                    value={line.unitPrice}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setLines((prev) =>
+                        prev.map((row, i) => (i === idx ? { ...row, unitPrice: val } : row))
+                      );
+                    }}
+                    className="text-right font-mono tabular-nums"
+                    required
+                  />
+                </div>
+                <div className="space-y-1 sm:col-span-2 sm:space-y-0">
+                  <span className="block text-[11px] font-medium text-muted-foreground sm:hidden">
+                    Tax %
+                  </span>
+                  <Input
+                    aria-label={`Line ${idx + 1} Tax Rate`}
+                    placeholder="18"
                     value={line.taxRatePct}
                     onChange={(e) => {
-                      const next = [...lines];
-                      next[idx].taxRatePct = e.target.value;
-                      setLines(next);
+                      const val = e.target.value;
+                      setLines((prev) =>
+                        prev.map((row, i) => (i === idx ? { ...row, taxRatePct: val } : row))
+                      );
                     }}
+                    className="text-right font-mono tabular-nums"
                   />
-                  {lines.length > 1 && (
-                    <Button type="button" size="sm" variant="ghost" onClick={() => setLines((p) => p.filter((_, i) => i !== idx))}>
-                      ×
-                    </Button>
-                  )}
+                </div>
+                <div className="flex justify-end sm:col-span-1">
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    disabled={lines.length <= 1}
+                    onClick={() => setLines((p) => p.filter((_, i) => i !== idx))}
+                    aria-label={`Remove line ${idx + 1}`}
+                    className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
                 </div>
               </div>
             ))}
-          </form>
-        </CardContent>
-      </Card>
 
-      <div className="flex flex-wrap gap-1.5">
-        {(["INVOICES", "QUOTES", "ORDERS", "CHALLANS", "CREDIT_NOTES", "PAYMENTS"] as const).map((t) => (
-          <Button key={t} size="sm" variant={tab === t ? "default" : "outline"} onClick={() => setTab(t)}>
-            {t.replace("_", " ")}
-          </Button>
-        ))}
-      </div>
-
-      {tab === "INVOICES" && (
-        <Card>
-          <CardHeader><CardTitle>Sales Invoices</CardTitle></CardHeader>
-          <CardContent className="space-y-2 text-xs">
-            {invoices.map((inv) => (
-              <div key={inv.id} className="flex flex-wrap items-center justify-between gap-2 rounded border p-2.5">
-                <div>
-                  <div className="font-semibold">{inv.invoiceNumber} — {inv.customer.name}</div>
-                  <div className="text-muted-foreground">
-                    Total {inv.grandTotal} | Due {inv.balanceDue} | Voucher {inv.voucher?.voucherNumber ?? "—"}
-                  </div>
+            <div className="rounded-lg border border-border bg-muted/25 p-3 text-xs space-y-1">
+              <div className="flex justify-between text-muted-foreground">
+                <span>Subtotal</span>
+                <span className="font-mono tabular-nums">
+                  {formatCurrency(lineSummary.subtotal, organization.baseCurrencyCode)}
+                </span>
+              </div>
+              {docKind !== "CHALLAN" && (
+                <div className="flex justify-between text-muted-foreground">
+                  <span>Estimated Tax</span>
+                  <span className="font-mono tabular-nums">
+                    {formatCurrency(lineSummary.tax, organization.baseCurrencyCode)}
+                  </span>
                 </div>
-                <div className="flex items-center gap-2">
-                  <Badge variant={inv.status === "PAID" ? "success" : "warning"}>{inv.status}</Badge>
-                  {Number(inv.balanceDue) > 0 && (
-                    <Button size="sm" variant="outline" onClick={() => handleCollectPayment(inv)}>
-                      Receive Payment
-                    </Button>
-                  )}
-                  <Link href={`/print/invoice/${inv.id}`}>
-                    <Button size="sm" variant="ghost">Print</Button>
-                  </Link>
-                </div>
+              )}
+              <div className="flex justify-between border-t border-border pt-1.5 font-semibold text-foreground">
+                <span>Grand Total</span>
+                <span className="font-mono tabular-nums">
+                  {formatCurrency(lineSummary.total, organization.baseCurrencyCode)}
+                </span>
               </div>
-            ))}
-          </CardContent>
-        </Card>
-      )}
-
-      {tab === "QUOTES" && (
-        <Card>
-          <CardHeader><CardTitle>Sales Quotes</CardTitle></CardHeader>
-          <CardContent className="space-y-2 text-xs">
-            {quotes.map((q) => (
-              <div key={q.id} className="flex items-center justify-between rounded border p-2.5">
-                <span><strong>{q.quoteNumber}</strong> — {q.customer.name} • {q.grandTotal} ({q.status})</span>
-                <div className="flex gap-2">
-                  <Button size="sm" variant="outline" onClick={() => convertQuoteToOrder(q)}>Convert to Order</Button>
-                  <Link href={`/print/quote/${q.id}`}><Button size="sm" variant="ghost">Print</Button></Link>
-                </div>
-              </div>
-            ))}
-          </CardContent>
-        </Card>
-      )}
-
-      {tab === "ORDERS" && (
-        <Card>
-          <CardHeader><CardTitle>Sales Orders</CardTitle></CardHeader>
-          <CardContent className="space-y-2 text-xs">
-            {orders.map((o) => (
-              <div key={o.id} className="flex items-center justify-between rounded border p-2.5">
-                <span><strong>{o.orderNumber}</strong> — {o.customer.name} • {o.grandTotal} ({o.status})</span>
-                <div className="flex gap-2">
-                  <Button size="sm" variant="outline" onClick={() => convertOrderToChallan(o)}>Create Challan</Button>
-                  <Button size="sm" onClick={() => convertOrderToInvoice(o)}>Convert to Invoice</Button>
-                </div>
-              </div>
-            ))}
-          </CardContent>
-        </Card>
-      )}
-
-      {tab === "CHALLANS" && (
-        <Card>
-          <CardHeader><CardTitle>Delivery Challans</CardTitle></CardHeader>
-          <CardContent className="space-y-2 text-xs">
-            {challans.map((c) => (
-              <div key={c.id} className="flex items-center justify-between rounded border p-2.5">
-                <span><strong>{c.challanNumber}</strong> — {c.customer.name} ({c.status})</span>
-                <Link href={`/print/challan/${c.id}`}><Button size="sm" variant="ghost">Print Challan</Button></Link>
-              </div>
-            ))}
-          </CardContent>
-        </Card>
-      )}
-
-      {tab === "CREDIT_NOTES" && (
-        <Card>
-          <CardHeader><CardTitle>Credit Notes &amp; Sales Returns</CardTitle></CardHeader>
-          <CardContent className="space-y-2 text-xs">
-            {creditNotes.map((cn) => (
-              <div key={cn.id} className="flex justify-between rounded border p-2.5">
-                <span><strong>{cn.creditNoteNumber}</strong> — {cn.customer.name} • {cn.grandTotal}</span>
-                <span className="font-mono">Voucher: {cn.voucher?.voucherNumber ?? "—"}</span>
-              </div>
-            ))}
-          </CardContent>
-        </Card>
-      )}
-
-      {tab === "PAYMENTS" && (
-        <Card>
-          <CardHeader><CardTitle>Customer Payments Received</CardTitle></CardHeader>
-          <CardContent className="space-y-2 text-xs">
-            {payments.map((p) => (
-              <div key={p.id} className="flex justify-between rounded border p-2.5">
-                <span><strong>{p.receiptNumber}</strong> — {p.customer.name} • {p.amountReceived}</span>
-                <span className="font-mono">Voucher: {p.voucher?.voucherNumber ?? "—"}</span>
-              </div>
-            ))}
-          </CardContent>
-        </Card>
-      )}
-
-      {/* Keep accounts reference active for hidden select validation */}
-      {accounts.length === 0 && <div className="text-xs text-muted-foreground">Loading ledgers...</div>}
+            </div>
+          </div>
+        </form>
+      </SlideOver>
     </div>
   );
 }

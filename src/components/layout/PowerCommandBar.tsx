@@ -3,17 +3,28 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { Calculator, ChevronDown, ChevronRight, HelpCircle, Printer, Search, Share2 } from "lucide-react";
+import {
+  Calculator,
+  ChevronDown,
+  ChevronRight,
+  HelpCircle,
+  Printer,
+  Search,
+  Share2,
+  X,
+} from "lucide-react";
 import { useErp } from "@/components/layout/ErpContext";
-import { PHASE1_NAV_ITEMS } from "@/components/layout/TopBar";
+import { ERP_NAV_ITEMS } from "@/components/layout/TopBar";
 import {
   COMMON_REPORTS,
   GO_TO_QUICK_ACTIONS,
   PREDEFINED_SAVED_VIEWS,
   REPORT_CATEGORIES,
 } from "@/lib/erp/report-catalog";
-import { Input, Select } from "@/components/ui/input";
+import { Field, Input, Select, Badge } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { TAX_REGIMES } from "@/lib/tax/regimes";
+import type { SupportedTaxRegime } from "@/types/tax";
 
 const POWER_SHORTCUTS = [
   { key: "F3", label: "Company", href: "#company-modal" },
@@ -175,9 +186,9 @@ export function PowerCommandBar() {
   const handleShare = useCallback(async () => {
     try {
       await navigator.clipboard.writeText(window.location.href);
-      setShareToast("Link copied to clipboard for sharing.");
+      setShareToast("Link copied to clipboard.");
     } catch {
-      setShareToast("Copy the browser URL bar to share this report.");
+      setShareToast("Copy the browser URL bar to share this view.");
     }
     setTimeout(() => setShareToast(null), 2500);
   }, []);
@@ -287,12 +298,43 @@ export function PowerCommandBar() {
         return;
       }
       if (e.key === "Escape") {
-        if (goToOpen) setGoToOpen(false);
-        if (findOpen) setFindOpen(false);
-        if (altCOpen) setAltCOpen(false);
-        if (helpOpen) setHelpOpen(false);
-        if (calcOpen) setCalcOpen(false);
-        if (companyModalOpen) setCompanyModalOpen(false);
+        // Close only the topmost PowerCommandBar overlay and consume Escape so underlying SlideOvers stay open
+        if (altCOpen) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setAltCOpen(false);
+          return;
+        }
+        if (helpOpen) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setHelpOpen(false);
+          return;
+        }
+        if (companyModalOpen) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setCompanyModalOpen(false);
+          return;
+        }
+        if (findOpen) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setFindOpen(false);
+          return;
+        }
+        if (goToOpen) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setGoToOpen(false);
+          return;
+        }
+        if (calcOpen) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setCalcOpen(false);
+          return;
+        }
         return;
       }
 
@@ -314,8 +356,8 @@ export function PowerCommandBar() {
         }
       }
     }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [
     uxMode,
     goToOpen,
@@ -518,7 +560,7 @@ export function PowerCommandBar() {
       ...customViews.map((v) => ({
         id: v.id,
         label: v.label,
-        tag: "(Custom)",
+        tag: "Custom",
         scope: "Saved View",
         href: v.href,
       })),
@@ -553,9 +595,11 @@ export function PowerCommandBar() {
 
   const filteredModules = useMemo(() => {
     if (!q) return [];
-    return PHASE1_NAV_ITEMS.filter(
+    return ERP_NAV_ITEMS.filter(
       (item) =>
-        item.label.toLowerCase().includes(q) || item.shortcut.toLowerCase().includes(q)
+        item.label.toLowerCase().includes(q) ||
+        item.section.toLowerCase().includes(q) ||
+        (item.shortcut ?? "").toLowerCase().includes(q)
     );
   }, [q]);
 
@@ -576,169 +620,136 @@ export function PowerCommandBar() {
   return (
     <>
       {shareToast && (
-        <div className="no-print fixed bottom-4 right-4 z-50 rounded border bg-card px-3 py-2 text-xs shadow-lg">
+        <div
+          role="status"
+          className="no-print fixed bottom-10 right-4 z-50 rounded-md border border-border bg-popover px-3.5 py-2 text-xs font-medium text-popover-foreground shadow-lg"
+        >
           {shareToast}
         </div>
       )}
 
+      {/* Unobtrusive Single-Row Keyboard Footer Bar in Power Mode (Zero Stacked Topbars) */}
       {uxMode === "POWER" && (
-        <div className="no-print border-b bg-[#0b4f6c] text-xs text-white">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/15 px-4 py-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setCompanyModalOpen(true)}
-                className="rounded px-2 py-0.5 hover:bg-white/15"
-                title="Alt+F3 / F3: Switch or Create Company"
-              >
-                <span className="font-mono font-bold text-amber-200 underline">K</span>: Company
-              </button>
-              <Link href="/settings/backup" className="rounded px-2 py-0.5 hover:bg-white/15" title="Alt+Y">
-                <span className="font-mono font-bold text-amber-200 underline">Y</span>: Data
-              </Link>
-              <Link href="/accounting/forex" className="rounded px-2 py-0.5 hover:bg-white/15" title="Alt+Z">
-                <span className="font-mono font-bold text-amber-200 underline">Z</span>: Exchange
-              </Link>
-              <button
-                type="button"
-                onClick={() => setGoToOpen(true)}
-                className="rounded bg-white/95 px-2.5 py-0.5 font-semibold text-[#0b4f6c] hover:bg-white"
-                title="Alt+G"
-              >
-                <span className="underline">G</span>: Go To
-              </button>
-              <button
-                type="button"
-                onClick={() => setFindOpen(true)}
-                className="flex items-center gap-1.5 rounded bg-white/15 px-2.5 py-0.5 text-amber-50 hover:bg-white/25"
-                title="Alt+F"
-              >
-                <Search className="h-3 w-3 text-amber-200" />
-                <span>Find details entered in masters and transactions (Alt+F)</span>
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Link href="/settings/importers" className="rounded px-2 py-0.5 hover:bg-white/15" title="Alt+O">
-                <span className="font-mono font-bold text-amber-200 underline">O</span>: Import
-              </Link>
-              <Link href="/reports/suite?report=statistics" className="rounded px-2 py-0.5 hover:bg-white/15" title="Alt+E">
-                <span className="font-mono font-bold text-amber-200 underline">E</span>: Export
-              </Link>
-              <button
-                type="button"
-                onClick={handleShare}
-                className="flex items-center gap-1 rounded px-2 py-0.5 hover:bg-white/15"
-                title="Alt+M"
-              >
-                <Share2 className="h-3 w-3 text-amber-200" />
-                <span><span className="font-mono font-bold text-amber-200 underline">M</span>: Share</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="flex items-center gap-1 rounded px-2 py-0.5 hover:bg-white/15"
-                title="Alt+P"
-              >
-                <Printer className="h-3 w-3 text-amber-200" />
-                <span><span className="font-mono font-bold text-amber-200 underline">P</span>: Print</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setCalcOpen((p) => !p)}
-                className="flex items-center gap-1 rounded px-2 py-0.5 hover:bg-white/15"
-                title="Ctrl+N: Calculator"
-              >
-                <Calculator className="h-3 w-3 text-amber-200" />
-                <span>Ctrl+N</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setHelpOpen(true)}
-                className="flex items-center gap-1 rounded px-2 py-0.5 hover:bg-white/15"
-                title="F1"
-              >
-                <HelpCircle className="h-3 w-3 text-amber-200" />
-                <span>F1: Help</span>
-              </button>
-            </div>
+        <footer className="no-print flex h-8 shrink-0 items-center justify-between gap-3 border-t border-border bg-card px-3 text-[11px] text-muted-foreground">
+          <div className="erp-scroll flex items-center gap-1 overflow-x-auto whitespace-nowrap">
+            {POWER_SHORTCUTS.map((sc) =>
+              sc.href === "#company-modal" ? (
+                <button
+                  key={sc.key}
+                  type="button"
+                  onClick={() => setCompanyModalOpen(true)}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <kbd className="rounded border border-border bg-muted px-1 font-mono text-[10px] font-semibold text-primary dark:text-indigo-300">
+                    {sc.key}
+                  </kbd>
+                  <span>{sc.label}</span>
+                </button>
+              ) : (
+                <Link
+                  key={sc.key}
+                  href={sc.href}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <kbd className="rounded border border-border bg-muted px-1 font-mono text-[10px] font-semibold text-primary dark:text-indigo-300">
+                    {sc.key}
+                  </kbd>
+                  <span>{sc.label}</span>
+                </Link>
+              )
+            )}
+            <span className="mx-1 h-3.5 w-px bg-border" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={() => setAltCOpen(true)}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <kbd className="rounded border border-border bg-muted px-1 font-mono text-[10px] text-foreground">
+                Alt+C
+              </kbd>
+              <span>Master</span>
+            </button>
           </div>
 
-          <div className="flex items-center justify-between px-4 py-1.5">
-            <div className="flex items-center gap-2 overflow-x-auto">
-              <span className="font-semibold tracking-wide text-amber-300">GATEWAY</span>
-              {POWER_SHORTCUTS.map((sc) =>
-                sc.href === "#company-modal" ? (
-                  <button
-                    key={sc.key}
-                    type="button"
-                    onClick={() => setCompanyModalOpen(true)}
-                    className="flex items-center gap-1 rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
-                  >
-                    <span className="font-mono font-bold text-amber-200">{sc.key}</span>
-                    <span>{sc.label}</span>
-                  </button>
-                ) : (
-                  <Link
-                    key={sc.key}
-                    href={sc.href}
-                    className="flex items-center gap-1 rounded bg-white/10 px-2 py-0.5 hover:bg-white/20"
-                  >
-                    <span className="font-mono font-bold text-amber-200">{sc.key}</span>
-                    <span>{sc.label}</span>
-                  </Link>
-                )
-              )}
-              <Link href="/accounting/vouchers/new?type=CREDIT_NOTE" className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20">
-                <span className="font-mono font-bold text-amber-200">Alt+F6</span> CN
-              </Link>
-              <Link href="/accounting/vouchers/new?type=DEBIT_NOTE" className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20">
-                <span className="font-mono font-bold text-amber-200">Alt+F5</span> DN
-              </Link>
-              <Link href="/manufacturing/production-orders" className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20">
-                <span className="font-mono font-bold text-amber-200">Alt+F7</span> Mfg
-              </Link>
-              <Link href="/payroll/runs" className="rounded bg-white/10 px-2 py-0.5 hover:bg-white/20">
-                <span className="font-mono font-bold text-amber-200">Ctrl+F4</span> Payroll
-              </Link>
-            </div>
-            <span className="hidden font-mono text-[11px] text-amber-100 xl:inline">
-              Alt+G: Go To | Alt+F: Find | Alt+C: Master | Ctrl+N: Calc
-            </span>
+          <div className="hidden shrink-0 items-center gap-1 whitespace-nowrap md:flex">
+            <button
+              type="button"
+              onClick={handleShare}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
+              title="Copy current page URL (Alt+M)"
+            >
+              <Share2 className="h-3 w-3" />
+              <span>Share</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
+              title="Print current view (Alt+P)"
+            >
+              <Printer className="h-3 w-3" />
+              <span>Print</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setHelpOpen(true)}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
+              title="Keyboard Shortcuts Reference (F1)"
+            >
+              <HelpCircle className="h-3 w-3" />
+              <span>F1 Help</span>
+            </button>
           </div>
-        </div>
+        </footer>
       )}
 
-      {/* Rich List of Reports Go To Dialog */}
+      {/* Command Palette / Go To Dialog (Alt+G / Cmd+K) */}
       {goToOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-10 p-4"
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-4 pt-12 backdrop-blur-[2px]"
           onClick={() => setGoToOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Go To Command Palette"
         >
           <div
-            className="w-full max-w-3xl overflow-hidden rounded-lg border bg-card shadow-2xl"
+            className="w-full max-w-3xl overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between bg-[#0b4f6c] px-4 py-2 text-xs font-semibold text-white">
-              <span>Go To — List of Reports (Alt+G / Cmd+K)</span>
-              <button type="button" onClick={() => setGoToOpen(false)} className="text-amber-200 hover:text-white">
-                Esc
+            <div className="flex items-center justify-between border-b border-border px-4 py-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+                <Search className="h-3.5 w-3.5 text-primary" />
+                <span>Go To — Reports &amp; Modules</span>
+                <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
+                  Alt+G / ⌘K
+                </kbd>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGoToOpen(false)}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                <kbd className="font-mono text-[10px]">Esc</kbd>
+                <X className="h-3.5 w-3.5" />
               </button>
             </div>
 
-            <div className="border-b bg-muted/30 p-3 space-y-2">
-              <input
-                autoFocus
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Type report, register, stock query, statistics, dashboard, or module..."
-                className="h-9 w-full rounded border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-primary"
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && firstEnterHref) {
-                    navigateGoTo(firstEnterHref);
-                  }
-                }}
-              />
+            <div className="space-y-2.5 border-b border-border bg-muted/25 p-3.5">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                <input
+                  autoFocus
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Type a report, register, stock query, statistics, dashboard, or module..."
+                  className="h-10 w-full rounded-lg border border-input bg-background pl-9 pr-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none focus:ring-2 focus:ring-ring/25"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && firstEnterHref) {
+                      navigateGoTo(firstEnterHref);
+                    }
+                  }}
+                />
+              </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -747,26 +758,30 @@ export function PowerCommandBar() {
                       <Button
                         key={act.id}
                         type="button"
-                        size="sm"
+                        size="xs"
                         variant="outline"
-                        className="h-7 text-xs"
                         onClick={() => {
                           setGoToOpen(false);
                           setAltCOpen(true);
                         }}
                       >
-                        {act.label} ({act.shortcut})
+                        {act.label}
+                        <kbd className="ml-1 font-mono text-[10px] text-muted-foreground">
+                          {act.shortcut}
+                        </kbd>
                       </Button>
                     ) : (
                       <Button
                         key={act.id}
                         type="button"
-                        size="sm"
+                        size="xs"
                         variant="outline"
-                        className="h-7 text-xs"
                         onClick={() => navigateGoTo(act.href)}
                       >
-                        {act.label} ({act.shortcut})
+                        {act.label}
+                        <kbd className="ml-1 font-mono text-[10px] text-muted-foreground">
+                          {act.shortcut}
+                        </kbd>
                       </Button>
                     )
                   )}
@@ -775,27 +790,24 @@ export function PowerCommandBar() {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Button
                     type="button"
-                    size="sm"
-                    variant={expandAll ? "default" : "outline"}
-                    className="h-7 text-xs"
+                    size="xs"
+                    variant={expandAll ? "default" : "ghost"}
                     onClick={() => setExpandAll((p) => !p)}
                   >
                     {expandAll ? "Collapse All" : "Expand All"}
                   </Button>
                   <Button
                     type="button"
-                    size="sm"
-                    variant="outline"
-                    className="h-7 text-xs"
+                    size="xs"
+                    variant="ghost"
                     onClick={() => setShowMore((p) => !p)}
                   >
                     {showMore ? "Show Less" : "Show More"}
                   </Button>
                   <Button
                     type="button"
-                    size="sm"
-                    variant={showInactive ? "default" : "outline"}
-                    className="h-7 text-xs"
+                    size="xs"
+                    variant={showInactive ? "default" : "ghost"}
                     onClick={() => setShowInactive((p) => !p)}
                   >
                     {showInactive ? "Hide Inactive" : "Show Inactive"}
@@ -804,20 +816,22 @@ export function PowerCommandBar() {
               </div>
             </div>
 
-            <div className="max-h-[68vh] overflow-y-auto divide-y text-xs">
+            <div className="erp-scroll max-h-[62vh] divide-y divide-border/70 overflow-y-auto text-xs">
               {filteredSavedViews.length > 0 && (
-                <div className="p-2">
-                  <div className="px-2 py-1 text-[11px] font-bold text-foreground">Saved Views</div>
+                <div className="p-2.5">
+                  <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    Saved Views
+                  </div>
                   {filteredSavedViews.map((v) => (
                     <button
                       key={v.id}
                       type="button"
                       onClick={() => navigateGoTo(v.href)}
-                      className="flex w-full items-center justify-between rounded px-3 py-1.5 text-left hover:bg-amber-400/20"
+                      className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left transition-colors hover:bg-accent"
                     >
-                      <span className="font-medium">{v.label}</span>
-                      <span className="flex gap-4 text-[11px] italic text-muted-foreground">
-                        <span>{v.tag}</span>
+                      <span className="font-medium text-foreground">{v.label}</span>
+                      <span className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                        <Badge variant="secondary">{v.tag}</Badge>
                         <span>{v.scope}</span>
                       </span>
                     </button>
@@ -826,39 +840,41 @@ export function PowerCommandBar() {
               )}
 
               {filteredCommon.length > 0 && (
-                <div className="p-2">
-                  <div className="px-2 py-1 text-[11px] font-bold text-foreground">Common Reports</div>
+                <div className="p-2.5">
+                  <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    Common Reports
+                  </div>
                   <div className="grid gap-0.5 sm:grid-cols-2">
                     {filteredCommon.map((r) => (
                       <button
                         key={r.id}
                         type="button"
                         onClick={() => navigateGoTo(r.href)}
-                        className="flex w-full items-center justify-between rounded px-3 py-1.5 text-left hover:bg-amber-400/20"
+                        className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left transition-colors hover:bg-accent"
                       >
-                        <span className="font-medium">{r.label}</span>
-                        <span className="text-[10px] text-muted-foreground">Open</span>
+                        <span className="font-medium text-foreground">{r.label}</span>
+                        <span className="text-[10px] text-muted-foreground">Open →</span>
                       </button>
                     ))}
                   </div>
                 </div>
               )}
 
-              <div className="p-2">
-                <div className="px-2 py-1 text-[11px] font-bold text-foreground">
+              <div className="p-2.5">
+                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                   Report Categories ({filteredCategories.length})
                 </div>
                 <div className="space-y-0.5">
                   {filteredCategories.map((cat) => {
                     const isOpen = expandAll || Boolean(expandedCats[cat.id]) || Boolean(q);
                     return (
-                      <div key={cat.id} className="rounded">
+                      <div key={cat.id} className="rounded-md">
                         <button
                           type="button"
                           onClick={() =>
                             setExpandedCats((prev) => ({ ...prev, [cat.id]: !prev[cat.id] }))
                           }
-                          className="flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left font-semibold hover:bg-accent"
+                          className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left font-medium text-foreground transition-colors hover:bg-accent"
                         >
                           <span className="flex items-center gap-1.5">
                             {isOpen ? (
@@ -868,21 +884,21 @@ export function PowerCommandBar() {
                             )}
                             {cat.label}
                           </span>
-                          <span className="text-[10px] text-muted-foreground">
+                          <span className="tabular-nums text-[10px] text-muted-foreground">
                             {cat.items.length} reports
                           </span>
                         </button>
                         {isOpen && (
-                          <div className="ml-6 space-y-0.5 border-l pl-2 pb-1">
+                          <div className="ml-5 space-y-0.5 border-l border-border pb-1 pl-2.5">
                             {cat.items.map((sub) => (
                               <button
                                 key={sub.id}
                                 type="button"
                                 onClick={() => navigateGoTo(sub.href)}
-                                className="flex w-full items-center justify-between rounded px-2.5 py-1 text-left hover:bg-amber-400/20"
+                                className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                               >
                                 <span>{sub.label}</span>
-                                <span className="text-[10px] text-muted-foreground">Go</span>
+                                <span className="text-[10px]">Open →</span>
                               </button>
                             ))}
                           </div>
@@ -894,21 +910,26 @@ export function PowerCommandBar() {
               </div>
 
               {filteredModules.length > 0 && (
-                <div className="p-2">
-                  <div className="px-2 py-1 text-[11px] font-bold text-foreground">
-                    All ERP Consoles & Modules
+                <div className="p-2.5">
+                  <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    ERP Modules
                   </div>
                   {filteredModules.map((item) => (
                     <button
                       key={item.href}
                       type="button"
                       onClick={() => navigateGoTo(item.href)}
-                      className="flex w-full items-center justify-between rounded px-3 py-1.5 text-left hover:bg-accent"
+                      className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left transition-colors hover:bg-accent"
                     >
-                      <span>{item.label}</span>
-                      <kbd className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-                        {item.shortcut}
-                      </kbd>
+                      <span className="font-medium text-foreground">{item.label}</span>
+                      <span className="flex items-center gap-2">
+                        <span className="text-[10px] text-muted-foreground">{item.section}</span>
+                        {item.shortcut && (
+                          <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                            {item.shortcut}
+                          </kbd>
+                        )}
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -918,29 +939,43 @@ export function PowerCommandBar() {
         </div>
       )}
 
-      {/* Global Find (Alt+F) */}
+      {/* Global Find Dialog (Alt+F) */}
       {findOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-14 p-4"
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 p-4 pt-14 backdrop-blur-[2px]"
           onClick={() => setFindOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Global Find"
         >
           <div
-            className="w-full max-w-2xl overflow-hidden rounded-lg border bg-card shadow-2xl"
+            className="w-full max-w-2xl overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between bg-[#0b4f6c] px-4 py-2 text-xs font-semibold text-white">
-              <span>Find Details Entered in Masters and Transactions (Alt+F)</span>
-              <button type="button" onClick={() => setFindOpen(false)} className="text-amber-200 hover:text-white">
-                Esc
+            <div className="flex items-center justify-between border-b border-border px-4 py-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+                <Search className="h-3.5 w-3.5 text-primary" />
+                <span>Find in Masters &amp; Transactions</span>
+                <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
+                  Alt+F
+                </kbd>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFindOpen(false)}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                <kbd className="font-mono text-[10px]">Esc</kbd>
+                <X className="h-3.5 w-3.5" />
               </button>
             </div>
-            <div className="p-3 space-y-2">
+            <div className="space-y-3 p-3.5">
               <input
                 autoFocus
                 value={findQuery}
                 onChange={(e) => setFindQuery(e.target.value)}
-                placeholder="Search ledger names, GSTIN/Tax IDs, SKU codes, voucher numbers, invoice/bill numbers, employees..."
-                className="h-9 w-full rounded border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-primary"
+                placeholder="Search ledger names, Tax IDs, SKU codes, voucher numbers, invoices, employees..."
+                className="h-10 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none focus:ring-2 focus:ring-ring/25"
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && findResults[0]) {
                     router.push(findResults[0].href);
@@ -948,12 +983,19 @@ export function PowerCommandBar() {
                   }
                 }}
               />
-              <div className="max-h-80 overflow-y-auto divide-y text-xs">
+              <div className="erp-scroll max-h-80 divide-y divide-border/70 overflow-y-auto text-xs">
                 {findLoading && (
-                  <div className="py-4 text-center text-muted-foreground">Searching database...</div>
+                  <div className="py-6 text-center text-muted-foreground">Searching records...</div>
                 )}
                 {!findLoading && findQuery.trim() && findResults.length === 0 && (
-                  <div className="py-4 text-center text-muted-foreground">No matching masters or transactions found.</div>
+                  <div className="py-6 text-center text-muted-foreground">
+                    No matching masters or transactions found.
+                  </div>
+                )}
+                {!findLoading && !findQuery.trim() && (
+                  <div className="py-6 text-center text-muted-foreground">
+                    Start typing to search across ledgers, parties, vouchers, invoices, and SKUs.
+                  </div>
                 )}
                 {findResults.map((hit) => (
                   <button
@@ -963,15 +1005,15 @@ export function PowerCommandBar() {
                       router.push(hit.href);
                       setFindOpen(false);
                     }}
-                    className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left hover:bg-accent"
+                    className="flex w-full items-center justify-between gap-3 rounded-md px-3 py-2.5 text-left transition-colors hover:bg-accent"
                   >
-                    <div>
-                      <div className="font-semibold">{hit.title}</div>
-                      <div className="text-[11px] text-muted-foreground">{hit.subtitle}</div>
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-foreground">{hit.title}</div>
+                      <div className="truncate text-[11px] text-muted-foreground">{hit.subtitle}</div>
                     </div>
-                    <span className="shrink-0 rounded bg-muted px-2 py-0.5 text-[10px] font-medium">
+                    <Badge variant="secondary" className="shrink-0">
                       {hit.badge}
-                    </span>
+                    </Badge>
                   </button>
                 ))}
               </div>
@@ -983,123 +1025,221 @@ export function PowerCommandBar() {
       {/* Multi-Company Switcher & Creator Modal (F3 / Alt+F3) */}
       {companyModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
           onClick={() => setCompanyModalOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Select or Create Company"
         >
           <div
-            className="w-full max-w-lg rounded-lg border bg-card p-4 shadow-xl space-y-4"
+            className="w-full max-w-lg overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b pb-2">
-              <span className="text-xs font-semibold uppercase tracking-wider text-primary">
-                F3 / Alt+F3 — Select or Create Company
-              </span>
-              <button type="button" onClick={() => setCompanyModalOpen(false)} className="text-xs text-muted-foreground">
-                Esc
-              </button>
-            </div>
-            <div className="space-y-1.5 text-xs">
-              <div className="font-semibold">Your Companies</div>
-              {companies.map((c) => (
-                <div key={c.organizationId} className="flex items-center justify-between rounded border px-3 py-2">
-                  <div>
-                    <div className="font-semibold">{c.name}</div>
-                    <div className="text-[11px] text-muted-foreground">
-                      {c.baseCurrencyCode} • {c.activeTaxRegime} • Role: {c.role}
-                    </div>
-                  </div>
-                  {c.isCurrent ? (
-                    <span className="rounded bg-primary/15 px-2 py-0.5 text-[10px] font-semibold text-primary">
-                      ACTIVE
-                    </span>
-                  ) : (
-                    <Button size="sm" variant="outline" onClick={() => handleSwitchCompany(c.organizationId)}>
-                      Switch
-                    </Button>
-                  )}
-                </div>
-              ))}
-            </div>
-            <form onSubmit={handleCreateCompany} className="space-y-2 border-t pt-3">
-              <div className="text-xs font-semibold">Create New Company</div>
-              <Input
-                required
-                placeholder="Company Name (e.g. Zenith Exports Pvt. Ltd.)"
-                value={newCompName}
-                onChange={(e) => setNewCompName(e.target.value)}
-              />
-              <div className="grid grid-cols-2 gap-2">
-                <Select value={newCompCurrency} onChange={(e) => setNewCompCurrency(e.target.value)}>
-                  <option value="INR">INR (₹)</option>
-                  <option value="USD">USD ($)</option>
-                  <option value="GBP">GBP (£)</option>
-                  <option value="EUR">EUR (€)</option>
-                  <option value="AED">AED</option>
-                  <option value="SAR">SAR</option>
-                </Select>
-                <Select value={newCompRegime} onChange={(e) => setNewCompRegime(e.target.value)}>
-                  <option value="INDIA_GST">India GST + TDS</option>
-                  <option value="US_SALES_TAX">US Sales Tax</option>
-                  <option value="UK_EU_VAT">UK / EU VAT</option>
-                  <option value="GLOBAL_CUSTOM">Global / Custom</option>
-                </Select>
+            <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                <span>Switch or Create Company</span>
+                <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
+                  F3
+                </kbd>
               </div>
-              {compStatus && <div className="text-xs text-destructive">{compStatus}</div>}
-              <Button type="submit" className="w-full" size="sm">
-                Create Company & Switch
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7"
+                onClick={() => setCompanyModalOpen(false)}
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
               </Button>
-            </form>
+            </div>
+            <div className="space-y-5 p-5">
+              <div className="space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  Your Companies
+                </div>
+                <div className="space-y-1.5">
+                  {companies.map((c) => {
+                    const regimeLabel =
+                      TAX_REGIMES[c.activeTaxRegime as SupportedTaxRegime]?.shortLabel ??
+                      c.activeTaxRegime;
+                    return (
+                      <div
+                        key={c.organizationId}
+                        className="flex items-center justify-between rounded-lg border border-border bg-card px-3.5 py-2.5 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-semibold text-foreground">{c.name}</div>
+                          <div className="text-[11px] text-muted-foreground">
+                            {c.baseCurrencyCode} · {regimeLabel} · {c.role}
+                          </div>
+                        </div>
+                        {c.isCurrent ? (
+                          <Badge variant="success" dot>
+                            Active
+                          </Badge>
+                        ) : (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={() => handleSwitchCompany(c.organizationId)}
+                          >
+                            Switch
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <form onSubmit={handleCreateCompany} className="space-y-3 border-t border-border pt-4">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  Create New Company
+                </div>
+                <Field label="Company Name" htmlFor="new-company-name" required>
+                  <Input
+                    id="new-company-name"
+                    required
+                    placeholder="e.g. Zenith Exports Pvt. Ltd."
+                    value={newCompName}
+                    onChange={(e) => setNewCompName(e.target.value)}
+                  />
+                </Field>
+                <div className="grid grid-cols-2 gap-3">
+                  <Field label="Base Currency" htmlFor="new-company-curr">
+                    <Select
+                      id="new-company-curr"
+                      value={newCompCurrency}
+                      onChange={(e) => setNewCompCurrency(e.target.value)}
+                    >
+                      <option value="INR">INR (₹)</option>
+                      <option value="USD">USD ($)</option>
+                      <option value="GBP">GBP (£)</option>
+                      <option value="EUR">EUR (€)</option>
+                      <option value="AED">AED</option>
+                      <option value="SAR">SAR</option>
+                    </Select>
+                  </Field>
+                  <Field label="Tax Regime" htmlFor="new-company-regime">
+                    <Select
+                      id="new-company-regime"
+                      value={newCompRegime}
+                      onChange={(e) => setNewCompRegime(e.target.value)}
+                    >
+                      <option value="INDIA_GST">India GST + TDS</option>
+                      <option value="US_SALES_TAX">US Sales Tax</option>
+                      <option value="UK_EU_VAT">UK / EU VAT</option>
+                      <option value="GLOBAL_CUSTOM">Global / Custom</option>
+                    </Select>
+                  </Field>
+                </div>
+                {compStatus && <div className="text-xs text-destructive">{compStatus}</div>}
+                <Button type="submit" className="w-full" size="sm">
+                  Create Company &amp; Switch
+                </Button>
+              </form>
+            </div>
           </div>
         </div>
       )}
 
-      {/* Alt+C Expanded Inline Master Creation */}
+      {/* Alt+C Inline Master Creation Modal */}
       {altCOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
           onClick={() => setAltCOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Inline Master Creation"
         >
           <div
-            className="w-full max-w-md rounded-lg border bg-card p-4 shadow-xl space-y-3"
+            className="w-full max-w-md overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b pb-2">
-              <span className="text-xs font-semibold uppercase tracking-wider text-primary">
-                Alt+C — Inline Master Creation
-              </span>
-              <button type="button" onClick={() => setAltCOpen(false)} className="text-xs text-muted-foreground">
-                Esc
-              </button>
-            </div>
-            <form onSubmit={handleInlineMasterCreate} className="space-y-3">
-              <Select
-                value={masterKind}
-                onChange={(e) => setMasterKind(e.target.value as typeof masterKind)}
+            <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                <span>Inline Master Creation</span>
+                <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
+                  Alt+C
+                </kbd>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7"
+                onClick={() => setAltCOpen(false)}
+                aria-label="Close"
               >
-                <option value="PARTY">Customer / Vendor Party</option>
-                <option value="LEDGER">Ledger Account</option>
-                <option value="ITEM">Stock Item (SKU)</option>
-                <option value="GODOWN">Godown / Warehouse</option>
-                <option value="UOM">Unit of Measure (UoM)</option>
-                <option value="COST_CENTRE">Cost Centre</option>
-              </Select>
-              {masterKind === "PARTY" && (
-                <Select value={mPartyType} onChange={(e) => setMPartyType(e.target.value as "CUSTOMER" | "VENDOR")}>
-                  <option value="CUSTOMER">Customer</option>
-                  <option value="VENDOR">Vendor</option>
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+            <form onSubmit={handleInlineMasterCreate} className="space-y-3.5 p-5">
+              <Field label="Master Type" htmlFor="altc-kind">
+                <Select
+                  id="altc-kind"
+                  value={masterKind}
+                  onChange={(e) => setMasterKind(e.target.value as typeof masterKind)}
+                >
+                  <option value="PARTY">Customer / Vendor Party</option>
+                  <option value="LEDGER">Ledger Account</option>
+                  <option value="ITEM">Stock Item (SKU)</option>
+                  <option value="GODOWN">Godown / Warehouse</option>
+                  <option value="UOM">Unit of Measure (UoM)</option>
+                  <option value="COST_CENTRE">Cost Centre</option>
                 </Select>
+              </Field>
+              {masterKind === "PARTY" && (
+                <Field label="Party Role" htmlFor="altc-party-type">
+                  <Select
+                    id="altc-party-type"
+                    value={mPartyType}
+                    onChange={(e) => setMPartyType(e.target.value as "CUSTOMER" | "VENDOR")}
+                  >
+                    <option value="CUSTOMER">Customer</option>
+                    <option value="VENDOR">Vendor</option>
+                  </Select>
+                </Field>
               )}
-              <Input
+              <Field
+                label={masterKind === "ITEM" ? "SKU Code" : "Code"}
+                htmlFor="altc-code"
                 required
-                placeholder={masterKind === "ITEM" ? "SKU (e.g. FG-009)" : "Code (e.g. CUST-99 or 6400)"}
-                value={mCode}
-                onChange={(e) => setMCode(e.target.value)}
-              />
-              <Input required placeholder="Name" value={mName} onChange={(e) => setMName(e.target.value)} />
+              >
+                <Input
+                  id="altc-code"
+                  required
+                  placeholder={masterKind === "ITEM" ? "e.g. FG-009" : "e.g. CUST-99 or 6400"}
+                  value={mCode}
+                  onChange={(e) => setMCode(e.target.value)}
+                />
+              </Field>
+              <Field label="Display Name" htmlFor="altc-name" required>
+                <Input
+                  id="altc-name"
+                  required
+                  placeholder="Enter master name"
+                  value={mName}
+                  onChange={(e) => setMName(e.target.value)}
+                />
+              </Field>
               {masterKind === "ITEM" && (
-                <Input placeholder="Standard Price" value={mPrice} onChange={(e) => setMPrice(e.target.value)} />
+                <Field label="Standard Price" htmlFor="altc-price">
+                  <Input
+                    id="altc-price"
+                    className="text-right tabular-nums"
+                    placeholder="0.00"
+                    value={mPrice}
+                    onChange={(e) => setMPrice(e.target.value)}
+                  />
+                </Field>
               )}
-              {mStatus && <div className="text-xs text-primary">{mStatus}</div>}
+              {mStatus && (
+                <div className="rounded-md border border-primary/25 bg-primary/10 px-3 py-2 text-xs text-primary dark:text-indigo-300">
+                  {mStatus}
+                </div>
+              )}
               <Button type="submit" className="w-full">
                 Create Master (Preserve Form)
               </Button>
@@ -1108,13 +1248,16 @@ export function PowerCommandBar() {
         </div>
       )}
 
-      {/* Ctrl+N Inline Calculator Panel */}
+      {/* Ctrl+N Inline Calculator Dock */}
       {calcOpen && (
-        <div className="no-print fixed bottom-0 left-0 right-0 z-40 border-t bg-card px-4 py-2.5 shadow-2xl">
-          <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 font-semibold text-primary">
-              <Calculator className="h-4 w-4" />
-              <span>Calculator (Ctrl+N)</span>
+        <div className="no-print fixed bottom-0 left-0 right-0 z-40 border-t border-border bg-popover px-4 py-2.5 shadow-2xl">
+          <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex items-center gap-2 font-semibold text-foreground">
+              <Calculator className="h-4 w-4 text-primary" />
+              <span>Calculator</span>
+              <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
+                Ctrl+N
+              </kbd>
             </div>
             <form
               className="flex flex-1 items-center gap-2"
@@ -1130,7 +1273,7 @@ export function PowerCommandBar() {
                 placeholder="Type math e.g. (12500 * 1.18) - 500 and press Enter"
                 value={calcExpr}
                 onChange={(e) => setCalcExpr(e.target.value)}
-                className="h-8 font-mono text-xs"
+                className="h-8 font-mono text-xs tabular-nums"
               />
               <Button type="submit" size="sm">
                 =
@@ -1139,13 +1282,15 @@ export function PowerCommandBar() {
                 Close
               </Button>
             </form>
-            <div className="flex flex-wrap gap-2 font-mono text-[11px]">
-              {calcHistory.map((h, i) => (
-                <span key={i} className="rounded bg-muted px-2 py-0.5">
-                  {h.expr} = <strong>{h.ans}</strong>
-                </span>
-              ))}
-            </div>
+            {calcHistory.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 font-mono text-[11px] tabular-nums">
+                {calcHistory.map((h, i) => (
+                  <span key={i} className="rounded border border-border bg-muted px-2 py-0.5">
+                    {h.expr} = <strong className="text-foreground">{h.ans}</strong>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1153,32 +1298,55 @@ export function PowerCommandBar() {
       {/* F1 Help Reference Modal */}
       {helpOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
           onClick={() => setHelpOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Keyboard Shortcuts Help"
         >
           <div
-            className="w-full max-w-lg rounded-lg border bg-card p-4 shadow-xl space-y-3"
+            className="w-full max-w-lg overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b pb-2">
-              <span className="text-xs font-semibold uppercase tracking-wider text-primary">
-                F1 — PrimeCore ERP Keyboard Shortcuts & Navigation
-              </span>
-              <button type="button" onClick={() => setHelpOpen(false)} className="text-xs text-muted-foreground">
-                Esc
-              </button>
+            <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                <HelpCircle className="h-4 w-4 text-primary" />
+                <span>Keyboard Shortcuts</span>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7"
+                onClick={() => setHelpOpen(false)}
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </Button>
             </div>
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+G / Cmd+K</kbd> Go To Reports</div>
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+F</kbd> Find Masters & Txns</div>
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+C</kbd> Inline Create Master</div>
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">F3 / Alt+F3</kbd> Switch/Create Co.</div>
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">F4 / F5 / F6 / F7</kbd> Contra/Pay/Rcpt/Jrnl</div>
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">F8 / F9 / F10</kbd> Sales / Purchase / POS</div>
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+F5 / Alt+F6</kbd> Debit / Credit Note</div>
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Ctrl+F8 / Ctrl+F9</kbd> Orders (SO / PO)</div>
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Alt+F7 / Ctrl+F4</kbd> Mfg / Payroll Run</div>
-              <div><kbd className="rounded bg-muted px-1.5 py-0.5 font-mono">Ctrl+N / Ctrl+A</kbd> Calc / Accept Form</div>
+            <div className="grid grid-cols-1 gap-2 p-5 text-xs sm:grid-cols-2">
+              {[
+                ["Alt+G / ⌘K", "Go To Reports & Modules"],
+                ["Alt+F", "Find Masters & Transactions"],
+                ["Alt+C", "Inline Create Master"],
+                ["F3 / Alt+F3", "Switch / Create Company"],
+                ["F4 / F5 / F6 / F7", "Contra / Pay / Rcpt / Jrnl"],
+                ["F8 / F9 / F10", "Sales / Purchase / POS"],
+                ["Alt+F5 / Alt+F6", "Debit / Credit Note"],
+                ["Ctrl+F8 / Ctrl+F9", "Sales / Purchase Orders"],
+                ["Alt+F7 / Ctrl+F4", "Production / Payroll Run"],
+                ["Ctrl+N / Ctrl+A", "Calculator / Accept Form"],
+              ].map(([keys, desc]) => (
+                <div
+                  key={keys}
+                  className="flex items-center justify-between rounded-md border border-border bg-card px-2.5 py-2"
+                >
+                  <span className="text-muted-foreground">{desc}</span>
+                  <kbd className="ml-2 shrink-0 rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground">
+                    {keys}
+                  </kbd>
+                </div>
+              ))}
             </div>
           </div>
         </div>

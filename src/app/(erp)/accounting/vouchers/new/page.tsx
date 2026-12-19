@@ -3,11 +3,15 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Decimal from "decimal.js";
+import { CheckCircle2, AlertCircle, Plus, Trash2 } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input, Select, Badge } from "@/components/ui/input";
+import { Field, Input, Select, Badge } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { PageHeader } from "@/components/shared/PageHeader";
 import { useErp } from "@/components/layout/ErpContext";
 import { buildTaxSnapshot } from "@/lib/tax/snapshot";
+import { TAX_REGIMES } from "@/lib/tax/regimes";
+import { formatCurrency } from "@/lib/decimal";
 
 interface AccountOption {
   id: string;
@@ -54,6 +58,7 @@ function VoucherFormInner() {
 
   const editId = searchParams.get("editId");
   const urlType = searchParams.get("type");
+  const regimeMeta = TAX_REGIMES[activeTaxRegime];
 
   const [accounts, setAccounts] = useState<AccountOption[]>([]);
   const [costCentres, setCostCentres] = useState<CostCentreOption[]>([]);
@@ -115,30 +120,47 @@ function VoucherFormInner() {
         setNarration(v.narration ?? "");
         if (Array.isArray(v.lines) && v.lines.length >= 2) {
           setLines(
-            v.lines.map((l: { account: { id: string }; costCentre: { id: string } | null; debitAmount: string; creditAmount: string; narration: string | null }) => ({
-              accountId: l.account.id,
-              costCentreId: l.costCentre?.id ?? "",
-              debitAmount: Number(l.debitAmount).toFixed(2),
-              creditAmount: Number(l.creditAmount).toFixed(2),
-              narration: l.narration ?? "",
-            }))
+            v.lines.map(
+              (l: {
+                account: { id: string };
+                costCentre: { id: string } | null;
+                debitAmount: string;
+                creditAmount: string;
+                narration: string | null;
+              }) => ({
+                accountId: l.account.id,
+                costCentreId: l.costCentre?.id ?? "",
+                debitAmount: Number(l.debitAmount).toFixed(2),
+                creditAmount: Number(l.creditAmount).toFixed(2),
+                narration: l.narration ?? "",
+              })
+            )
           );
         }
       });
   }, [editId]);
 
   const totals = useMemo(() => {
-    const rate = new Decimal(exchangeRate || "1");
-    const dr = lines.reduce((acc, l) => acc.plus(new Decimal(l.debitAmount || "0")), new Decimal(0));
-    const cr = lines.reduce((acc, l) => acc.plus(new Decimal(l.creditAmount || "0")), new Decimal(0));
+    const safeDec = (val: string) => {
+      try {
+        return new Decimal(val || "0");
+      } catch {
+        return new Decimal(0);
+      }
+    };
+    const rate = safeDec(exchangeRate || "1");
+    const dr = lines.reduce((acc, l) => acc.plus(safeDec(l.debitAmount)), new Decimal(0));
+    const cr = lines.reduce((acc, l) => acc.plus(safeDec(l.creditAmount)), new Decimal(0));
     const baseDr = dr.times(rate);
     const baseCr = cr.times(rate);
+    const diff = baseDr.minus(baseCr).abs();
     const balanced = baseDr.gt(0) && baseDr.toFixed(4) === baseCr.toFixed(4);
     return {
       dr: dr.toFixed(2),
       cr: cr.toFixed(2),
       baseDr: baseDr.toFixed(2),
       baseCr: baseCr.toFixed(2),
+      diff: diff.toFixed(2),
       balanced,
     };
   }, [lines, exchangeRate]);
@@ -280,42 +302,62 @@ function VoucherFormInner() {
 
   return (
     <div ref={formRef} onKeyDown={handleFormKeyDown} className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-xl font-bold">
-            {editId ? `Alter Voucher ${voucherNumber ?? ""}` : "Double-Entry Voucher Entry"}
-          </h1>
-          <p className="text-xs text-muted-foreground">
-            Enter: Next Field • Ctrl+A / Ctrl+Enter: Accept • Ctrl+L: Optional • Ctrl+T: Post-Dated • Alt+R: Repeat Narration
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          {entryMode !== "STANDARD" && <Badge variant="warning">{entryMode} (Non-Posted)</Badge>}
-          <Badge variant={totals.balanced ? "success" : "destructive"}>
-            {totals.balanced ? "BALANCED" : "UNBALANCED"} (Base Dr {totals.baseDr} / Cr {totals.baseCr})
-          </Badge>
-        </div>
-      </div>
+      <PageHeader
+        title={editId ? `Alter Voucher ${voucherNumber ?? ""}` : "Double-Entry Voucher Entry"}
+        description="Enter moves to next field · Ctrl+A accepts · Ctrl+L Optional · Ctrl+T Post-Dated · Alt+R repeats narration."
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            {entryMode !== "STANDARD" && (
+              <Badge variant="warning" dot>
+                {entryMode
+                  .toLowerCase()
+                  .split("_")
+                  .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+                  .join("-")}{" "}
+                (Non-Posted)
+              </Badge>
+            )}
+            <Badge variant={totals.balanced ? "success" : "destructive"} className="font-mono tabular-nums">
+              {totals.balanced ? (
+                <CheckCircle2 className="h-3 w-3" />
+              ) : (
+                <AlertCircle className="h-3 w-3" />
+              )}
+              {totals.balanced
+                ? `Balanced · ${formatCurrency(totals.baseDr, organization.baseCurrencyCode)}`
+                : `Out of balance by ${formatCurrency(totals.diff, organization.baseCurrencyCode)}`}
+            </Badge>
+          </div>
+        }
+      />
 
+      {/* Uniformly Aligned Header Card */}
       <Card>
-        <CardHeader>
+        <CardHeader className="pb-4">
           <CardTitle>Voucher Header</CardTitle>
-          <CardDescription>Press F4–F7 or Alt+F5/F6 inside the form to switch voucher register</CardDescription>
+          <CardDescription>
+            Press F4–F7 or Alt+F5/F6 anywhere inside the editor to switch registers
+          </CardDescription>
         </CardHeader>
-        <CardContent className="grid gap-3 md:grid-cols-6">
-          <div className="space-y-1">
-            <label className="text-xs font-medium">Voucher Type</label>
-            <Select value={voucherType} disabled={Boolean(editId)} onChange={(e) => setVoucherType(e.target.value)}>
+        <CardContent className="grid gap-4 sm:grid-cols-2 lg:grid-cols-12">
+          <Field label="Voucher Type" htmlFor="v-type" className="lg:col-span-3">
+            <Select
+              id="v-type"
+              value={voucherType}
+              disabled={Boolean(editId)}
+              onChange={(e) => setVoucherType(e.target.value)}
+            >
               {VOUCHER_TYPES.map((vt) => (
                 <option key={vt.code} value={vt.code}>
                   {vt.label}
                 </option>
               ))}
             </Select>
-          </div>
-          <div className="space-y-1">
-            <label className="text-xs font-medium">Entry Mode</label>
+          </Field>
+
+          <Field label="Entry Mode" htmlFor="v-mode" className="lg:col-span-3">
             <Select
+              id="v-mode"
               value={entryMode}
               onChange={(e) => setEntryMode(e.target.value as typeof entryMode)}
             >
@@ -325,50 +367,71 @@ function VoucherFormInner() {
               <option value="MEMORANDUM">Memorandum</option>
               <option value="REVERSING">Reversing Journal</option>
             </Select>
-          </div>
-          <div className="space-y-1">
-            <label className="text-xs font-medium">Posting Date</label>
+          </Field>
+
+          <Field label="Posting Date" htmlFor="v-date" className="lg:col-span-2">
             <Input
+              id="v-date"
               type="date"
               value={postingDate}
               onChange={(e) => setPostingDate(e.target.value)}
+              className="font-mono tabular-nums"
             />
-          </div>
-          <div className="space-y-1">
-            <label className="text-xs font-medium">Currency</label>
-            <Select value={currencyCode} disabled={Boolean(editId)} onChange={(e) => setCurrencyCode(e.target.value)}>
-              <option value="INR">INR</option>
-              <option value="USD">USD</option>
-              <option value="GBP">GBP</option>
-              <option value="EUR">EUR</option>
+          </Field>
+
+          <Field label="Currency" htmlFor="v-curr" className="lg:col-span-2">
+            <Select
+              id="v-curr"
+              value={currencyCode}
+              disabled={Boolean(editId)}
+              onChange={(e) => setCurrencyCode(e.target.value)}
+            >
+              <option value="INR">INR (₹)</option>
+              <option value="USD">USD ($)</option>
+              <option value="GBP">GBP (£)</option>
+              <option value="EUR">EUR (€)</option>
               <option value="AED">AED</option>
               <option value="SAR">SAR</option>
             </Select>
-          </div>
-          <div className="space-y-1">
-            <label className="text-xs font-medium">Rate to {organization.baseCurrencyCode}</label>
+          </Field>
+
+          <Field
+            label={`Rate to ${organization.baseCurrencyCode}`}
+            htmlFor="v-rate"
+            className="lg:col-span-2"
+          >
             <Input
+              id="v-rate"
               value={exchangeRate}
               disabled={Boolean(editId)}
               onChange={(e) => setExchangeRate(e.target.value)}
+              className="text-right font-mono tabular-nums"
             />
-          </div>
-          <div className="space-y-1">
-            <label className="text-xs font-medium">Narration (Alt+R)</label>
+          </Field>
+
+          <Field
+            label="Narration (Alt+R to repeat last)"
+            htmlFor="v-narration"
+            className="sm:col-span-2 lg:col-span-12"
+          >
             <Input
+              id="v-narration"
               value={narration}
               onChange={(e) => setNarration(e.target.value)}
-              placeholder="Being entry recorded for..."
+              placeholder="Being accounting entry recorded for..."
             />
-          </div>
+          </Field>
         </CardContent>
       </Card>
 
+      {/* Voucher Lines Card with Explicit Column Headers, Right-Aligned Inputs & Totals Footer */}
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-4">
           <div>
             <CardTitle>Voucher Lines</CardTitle>
-            <CardDescription>Tag optional Cost Centres per line (Press Alt+C to create a master inline)</CardDescription>
+            <CardDescription>
+              Tag optional Cost Centres per line · Press Alt+C to create a ledger or cost centre inline
+            </CardDescription>
           </div>
           <Button
             type="button"
@@ -387,106 +450,187 @@ function VoucherFormInner() {
               ])
             }
           >
-            + Add Line
+            <Plus className="h-3.5 w-3.5" />
+            Add Line
           </Button>
         </CardHeader>
-        <CardContent className="space-y-2">
+
+        <CardContent className="space-y-2.5">
+          {/* Column Header Row */}
+          <div className="hidden grid-cols-12 gap-2.5 border-b border-border pb-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground md:grid">
+            <div className="col-span-5">Ledger Account</div>
+            <div className="col-span-2">Cost Centre</div>
+            <div className="col-span-2 text-right">Debit ({currencyCode})</div>
+            <div className="col-span-2 text-right">Credit ({currencyCode})</div>
+            <div className="col-span-1 text-right">Action</div>
+          </div>
+
           {lines.map((line, idx) => (
-            <div key={idx} className="grid gap-2 md:grid-cols-6 items-center">
-              <Select
-                value={line.accountId}
-                onChange={(e) => {
-                  const next = [...lines];
-                  next[idx].accountId = e.target.value;
-                  setLines(next);
-                }}
-                className="md:col-span-2"
-              >
-                {accounts.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.code} — {a.name}
-                  </option>
-                ))}
-              </Select>
-              <Select
-                value={line.costCentreId}
-                onChange={(e) => {
-                  const next = [...lines];
-                  next[idx].costCentreId = e.target.value;
-                  setLines(next);
-                }}
-              >
-                <option value="">No Cost Centre</option>
-                {costCentres.map((cc) => (
-                  <option key={cc.id} value={cc.id}>
-                    {cc.code} — {cc.name}
-                  </option>
-                ))}
-              </Select>
-              <Input
-                placeholder="Debit"
-                value={line.debitAmount}
-                onChange={(e) => {
-                  const next = [...lines];
-                  next[idx].debitAmount = e.target.value;
-                  if (Number(e.target.value) > 0) next[idx].creditAmount = "0";
-                  setLines(next);
-                }}
-              />
-              <Input
-                placeholder="Credit"
-                value={line.creditAmount}
-                onChange={(e) => {
-                  const next = [...lines];
-                  next[idx].creditAmount = e.target.value;
-                  if (Number(e.target.value) > 0) next[idx].debitAmount = "0";
-                  setLines(next);
-                }}
-              />
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                disabled={lines.length <= 2}
-                onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
-              >
-                Remove
-              </Button>
+            <div key={idx} className="grid grid-cols-1 items-center gap-2.5 rounded-md border border-border/60 p-2.5 md:grid-cols-12 md:border-0 md:p-0">
+              <div className="space-y-1 md:col-span-5 md:space-y-0">
+                <span className="block text-[11px] font-medium text-muted-foreground md:hidden">
+                  Ledger Account
+                </span>
+                <Select
+                  aria-label={`Line ${idx + 1} Ledger Account`}
+                  value={line.accountId}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setLines((prev) =>
+                      prev.map((row, i) => (i === idx ? { ...row, accountId: val } : row))
+                    );
+                  }}
+                >
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.code} — {a.name}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <div className="space-y-1 md:col-span-2 md:space-y-0">
+                <span className="block text-[11px] font-medium text-muted-foreground md:hidden">
+                  Cost Centre
+                </span>
+                <Select
+                  aria-label={`Line ${idx + 1} Cost Centre`}
+                  value={line.costCentreId}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setLines((prev) =>
+                      prev.map((row, i) => (i === idx ? { ...row, costCentreId: val } : row))
+                    );
+                  }}
+                >
+                  <option value="">No Cost Centre</option>
+                  {costCentres.map((cc) => (
+                    <option key={cc.id} value={cc.id}>
+                      {cc.code} — {cc.name}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <div className="space-y-1 md:col-span-2 md:space-y-0">
+                <span className="block text-[11px] font-medium text-muted-foreground md:hidden">
+                  Debit ({currencyCode})
+                </span>
+                <Input
+                  aria-label={`Line ${idx + 1} Debit Amount`}
+                  placeholder="0.00"
+                  value={line.debitAmount}
+                  className="text-right font-mono tabular-nums"
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setLines((prev) =>
+                      prev.map((row, i) =>
+                        i === idx
+                          ? {
+                              ...row,
+                              debitAmount: val,
+                              creditAmount: Number(val) > 0 ? "0" : row.creditAmount,
+                            }
+                          : row
+                      )
+                    );
+                  }}
+                />
+              </div>
+              <div className="space-y-1 md:col-span-2 md:space-y-0">
+                <span className="block text-[11px] font-medium text-muted-foreground md:hidden">
+                  Credit ({currencyCode})
+                </span>
+                <Input
+                  aria-label={`Line ${idx + 1} Credit Amount`}
+                  placeholder="0.00"
+                  value={line.creditAmount}
+                  className="text-right font-mono tabular-nums"
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setLines((prev) =>
+                      prev.map((row, i) =>
+                        i === idx
+                          ? {
+                              ...row,
+                              creditAmount: val,
+                              debitAmount: Number(val) > 0 ? "0" : row.debitAmount,
+                            }
+                          : row
+                      )
+                    );
+                  }}
+                />
+              </div>
+              <div className="flex justify-end md:col-span-1">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  disabled={lines.length <= 2}
+                  onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
+                  aria-label={`Remove line ${idx + 1}`}
+                  className="text-muted-foreground hover:text-destructive"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </Button>
+              </div>
             </div>
           ))}
+
+          {/* Totals Footer Row */}
+          <div className="mt-3 grid grid-cols-2 items-center gap-2.5 border-t border-border pt-3 text-xs md:grid-cols-12">
+            <div className="font-medium text-muted-foreground md:col-span-7">
+              Total ({organization.baseCurrencyCode} Base: Dr {formatCurrency(totals.baseDr, organization.baseCurrencyCode)} / Cr {formatCurrency(totals.baseCr, organization.baseCurrencyCode)})
+            </div>
+            <div className="text-right font-mono text-sm font-semibold tabular-nums text-foreground md:col-span-2">
+              {formatCurrency(totals.dr, currencyCode)}
+            </div>
+            <div className="text-right font-mono text-sm font-semibold tabular-nums text-foreground md:col-span-2">
+              {formatCurrency(totals.cr, currencyCode)}
+            </div>
+            <div className="hidden md:col-span-1 md:block" />
+          </div>
         </CardContent>
       </Card>
 
+      {/* Tax Snapshot Preview Card with Human-Readable Regime Label */}
       <Card>
-        <CardHeader>
-          <CardTitle>Immutable Tax Snapshot Preview ({activeTaxRegime})</CardTitle>
-          <CardDescription>
-            Live-computed via the top-bar Tax Swapper and frozen onto the posted voucher
-          </CardDescription>
+        <CardHeader className="pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle>Tax Snapshot Preview</CardTitle>
+              <CardDescription>
+                Active Regime: {regimeMeta.label} · Frozen immutably onto the posted voucher
+              </CardDescription>
+            </div>
+            <Badge variant="outline">{regimeMeta.shortLabel}</Badge>
+          </div>
         </CardHeader>
-        <CardContent className="flex flex-wrap items-center gap-4 text-xs">
-          <div className="flex items-center gap-2">
-            <span>Rate %:</span>
+        <CardContent className="flex flex-wrap items-end gap-4 text-xs">
+          <Field label="Tax Rate (%)" htmlFor="v-tax-rate" className="w-28">
             <Input
-              className="w-24"
+              id="v-tax-rate"
+              className="text-right font-mono tabular-nums"
               value={taxRatePercent}
               onChange={(e) => setTaxRatePercent(e.target.value)}
             />
-          </div>
+          </Field>
+
           {activeTaxRegime === "INDIA_GST" && (
-            <label className="flex items-center gap-1.5">
+            <label className="mb-2 flex cursor-pointer items-center gap-2 text-foreground">
               <input
                 type="checkbox"
                 checked={isInterState}
                 onChange={(e) => setIsInterState(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-input accent-primary"
               />
-              Inter-State (IGST)
+              <span>Inter-State Supply (IGST)</span>
             </label>
           )}
-          <div className="flex flex-wrap gap-2">
+
+          <div className="mb-1 flex flex-wrap gap-2">
             {taxPreview.components.map((c) => (
-              <Badge key={c.code} variant="outline">
-                {c.label}: {c.taxAmount}
+              <Badge key={c.code} variant="secondary" className="font-mono tabular-nums">
+                {c.label}: {formatCurrency(c.taxAmount, organization.baseCurrencyCode)}
               </Badge>
             ))}
           </div>
@@ -494,17 +638,24 @@ function VoucherFormInner() {
       </Card>
 
       {error && (
-        <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
+        >
           {error}
         </div>
       )}
 
-      <div className="flex justify-end gap-2">
-        <Button variant="outline" onClick={() => router.back()}>
-          Cancel (Esc)
+      <div className="flex items-center justify-end gap-2 pt-1">
+        <Button type="button" variant="outline" onClick={() => router.back()}>
+          Cancel
         </Button>
-        <Button disabled={!totals.balanced || submitting} onClick={submitVoucher}>
-          {submitting ? "Saving..." : editId ? "Save Altered Voucher (Ctrl+A)" : "Accept / Save Voucher (Ctrl+A)"}
+        <Button type="button" disabled={!totals.balanced || submitting} onClick={submitVoucher}>
+          {submitting
+            ? "Saving..."
+            : editId
+            ? "Save Altered Voucher (Ctrl+A)"
+            : "Post Voucher (Ctrl+A)"}
         </Button>
       </div>
     </div>
@@ -513,7 +664,13 @@ function VoucherFormInner() {
 
 export default function NewVoucherPage() {
   return (
-    <Suspense fallback={<div className="p-6 text-xs text-muted-foreground">Loading Voucher Editor...</div>}>
+    <Suspense
+      fallback={
+        <div className="space-y-4 py-4 text-xs text-muted-foreground">
+          Preparing voucher editor...
+        </div>
+      }
+    >
       <VoucherFormInner />
     </Suspense>
   );

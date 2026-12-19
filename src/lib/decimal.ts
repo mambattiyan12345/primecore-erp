@@ -92,3 +92,43 @@ export function formatMoneyByRegime(
   const locale = regime === "INDIA_GST" ? "en-IN" : regime === "UK_EU_VAT" ? "en-GB" : "en-US";
   return formatCurrency(value, code, locale);
 }
+
+/**
+ * Formats large monetary values compactly for chart axes & dense summaries
+ * (e.g. INR -> ₹20L, ₹1.2Cr; USD -> $40K, $1.5M).
+ */
+export function formatCompactCurrency(
+  value: DecimalInput,
+  currencyCode = "INR"
+): string {
+  const num = Number(roundMoney(value, 2).toFixed(2));
+  const abs = Math.abs(num);
+  const symbolMap: Record<string, string> = {
+    INR: "₹",
+    USD: "$",
+    GBP: "£",
+    EUR: "€",
+    AED: "AED ",
+    SAR: "SAR ",
+  };
+  const sym = symbolMap[currencyCode] ?? `${currencyCode} `;
+
+  const trimZero = (n: number) => {
+    const s = n.toFixed(1);
+    return s.endsWith(".0") ? s.slice(0, -2) : s;
+  };
+
+  if (currencyCode === "INR") {
+    if (abs >= 9950000) return `${num < 0 ? "-" : ""}${sym}${trimZero(abs / 1e7)}Cr`;
+    if (abs >= 99500) return `${num < 0 ? "-" : ""}${sym}${trimZero(abs / 1e5)}L`;
+    if (abs >= 999.5) return `${num < 0 ? "-" : ""}${sym}${trimZero(abs / 1e3)}K`;
+    const rounded = Math.round(abs);
+    return `${num < 0 && rounded > 0 ? "-" : ""}${sym}${rounded}`;
+  }
+
+  if (abs >= 999500000) return `${num < 0 ? "-" : ""}${sym}${trimZero(abs / 1e9)}B`;
+  if (abs >= 999500) return `${num < 0 ? "-" : ""}${sym}${trimZero(abs / 1e6)}M`;
+  if (abs >= 999.5) return `${num < 0 ? "-" : ""}${sym}${trimZero(abs / 1e3)}K`;
+  const rounded = Math.round(abs);
+  return `${num < 0 && rounded > 0 ? "-" : ""}${sym}${rounded}`;
+}
