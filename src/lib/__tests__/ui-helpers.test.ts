@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { formatCompactCurrency } from "@/lib/decimal";
 import { isNavItemActive } from "@/lib/ui/nav-utils";
+import { humanizeEnum } from "@/lib/utils";
 import fs from "fs";
 import path from "path";
 
@@ -90,6 +91,40 @@ describe("isNavItemActive", () => {
     expect(isNavItemActive("/accounting/vouchers/new", "/accounting/vouchers")).toBe(false);
     expect(isNavItemActive("/accounting/vouchers/new", "/accounting/vouchers/new")).toBe(true);
     expect(isNavItemActive("/accounting/vouchers", "/accounting/vouchers/new")).toBe(false);
+  });
+});
+
+describe("humanizeEnum", () => {
+  it("formats UPPER_SNAKE_CASE accounting & tax enums cleanly", () => {
+    expect(humanizeEnum("INPUT_TAX")).toBe("Input Tax");
+    expect(humanizeEnum("OUTPUT_TAX")).toBe("Output Tax");
+    expect(humanizeEnum("REVERSE_CHARGE")).toBe("Reverse Charge");
+    expect(humanizeEnum("ASSET")).toBe("Asset");
+    expect(humanizeEnum("CREDIT_NOTE")).toBe("Credit Note");
+  });
+
+  it("preserves tax/accounting acronyms, alphanumeric codes, and mixed-separator inputs", () => {
+    expect(humanizeEnum("GST_INPUT")).toBe("GST Input");
+    expect(humanizeEnum("IGST_OUTPUT")).toBe("IGST Output");
+    expect(humanizeEnum("RCM_INPUT")).toBe("RCM Input");
+    expect(humanizeEnum("VAT")).toBe("VAT");
+    expect(humanizeEnum("GST-18")).toBe("GST-18");
+    expect(humanizeEnum("TDS-194J")).toBe("TDS-194J");
+    expect(humanizeEnum("TDS_194J")).toBe("TDS 194J");
+    expect(humanizeEnum("INPUT_GST-18")).toBe("Input GST-18");
+    expect(humanizeEnum("NON-GST")).toBe("Non-GST");
+    expect(humanizeEnum("INTER-STATE")).toBe("Inter-State");
+    expect(humanizeEnum("Input GST")).toBe("Input GST");
+    expect(humanizeEnum("Exempt Supply")).toBe("Exempt Supply");
+  });
+
+  it("handles empty, whitespace, null, undefined, and redundant underscores safely", () => {
+    expect(humanizeEnum("")).toBe("");
+    expect(humanizeEnum("   ")).toBe("");
+    expect(humanizeEnum("___")).toBe("");
+    expect(humanizeEnum(null)).toBe("");
+    expect(humanizeEnum(undefined)).toBe("");
+    expect(humanizeEnum("  __input__tax__  ")).toBe("Input Tax");
   });
 });
 

@@ -8,6 +8,7 @@ import { SlideOver } from "@/components/ui/slide-over";
 import { PageHeader } from "@/components/shared/PageHeader";
 import { DataGrid } from "@/components/shared/DataGrid";
 import { formatCurrency } from "@/lib/decimal";
+import { humanizeEnum } from "@/lib/utils";
 import type { ColumnDef } from "@tanstack/react-table";
 
 interface AccountGroup {
@@ -81,9 +82,7 @@ export default function CoaPage() {
         const data = await res.json();
         setGroups(data.groups ?? []);
         setAccounts(data.accounts ?? []);
-        if (!groupId && data.groups?.[0]) {
-          setGroupId(data.groups[0].id);
-        }
+        setGroupId((prev) => prev || data.groups?.[0]?.id || "");
       }
     } finally {
       setLoading(false);
@@ -112,7 +111,7 @@ export default function CoaPage() {
           openingSide,
           isBankOrCash,
           isControlAccount,
-          taxCode: taxCode || null,
+          taxCode: taxCode.trim() || null,
         }),
       });
       const data = await res.json();
@@ -208,10 +207,9 @@ export default function CoaPage() {
       accessorFn: (row) => row.group.nature,
       cell: ({ row }) => {
         const nat = row.original.group.nature;
-        const label = nat.charAt(0) + nat.slice(1).toLowerCase();
         return (
           <Badge variant={natureBadgeVariant(nat)} dot>
-            {label}
+            {humanizeEnum(nat)}
           </Badge>
         );
       },
@@ -238,22 +236,38 @@ export default function CoaPage() {
       id: "flags",
       header: "Classification",
       enableSorting: false,
-      cell: ({ row }) => (
-        <div className="flex items-center gap-1.5">
-          <Button
-            type="button"
-            size="xs"
-            variant={row.original.isBankOrCash ? "default" : "outline"}
-            className="h-6 px-2 text-[10px]"
-            onClick={() => handleToggleBankFlag(row.original)}
-            title="Toggle Bank / Cash ledger classification"
-          >
-            {row.original.isBankOrCash ? "Bank / Cash" : "Standard"}
-          </Button>
-          {row.original.isControlAccount && <Badge variant="secondary">Control</Badge>}
-          {row.original.taxCode && <Badge variant="outline">{row.original.taxCode}</Badge>}
-        </div>
-      ),
+      accessorFn: (row) =>
+        [
+          row.isBankOrCash ? "Bank / Cash" : "Standard",
+          row.isControlAccount ? "Control" : "",
+          row.taxCode ?? "",
+          humanizeEnum(row.taxCode),
+        ]
+          .filter(Boolean)
+          .join(" "),
+      cell: ({ row }) => {
+        const taxLabel = humanizeEnum(row.original.taxCode);
+        return (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              size="xs"
+              variant={row.original.isBankOrCash ? "default" : "outline"}
+              className="h-6 px-2 text-[10px]"
+              onClick={() => handleToggleBankFlag(row.original)}
+              title="Toggle Bank / Cash ledger classification"
+            >
+              {row.original.isBankOrCash ? "Bank / Cash" : "Standard"}
+            </Button>
+            {row.original.isControlAccount && <Badge variant="secondary">Control</Badge>}
+            {taxLabel && (
+              <Badge variant="outline" title={row.original.taxCode ?? undefined}>
+                {taxLabel}
+              </Badge>
+            )}
+          </div>
+        );
+      },
     },
     {
       id: "opening",
@@ -330,7 +344,7 @@ export default function CoaPage() {
                   : "inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               }
             >
-              <span>{nature === "ALL" ? "All Ledgers" : nature.charAt(0) + nature.slice(1).toLowerCase()}</span>
+              <span>{nature === "ALL" ? "All Ledgers" : humanizeEnum(nature)}</span>
               <span
                 className={
                   active
@@ -377,7 +391,12 @@ export default function CoaPage() {
             >
               Cancel
             </Button>
-            <Button type="submit" form="create-ledger-form" size="sm" disabled={submitting}>
+            <Button
+              type="submit"
+              form="create-ledger-form"
+              size="sm"
+              disabled={submitting || loading || !groupId}
+            >
               {submitting ? "Creating..." : "Create Ledger"}
             </Button>
           </>
@@ -416,12 +435,30 @@ export default function CoaPage() {
           </div>
 
           <Field label="Account Group" htmlFor="coa-group" required>
-            <Select id="coa-group" value={groupId} onChange={(e) => setGroupId(e.target.value)}>
-              {groups.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {g.name} ({g.nature})
+            <Select
+              id="coa-group"
+              value={loading ? "" : groupId}
+              disabled={loading}
+              onChange={(e) => setGroupId(e.target.value)}
+            >
+              {loading ? (
+                <option value="" disabled>
+                  Loading groups…
                 </option>
-              ))}
+              ) : (
+                <>
+                  {groups.length === 0 && (
+                    <option value="" disabled>
+                      No account groups available
+                    </option>
+                  )}
+                  {groups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name} ({humanizeEnum(g.nature)})
+                    </option>
+                  ))}
+                </>
+              )}
             </Select>
           </Field>
 

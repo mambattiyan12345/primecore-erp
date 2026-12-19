@@ -7,6 +7,7 @@ import { CheckCircle2, AlertCircle, Plus, Trash2 } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, Input, Select, Badge } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { PageHeader } from "@/components/shared/PageHeader";
 import { useErp } from "@/components/layout/ErpContext";
 import { buildTaxSnapshot } from "@/lib/tax/snapshot";
@@ -62,6 +63,8 @@ function VoucherFormInner() {
 
   const [accounts, setAccounts] = useState<AccountOption[]>([]);
   const [costCentres, setCostCentres] = useState<CostCentreOption[]>([]);
+  const [loadingLedgers, setLoadingLedgers] = useState(true);
+  const [loadingVoucher, setLoadingVoucher] = useState(Boolean(editId));
 
   const [voucherNumber, setVoucherNumber] = useState<string | null>(null);
   const [voucherType, setVoucherType] = useState(urlType ?? "JOURNAL");
@@ -86,30 +89,57 @@ function VoucherFormInner() {
   }, [urlType]);
 
   useEffect(() => {
+    let active = true;
+    setLoadingLedgers(true);
     Promise.all([
-      fetch("/api/accounting/accounts").then((r) => r.json()),
-      fetch("/api/accounting/cost-centres").then((r) => r.json()),
-    ]).then(([accData, ccData]) => {
-      const accs = accData.accounts ?? [];
-      setAccounts(accs);
-      setCostCentres(ccData.costCentres ?? []);
-      if (accs.length >= 2 && !editId) {
-        setLines((prev) =>
-          prev.map((l, idx) => ({
-            ...l,
-            accountId: l.accountId || accs[idx % accs.length].id,
-          }))
-        );
-      }
-    });
+      fetch("/api/accounting/accounts").then((r) => {
+        if (!r.ok) throw new Error("Failed to load ledger accounts");
+        return r.json();
+      }),
+      fetch("/api/accounting/cost-centres").then((r) => (r.ok ? r.json() : { costCentres: [] })),
+    ])
+      .then(([accData, ccData]) => {
+        if (!active) return;
+        const accs = accData.accounts ?? [];
+        setAccounts(accs);
+        setCostCentres(ccData.costCentres ?? []);
+        if (accs.length >= 2 && !editId) {
+          setLines((prev) =>
+            prev.map((l, idx) => ({
+              ...l,
+              accountId: l.accountId || accs[idx % accs.length].id,
+            }))
+          );
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setError("Failed to load ledger accounts. Please refresh and try again.");
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingLedgers(false);
+      });
+
+    return () => {
+      active = false;
+    };
   }, [editId]);
 
   useEffect(() => {
-    if (!editId) return;
+    if (!editId) {
+      setLoadingVoucher(false);
+      return;
+    }
+    let active = true;
+    setLoadingVoucher(true);
     fetch(`/api/accounting/vouchers/${editId}`)
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error("Failed to load voucher");
+        return r.json();
+      })
       .then((d) => {
-        if (!d.voucher) return;
+        if (!active || !d.voucher) return;
         const v = d.voucher;
         setVoucherNumber(v.voucherNumber);
         setVoucherType(v.voucherType);
@@ -137,7 +167,19 @@ function VoucherFormInner() {
             )
           );
         }
+      })
+      .catch(() => {
+        if (active) {
+          setError("Failed to load voucher details. Please refresh and try again.");
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingVoucher(false);
       });
+
+    return () => {
+      active = false;
+    };
   }, [editId]);
 
   const totals = useMemo(() => {
@@ -244,11 +286,20 @@ function VoucherFormInner() {
     }
   }, [editId, postingDate, narration, entryMode, lines, voucherType, currencyCode, exchangeRate, taxPreview, router]);
 
+  const allLinesHaveAccount = useMemo(
+    () => lines.every((l) => Boolean(l.accountId)),
+    [lines]
+  );
+
+  const isHydrating = loadingLedgers || loadingVoucher;
+
+  const canSubmit = totals.balanced && allLinesHaveAccount && !isHydrating && !submitting;
+
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if ((e.ctrlKey && e.key === "Enter") || (e.ctrlKey && e.key.toLowerCase() === "a")) {
         e.preventDefault();
-        if (totals.balanced && !submitting) submitVoucher();
+        if (canSubmit) submitVoucher();
         return;
       }
       if (e.ctrlKey && e.key.toLowerCase() === "l") {
@@ -282,7 +333,7 @@ function VoucherFormInner() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [totals.balanced, submitting, submitVoucher, editId]);
+  }, [canSubmit, submitVoucher, editId]);
 
   function handleFormKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
     if (e.key !== "Enter" || e.ctrlKey || e.shiftKey) return;
@@ -437,6 +488,7 @@ function VoucherFormInner() {
             type="button"
             variant="outline"
             size="sm"
+            disabled={isHydrating}
             onClick={() =>
               setLines((prev) => [
                 ...prev,
@@ -473,7 +525,8 @@ function VoucherFormInner() {
                 </span>
                 <Select
                   aria-label={`Line ${idx + 1} Ledger Account`}
-                  value={line.accountId}
+                  value={isHydrating ? "" : line.accountId}
+                  disabled={isHydrating}
                   onChange={(e) => {
                     const val = e.target.value;
                     setLines((prev) =>
@@ -481,11 +534,22 @@ function VoucherFormInner() {
                     );
                   }}
                 >
-                  {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.code} — {a.name}
+                  {isHydrating ? (
+                    <option value="" disabled>
+                      {loadingLedgers ? "Loading ledgers…" : "Loading voucher…"}
                     </option>
-                  ))}
+                  ) : (
+                    <>
+                      <option value="" disabled>
+                        {accounts.length === 0 ? "No ledgers available" : "Select ledger…"}
+                      </option>
+                      {accounts.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.code} — {a.name}
+                        </option>
+                      ))}
+                    </>
+                  )}
                 </Select>
               </div>
               <div className="space-y-1 md:col-span-2 md:space-y-0">
@@ -495,6 +559,7 @@ function VoucherFormInner() {
                 <Select
                   aria-label={`Line ${idx + 1} Cost Centre`}
                   value={line.costCentreId}
+                  disabled={loadingVoucher}
                   onChange={(e) => {
                     const val = e.target.value;
                     setLines((prev) =>
@@ -650,7 +715,7 @@ function VoucherFormInner() {
         <Button type="button" variant="outline" onClick={() => router.back()}>
           Cancel
         </Button>
-        <Button type="button" disabled={!totals.balanced || submitting} onClick={submitVoucher}>
+        <Button type="button" disabled={!canSubmit} onClick={submitVoucher}>
           {submitting
             ? "Saving..."
             : editId
@@ -666,8 +731,17 @@ export default function NewVoucherPage() {
   return (
     <Suspense
       fallback={
-        <div className="space-y-4 py-4 text-xs text-muted-foreground">
-          Preparing voucher editor...
+        <div className="space-y-5" aria-busy="true">
+          <div className="space-y-2">
+            <Skeleton className="h-7 w-64" />
+            <Skeleton className="h-4 w-96 max-w-full" />
+          </div>
+          <Card>
+            <CardContent className="space-y-3 pt-5">
+              <Skeleton className="h-9 w-full" />
+              <Skeleton className="h-9 w-full" />
+            </CardContent>
+          </Card>
         </div>
       }
     >

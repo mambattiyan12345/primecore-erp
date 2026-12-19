@@ -236,11 +236,11 @@ export default function DashboardPage() {
               </div>
             </Card>
             <Card className="p-3.5">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
                   {isLoss ? "Net Loss" : "Net Profit"}
                 </span>
-                <Badge variant={isLoss ? "destructive" : "success"} dot>
+                <Badge variant={isLoss ? "destructive" : "success"} dot className="shrink-0">
                   {isLoss ? "Loss" : "Profit"}
                 </Badge>
               </div>
@@ -287,10 +287,10 @@ export default function DashboardPage() {
                 <Link
                   key={item.href}
                   href={item.href}
-                  className="flex items-center justify-between rounded-md border border-transparent px-3 py-2 transition-colors hover:border-border hover:bg-accent"
+                  className="flex items-center justify-between gap-2 rounded-md border border-transparent px-3 py-2 transition-colors hover:border-border hover:bg-accent"
                 >
                   <span className="font-medium text-foreground">{item.label}</span>
-                  <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-semibold text-primary dark:text-indigo-300">
+                  <kbd className="shrink-0 whitespace-nowrap rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-semibold text-primary dark:text-indigo-300">
                     {item.key}
                   </kbd>
                 </Link>
@@ -317,10 +317,10 @@ export default function DashboardPage() {
                 <Link
                   key={item.href}
                   href={item.href}
-                  className="flex items-center justify-between rounded-md border border-transparent px-3 py-2 transition-colors hover:border-border hover:bg-accent"
+                  className="flex items-center justify-between gap-2 rounded-md border border-transparent px-3 py-2 transition-colors hover:border-border hover:bg-accent"
                 >
                   <span className="font-medium text-foreground">{item.label}</span>
-                  <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-semibold text-muted-foreground">
+                  <kbd className="shrink-0 whitespace-nowrap rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-semibold text-muted-foreground">
                     {item.key}
                   </kbd>
                 </Link>
@@ -362,11 +362,11 @@ export default function DashboardPage() {
           {/* Total Income */}
           <Card>
             <CardHeader className="pb-2">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
                   Total Income
                 </span>
-                <span className="flex h-7 w-7 items-center justify-center rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
                   <TrendingUp className="h-3.5 w-3.5" />
                 </span>
               </div>
@@ -384,11 +384,11 @@ export default function DashboardPage() {
           {/* Total Expenses */}
           <Card>
             <CardHeader className="pb-2">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
                   Total Expenses
                 </span>
-                <span className="flex h-7 w-7 items-center justify-center rounded-md bg-amber-500/10 text-amber-700 dark:text-amber-400">
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-amber-500/10 text-amber-700 dark:text-amber-400">
                   <Wallet className="h-3.5 w-3.5" />
                 </span>
               </div>
@@ -406,13 +406,13 @@ export default function DashboardPage() {
           {/* Net Profit / Net Loss with Semantic Status + Icon */}
           <Card>
             <CardHeader className="pb-2">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
                   {isLoss ? "Net Loss" : "Net Profit"}
                 </span>
                 <span
                   className={cn(
-                    "flex h-7 w-7 items-center justify-center rounded-md",
+                    "flex h-7 w-7 shrink-0 items-center justify-center rounded-md",
                     isLoss
                       ? "bg-red-500/10 text-red-600 dark:text-red-400"
                       : "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
@@ -436,7 +436,7 @@ export default function DashboardPage() {
                 {formatCurrency(summary?.netProfit ?? "0", organization.baseCurrencyCode)}
               </div>
             </CardHeader>
-            <CardContent className="flex items-center gap-2 pt-0">
+            <CardContent className="flex flex-wrap items-center gap-2 pt-0">
               <Badge variant={isLoss ? "destructive" : "success"} dot>
                 {isLoss ? (
                   <span className="inline-flex items-center gap-0.5">
@@ -458,11 +458,11 @@ export default function DashboardPage() {
           {/* Posted Vouchers & Governance */}
           <Card>
             <CardHeader className="pb-2">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
                   Ledger Activity
                 </span>
-                <span className="flex h-7 w-7 items-center justify-center rounded-md bg-primary/10 text-primary dark:text-indigo-300">
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary dark:text-indigo-300">
                   <ReceiptText className="h-3.5 w-3.5" />
                 </span>
               </div>
@@ -471,13 +471,13 @@ export default function DashboardPage() {
                 <span className="ml-1.5 text-xs font-normal text-muted-foreground">vouchers</span>
               </div>
             </CardHeader>
-            <CardContent className="flex items-center justify-between pt-0">
+            <CardContent className="flex flex-wrap items-center justify-between gap-2 pt-0">
               <Badge variant={pendingApprovals > 0 ? "warning" : "success"} dot>
                 {pendingApprovals > 0 ? `${pendingApprovals} pending approval` : "All approved"}
               </Badge>
               <Link
                 href="/accounting/vouchers"
-                className="text-[11px] font-medium text-primary hover:underline"
+                className="shrink-0 whitespace-nowrap text-[11px] font-medium text-primary hover:underline"
               >
                 Day Book →
               </Link>
@@ -490,14 +490,14 @@ export default function DashboardPage() {
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader className="pb-3">
-            <div className="flex items-center justify-between">
-              <div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
                 <CardTitle>Profit &amp; Loss Performance</CardTitle>
                 <CardDescription>
                   Operating income vs. expenses and resulting period profit/loss
                 </CardDescription>
               </div>
-              <Badge variant="outline" className="font-mono text-[10px]">
+              <Badge variant="outline" className="shrink-0 font-mono text-[10px]">
                 {organization.baseCurrencyCode}
               </Badge>
             </div>
@@ -548,8 +548,8 @@ export default function DashboardPage() {
 
         <Card>
           <CardHeader className="pb-3">
-            <div className="flex items-center justify-between">
-              <div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
                 <CardTitle>Balance Sheet Position</CardTitle>
                 <CardDescription>
                   Total assets compared with liabilities and equity including current profit
@@ -557,9 +557,9 @@ export default function DashboardPage() {
               </div>
               <Link
                 href="/reports/financials"
-                className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs font-medium text-primary hover:underline"
               >
-                <Scale className="h-3.5 w-3.5" />
+                <Scale className="h-3.5 w-3.5 shrink-0" />
                 Drill down
               </Link>
             </div>
