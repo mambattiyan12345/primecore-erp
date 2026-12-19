@@ -118,7 +118,9 @@ primitives.
 - **Accessible Dialogs & Drawers**: Use `SlideOver` (`@/components/ui/slide-over`) with
   `role="dialog"`, `aria-modal="true"`, backdrop click-to-close, and layered `Escape`
   dismissal (topmost modal consumes `Escape` via capture-phase `preventDefault()` so
-  nested drawers retain unsaved form state).
+  nested drawers retain unsaved form state). Every centered modal MUST use
+  `flex max-h-[85vh] flex-col overflow-hidden` with a `shrink-0` header and a
+  `min-h-0 flex-1 overflow-y-auto` scrollable body so long lists never clip off-screen.
 - **Tailwind v3.4 Class Discipline**: This repository uses Tailwind CSS v3.4. Never use
   Tailwind v4-only utilities (`shadow-xs`, non-standard `/12` opacity) or typos (`py-0.2`);
   stick to valid v3 utilities (`shadow-sm`, `/10`, `/15`, `/20`, `py-0.5`).

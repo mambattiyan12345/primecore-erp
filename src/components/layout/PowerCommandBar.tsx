@@ -713,10 +713,10 @@ export function PowerCommandBar() {
           aria-label="Go To Command Palette"
         >
           <div
-            className="w-full max-w-3xl overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
+            className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-border px-4 py-3">
+            <div className="flex shrink-0 items-center justify-between border-b border-border px-4 py-3">
               <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
                 <Search className="h-3.5 w-3.5 text-primary" />
                 <span>Go To — Reports &amp; Modules</span>
@@ -949,10 +949,10 @@ export function PowerCommandBar() {
           aria-label="Global Find"
         >
           <div
-            className="w-full max-w-2xl overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
+            className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-border px-4 py-3">
+            <div className="flex shrink-0 items-center justify-between border-b border-border px-4 py-3">
               <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
                 <Search className="h-3.5 w-3.5 text-primary" />
                 <span>Find in Masters &amp; Transactions</span>
@@ -1032,10 +1032,10 @@ export function PowerCommandBar() {
           aria-label="Select or Create Company"
         >
           <div
-            className="w-full max-w-lg overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
+            className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+            <div className="flex shrink-0 items-center justify-between border-b border-border px-5 py-3.5">
               <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
                 <span>Switch or Create Company</span>
                 <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
@@ -1053,12 +1053,12 @@ export function PowerCommandBar() {
                 <X className="h-4 w-4" />
               </Button>
             </div>
-            <div className="space-y-5 p-5">
+            <div className="erp-scroll min-h-0 flex-1 space-y-5 overflow-y-auto p-5">
               <div className="space-y-2">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  Your Companies
+                <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  <span>Your Companies ({companies.length})</span>
                 </div>
-                <div className="space-y-1.5">
+                <div className="erp-scroll max-h-60 space-y-1.5 overflow-y-auto pr-1">
                   {companies.map((c) => {
                     const regimeLabel =
                       TAX_REGIMES[c.activeTaxRegime as SupportedTaxRegime]?.shortLabel ??
@@ -1154,10 +1154,10 @@ export function PowerCommandBar() {
           aria-label="Inline Master Creation"
         >
           <div
-            className="w-full max-w-md overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
+            className="flex max-h-[85vh] w-full max-w-md flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+            <div className="flex shrink-0 items-center justify-between border-b border-border px-5 py-3.5">
               <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
                 <span>Inline Master Creation</span>
                 <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
@@ -1175,7 +1175,7 @@ export function PowerCommandBar() {
                 <X className="h-4 w-4" />
               </Button>
             </div>
-            <form onSubmit={handleInlineMasterCreate} className="space-y-3.5 p-5">
+            <form onSubmit={handleInlineMasterCreate} className="erp-scroll min-h-0 flex-1 space-y-3.5 overflow-y-auto p-5">
               <Field label="Master Type" htmlFor="altc-kind">
                 <Select
                   id="altc-kind"
@@ -1305,10 +1305,10 @@ export function PowerCommandBar() {
           aria-label="Keyboard Shortcuts Help"
         >
           <div
-            className="w-full max-w-lg overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
+            className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+            <div className="flex shrink-0 items-center justify-between border-b border-border px-5 py-3.5">
               <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
                 <HelpCircle className="h-4 w-4 text-primary" />
                 <span>Keyboard Shortcuts</span>
@@ -1324,7 +1324,7 @@ export function PowerCommandBar() {
                 <X className="h-4 w-4" />
               </Button>
             </div>
-            <div className="grid grid-cols-1 gap-2 p-5 text-xs sm:grid-cols-2">
+            <div className="erp-scroll grid min-h-0 flex-1 grid-cols-1 gap-2 overflow-y-auto p-5 text-xs sm:grid-cols-2">
               {[
                 ["Alt+G / ⌘K", "Go To Reports & Modules"],
                 ["Alt+F", "Find Masters & Transactions"],

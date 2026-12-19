@@ -403,10 +403,10 @@ export default function VouchersPage() {
           aria-label="MCA Edit Log"
         >
           <div
-            className="w-full max-w-xl overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
+            className="flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+            <div className="flex shrink-0 items-center justify-between border-b border-border px-5 py-3.5">
               <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
                 <span>MCA Audit Trail — {editLogModal.voucherNumber}</span>
                 <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
@@ -424,7 +424,7 @@ export default function VouchersPage() {
                 <X className="h-4 w-4" />
               </Button>
             </div>
-            <div className="erp-scroll max-h-96 space-y-2.5 overflow-y-auto p-5 text-xs">
+            <div className="erp-scroll min-h-0 flex-1 space-y-2.5 overflow-y-auto p-5 text-xs">
               {editLogModal.logs.length === 0 && (
                 <p className="py-6 text-center text-muted-foreground">
                   No edit history recorded yet.
