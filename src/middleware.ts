@@ -23,6 +23,11 @@ export async function middleware(request: NextRequest) {
     return NextResponse.next();
   }
 
+  // Track B MCP endpoint supports scoped Bearer ApiToken authentication handled inside /api/mcp
+  if (pathname === "/api/mcp" && request.headers.get("authorization")?.startsWith("Bearer ")) {
+    return NextResponse.next();
+  }
+
   const token = request.cookies.get(env.SESSION_COOKIE_NAME)?.value;
   if (!token) {
     if (pathname.startsWith("/api/")) {

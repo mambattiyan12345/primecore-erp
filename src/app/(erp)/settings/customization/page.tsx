@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Select, Badge } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { ApiTokensPanel } from "@/components/bot/ApiTokensPanel";
 
 export default function CustomizationPage() {
   const [customFields, setCustomFields] = useState<Array<{ id: string; moduleName: string; fieldKey: string; label: string; fieldType: string }>>([]);
@@ -254,6 +255,8 @@ export default function CustomizationPage() {
           </CardContent>
         </Card>
       </div>
+
+      <ApiTokensPanel />
     </div>
   );
 }

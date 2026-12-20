@@ -449,6 +449,10 @@ model Organization {
   anomalyAlerts       AnomalyAlert[]
   cashflowForecasts   CashflowForecast[]
   backupJobs          BackupJob[]
+  botSessions         BotSession[]
+  botMessages         BotMessage[]
+  botPendingActions   BotPendingAction[]
+  apiTokens           ApiToken[]
 }
 
 model FiscalYear {
@@ -510,6 +514,9 @@ model User {
   editLogs         EditLog[]
   expenseClaims    ExpenseClaim[]
   posShifts        PosShift[]
+  botSessions      BotSession[]
+  botPendingActions BotPendingAction[]
+  apiTokens        ApiToken[]
 
   @@index([organizationId])
 }
@@ -3372,4 +3379,114 @@ model JourneyPlan {
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   route        SalesRoute   @relation(fields: [routeId], references: [id], onDelete: Cascade)
+}
+
+// ============================================================================
+// PRIMEBOT AI AGENT PERSISTENCE & SCOPED MCP API TOKENS
+// ============================================================================
+
+enum BotEngineMode {
+  DETERMINISTIC
+  GEMINI_BYOK
+}
+
+enum BotMessageRole {
+  USER
+  ASSISTANT
+  TOOL
+  SYSTEM
+}
+
+enum BotPendingActionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+  FAILED
+}
+
+model BotSession {
+  id             String        @id @default(cuid())
+  organizationId String
+  userId         String
+  title          String        @default("New PrimeBot Session")
+  mode           BotEngineMode @default(DETERMINISTIC)
+  contextRoute   String?
+  summaryText    String?       @db.Text
+  totalTokens    Int           @default(0)
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user           User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages       BotMessage[]
+  pendingActions BotPendingAction[]
+
+  @@index([organizationId, userId, updatedAt])
+}
+
+model BotMessage {
+  id              String         @id @default(cuid())
+  sessionId       String
+  organizationId  String
+  role            BotMessageRole
+  content         String         @db.Text
+  attachmentsJson Json?
+  toolCallsJson   Json?
+  blocksJson      Json?
+  tokenUsageJson  Json?
+  createdAt       DateTime       @default(now())
+
+  session      BotSession   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt])
+  @@index([organizationId])
+}
+
+model BotPendingAction {
+  id                String                 @id @default(cuid())
+  sessionId         String?
+  organizationId    String
+  userId            String
+  toolName          String
+  domain            String
+  actionSummary     String
+  targetCompanyId   String
+  companyMatchJson  Json?
+  argsJson          Json
+  dryRunPreviewJson Json
+  status            BotPendingActionStatus @default(PENDING)
+  resultJson        Json?
+  errorMessage      String?
+  expiresAt         DateTime
+  decidedAt         DateTime?
+  createdAt         DateTime               @default(now())
+
+  session      BotSession?  @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, userId, status])
+  @@index([sessionId])
+}
+
+model ApiToken {
+  id             String    @id @default(cuid())
+  organizationId String
+  userId         String
+  name           String
+  tokenPrefix    String
+  tokenHash      String    @unique
+  scopesJson     Json
+  lastUsedAt     DateTime?
+  expiresAt      DateTime?
+  revokedAt      DateTime?
+  createdAt      DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, revokedAt])
+  @@index([userId])
 }

@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import { useErp } from "@/components/layout/ErpContext";
 import { ModernSidebar, TopBar, isNavItemActive } from "@/components/layout/TopBar";
 import { PowerCommandBar } from "@/components/layout/PowerCommandBar";
+import { PrimeBotDrawer } from "@/components/bot/PrimeBotDrawer";
 import { GATEWAY_SECTIONS } from "@/lib/erp/report-catalog";
 import { cn } from "@/lib/utils";
 
@@ -83,6 +84,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </aside>
         )}
       </div>
+
+      {/* Persistent Slide-Over PrimeBot AI Copilot Drawer (Alt+A) */}
+      <PrimeBotDrawer />
 
       {/* Modals + Unobtrusive Bottom Keyboard Status Bar in Power Mode */}
       <PowerCommandBar />

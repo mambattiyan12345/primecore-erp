@@ -127,6 +127,8 @@ export function PowerCommandBar() {
     setCalcOpen,
     companyModalOpen,
     setCompanyModalOpen,
+    botDrawerOpen,
+    setBotDrawerOpen,
   } = useErp();
 
   const [query, setQuery] = useState("");
@@ -205,6 +207,11 @@ export function PowerCommandBar() {
         e.preventDefault();
         setGoToOpen(false);
         setFindOpen((prev) => !prev);
+        return;
+      }
+      if (e.altKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        setBotDrawerOpen((prev) => !prev);
         return;
       }
       if (e.altKey && e.key.toLowerCase() === "c") {
@@ -335,6 +342,12 @@ export function PowerCommandBar() {
           setCalcOpen(false);
           return;
         }
+        if (botDrawerOpen) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          setBotDrawerOpen(false);
+          return;
+        }
         return;
       }
 
@@ -366,12 +379,14 @@ export function PowerCommandBar() {
     helpOpen,
     calcOpen,
     companyModalOpen,
+    botDrawerOpen,
     setGoToOpen,
     setFindOpen,
     setAltCOpen,
     setHelpOpen,
     setCalcOpen,
     setCompanyModalOpen,
+    setBotDrawerOpen,
     router,
     handleShare,
   ]);
@@ -1327,6 +1342,7 @@ export function PowerCommandBar() {
             <div className="erp-scroll grid min-h-0 flex-1 grid-cols-1 gap-2 overflow-y-auto p-5 text-xs sm:grid-cols-2">
               {[
                 ["Alt+G / ⌘K", "Go To Reports & Modules"],
+                ["Alt+A", "PrimeBot AI Copilot Drawer"],
                 ["Alt+F", "Find Masters & Transactions"],
                 ["Alt+C", "Inline Create Master"],
                 ["F3 / Alt+F3", "Switch / Create Company"],

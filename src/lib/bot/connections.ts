@@ -1,0 +1,897 @@
+import { z } from "zod";
+import { env } from "@/lib/env";
+import { buildGeminiFunctionDeclarations } from "@/lib/bot/tool-registry";
+import type { BotAttachment, BotExecutionContext, GenerativeBlock } from "@/lib/bot/types";
+
+export interface PlannedToolCall {
+  toolName: string;
+  args: Record<string, unknown>;
+}
+
+export interface ConnectionPlan {
+  mode: "DETERMINISTIC" | "GEMINI_BYOK";
+  replyText?: string;
+  toolCalls: PlannedToolCall[];
+  followUpBlocks?: GenerativeBlock[];
+  estimatedInputTokens: number;
+  estimatedOutputTokens: number;
+  fallbackReason?: string;
+}
+
+export interface ConnectionStrategy {
+  readonly mode: "DETERMINISTIC" | "GEMINI_BYOK";
+  planTurn(params: {
+    prompt: string;
+    history: Array<{ role: "USER" | "ASSISTANT" | "TOOL"; content: string }>;
+    summaryText?: string | null;
+    ctx: BotExecutionContext;
+    attachments?: BotAttachment[];
+    structuredToolSubmission?: { toolName: string; args: Record<string, unknown> };
+  }): Promise<ConnectionPlan>;
+  synthesizeAfterTools?(params: {
+    prompt: string;
+    toolSummaries: Array<{ toolName: string; summary: string }>;
+    ctx: BotExecutionContext;
+  }): Promise<{ text: string; inputTokens: number; outputTokens: number }>;
+}
+
+function estimateTokens(text: string): number {
+  return Math.max(1, Math.ceil(text.length / 4));
+}
+
+function extractAmount(text: string): number | null {
+  const m = text.match(/(?:₹|\$|£|€|INR|USD|GBP|EUR|for|amount|of)\s*([\d,]+(?:\.\d{1,2})?)/i);
+  if (m) {
+    const val = Number(m[1].replace(/,/g, ""));
+    if (Number.isFinite(val) && val > 0) return val;
+  }
+  const plain = text.match(/\b(\d{2,9}(?:\.\d{1,2})?)\b/);
+  if (plain) {
+    const val = Number(plain[1]);
+    if (Number.isFinite(val) && val > 0) return val;
+  }
+  return null;
+}
+
+function extractQuotedOrAfter(text: string, regex: RegExp): string | null {
+  const m = text.match(regex);
+  return m?.[1]?.trim() || null;
+}
+
+/**
+ * 100% Free Zero-Key Deterministic Connection Strategy.
+ * Intelligently routes prompts & attachments across all 14 ERP domains, extracts slots,
+ * triggers structured follow-up forms when required fields are missing, and runs CFO analytics.
+ */
+export class DeterministicToolConnection implements ConnectionStrategy {
+  readonly mode = "DETERMINISTIC" as const;
+
+  async planTurn(params: {
+    prompt: string;
+    history: Array<{ role: "USER" | "ASSISTANT" | "TOOL"; content: string }>;
+    summaryText?: string | null;
+    ctx: BotExecutionContext;
+    attachments?: BotAttachment[];
+    structuredToolSubmission?: { toolName: string; args: Record<string, unknown> };
+  }): Promise<ConnectionPlan> {
+    const { prompt, ctx, attachments, structuredToolSubmission } = params;
+    const inputTokens = estimateTokens(prompt);
+
+    // 0) Direct structured form submission from inline Follow-Up Form card
+    if (structuredToolSubmission) {
+      return {
+        mode: "DETERMINISTIC",
+        toolCalls: [
+          {
+            toolName: structuredToolSubmission.toolName,
+            args: structuredToolSubmission.args,
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 40,
+      };
+    }
+
+    const q = prompt.trim();
+    const lower = q.toLowerCase();
+
+    // 1) File / document attachment uploaded -> parse immediately & verify company
+    if (attachments && attachments.length > 0) {
+      return {
+        mode: "DETERMINISTIC",
+        toolCalls: [{ toolName: "parse_uploaded_document", args: { raw_text: q } }],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 80,
+      };
+    }
+
+    // 2) Pasted CSV / Tally XML / Invoice text block
+    if (
+      q.includes("<TALLYMESSAGE") ||
+      q.includes("<ENVELOPE") ||
+      (q.includes(",") && q.split(/\r?\n/).length >= 3 && /name|code|date|amount|debit|credit/i.test(q.split(/\r?\n/)[0]))
+    ) {
+      return {
+        mode: "DETERMINISTIC",
+        toolCalls: [{ toolName: "parse_uploaded_document", args: { raw_text: q } }],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 80,
+      };
+    }
+
+    // 3) CFO Executive Brief / Company Health / Advisory / Guidance / Analytics
+    if (
+      /\b(cfo|health\s*score|executive\s*brief|analytics\s*report|guide\s*me|guidance|advis|company\s*health|how\s+is\s+(my|our|the)\s+company|business\s*health|financial\s*overview|insights?)\b/i.test(
+        lower
+      )
+    ) {
+      return {
+        mode: "DETERMINISTIC",
+        toolCalls: [{ toolName: "get_cfo_executive_brief", args: {} }],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 120,
+      };
+    }
+
+    // 4) Switch or list/create companies
+    if (/\b(list|show|all|my)\b.*\b(compan|org|workspace)/i.test(lower)) {
+      return {
+        mode: "DETERMINISTIC",
+        toolCalls: [{ toolName: "list_companies", args: {} }],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 60,
+      };
+    }
+    if (/\bswitch\b.*\b(company|org|to)\b/i.test(lower)) {
+      const target = extractQuotedOrAfter(q, /(?:switch\s+(?:company\s+)?to)\s+["']?([^"'\n]+)["']?/i);
+      if (target) {
+        return {
+          mode: "DETERMINISTIC",
+          toolCalls: [{ toolName: "switch_company", args: { target_organization_id: target } }],
+          estimatedInputTokens: inputTokens,
+          estimatedOutputTokens: 60,
+        };
+      }
+      return {
+        mode: "DETERMINISTIC",
+        toolCalls: [{ toolName: "list_companies", args: {} }],
+        followUpBlocks: [
+          {
+            type: "follow_up_form",
+            formId: `switch_company_${Date.now()}`,
+            title: "Switch Active Company",
+            description: "Select which company workspace you want to switch to (staged for confirmation).",
+            toolName: "switch_company",
+            fields: [
+              {
+                name: "target_organization_id",
+                label: "Target Company",
+                type: "select",
+                required: true,
+                options: ctx.companies.map((c) => ({
+                  value: c.organizationId,
+                  label: `${c.name} (${c.baseCurrencyCode} • ${c.activeTaxRegime})`,
+                })),
+              },
+            ],
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 80,
+      };
+    }
+    if (/\bcreate\b.*\b(new\s+)?company\b/i.test(lower)) {
+      const name = extractQuotedOrAfter(q, /company\s+(?:named|called)?\s*["']?([A-Za-z0-9 &.,'-]{2,60})["']?/i);
+      if (name && !/^(new|a|the)$/i.test(name)) {
+        return {
+          mode: "DETERMINISTIC",
+          toolCalls: [{ toolName: "create_company", args: { name } }],
+          estimatedInputTokens: inputTokens,
+          estimatedOutputTokens: 60,
+        };
+      }
+      return {
+        mode: "DETERMINISTIC",
+        replyText: "Provide the new company details below to preview and stage company creation:",
+        toolCalls: [],
+        followUpBlocks: [
+          {
+            type: "follow_up_form",
+            formId: `create_company_${Date.now()}`,
+            title: "Create New Company Workspace",
+            description: "Auto-seeds Fiscal Year, 12 Accounting Periods, and 28-group Chart of Accounts.",
+            toolName: "create_company",
+            fields: [
+              { name: "name", label: "Company Name", type: "text", required: true, placeholder: "Acme Global Technologies Pvt Ltd" },
+              {
+                name: "base_currency_code",
+                label: "Base Currency",
+                type: "select",
+                required: true,
+                defaultValue: "INR",
+                options: [
+                  { value: "INR", label: "INR (₹)" },
+                  { value: "USD", label: "USD ($)" },
+                  { value: "GBP", label: "GBP (£)" },
+                  { value: "EUR", label: "EUR (€)" },
+                ],
+              },
+              {
+                name: "tax_regime",
+                label: "Tax Regime",
+                type: "select",
+                required: true,
+                defaultValue: "INDIA_GST",
+                options: [
+                  { value: "INDIA_GST", label: "India GST" },
+                  { value: "US_SALES_TAX", label: "US Sales Tax" },
+                  { value: "UK_EU_VAT", label: "UK / EU VAT" },
+                  { value: "GLOBAL_CUSTOM", label: "Global Custom" },
+                ],
+              },
+              { name: "gstin", label: "Tax ID / GSTIN (Optional)", type: "text", placeholder: "27ABCDE1234F1Z5" },
+            ],
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 80,
+      };
+    }
+
+    // 5) Financial Statements (P&L, Balance Sheet, Trial Balance, Cash Flow, Ratios)
+    if (
+      /\b(p&l|profit\s*(and|&)\s*loss|balance\s*sheet|trial\s*balance|financial\s*statement|cash\s*flow|schedule\s*iii|ratio\s*analysis|dso|dpo|runway)\b/i.test(
+        lower
+      )
+    ) {
+      return {
+        mode: "DETERMINISTIC",
+        toolCalls: [{ toolName: "get_financial_statements", args: {} }],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 90,
+      };
+    }
+
+    // 6) Specific ERP Suite Reports (27 reports)
+    const reportMap: Array<[RegExp, string]> = [
+      [/\bbills?\s*receivable|ar\s*outstanding/i, "bills-receivable"],
+      [/\bbills?\s*payable|ap\s*outstanding/i, "bills-payable"],
+      [/\bcash[\s\/]*bank\s*book/i, "cash-bank-book"],
+      [/\bfunds?\s*flow/i, "funds-flow"],
+      [/\bstock\s*summary/i, "stock-summary"],
+      [/\bstock\s*age?ing/i, "stock-ageing"],
+      [/\babc\s*(analysis|pareto|classification)/i, "inventory-abc"],
+      [/\bstock\s*movement/i, "stock-movement"],
+      [/\bsales\s*dashboard/i, "sales-dashboard"],
+      [/\bpurchase\s*dashboard/i, "purchase-dashboard"],
+      [/\bexception\s*report|negative\s*stock/i, "exception-reports"],
+      [/\baudit\s*tool|holiday\s*voucher|repeated/i, "audit-tools"],
+      [/\bsaas\s*metric|mrr|arr\b/i, "saas-metrics"],
+      [/\bmaster.*statistic|voucher.*statistic|\bstatistics\b/i, "statistics"],
+      [/\bforex\s*exposure/i, "forex-exposure"],
+      [/\bverification\s*report/i, "verification-reports"],
+    ];
+    for (const [re, reportKey] of reportMap) {
+      if (re.test(lower)) {
+        return {
+          mode: "DETERMINISTIC",
+          toolCalls: [{ toolName: "run_erp_report", args: { report_key: reportKey } }],
+          estimatedInputTokens: inputTokens,
+          estimatedOutputTokens: 80,
+        };
+      }
+    }
+
+    // 7) Anomalies & Control Scan
+    if (/\b(run|scan|refresh)\b.*\banomal/i.test(lower)) {
+      return {
+        mode: "DETERMINISTIC",
+        toolCalls: [{ toolName: "scan_anomalies", args: {} }],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 60,
+      };
+    }
+
+    // 8) Post Voucher (Write -> stages Dry-Run preview or renders inline follow-up form)
+    if (/\b(post|create|record|enter)\b.*\b(voucher|journal|payment\s*voucher|receipt\s*voucher|contra)\b/i.test(lower)) {
+      const amount = extractAmount(q);
+      const dr = extractQuotedOrAfter(q, /\b(?:dr|debit)\s+([A-Za-z0-9 &_-]{2,40}?)(?=\s+(?:cr|credit|for|₹|\$|£|€|\d)|$)/i);
+      const cr = extractQuotedOrAfter(q, /\b(?:cr|credit)\s+([A-Za-z0-9 &_-]{2,40}?)(?=\s+(?:for|narration|memo|₹|\$|£|€|\d)|$)/i);
+      const vType = /contra/i.test(lower)
+        ? "CONTRA"
+        : /payment/i.test(lower)
+          ? "PAYMENT"
+          : /receipt/i.test(lower)
+            ? "RECEIPT"
+            : "JOURNAL";
+
+      if (amount && dr && cr) {
+        return {
+          mode: "DETERMINISTIC",
+          toolCalls: [
+            {
+              toolName: "post_voucher",
+              args: {
+                voucher_type: vType,
+                debit_account: dr,
+                credit_account: cr,
+                amount,
+                narration: q.slice(0, 140),
+              },
+            },
+          ],
+          estimatedInputTokens: inputTokens,
+          estimatedOutputTokens: 70,
+        };
+      }
+
+      return {
+        mode: "DETERMINISTIC",
+        replyText: "Complete the balanced double-entry voucher details below. PrimeBot will run a live Dr/Cr & period-lock preview before posting:",
+        toolCalls: [],
+        followUpBlocks: [
+          {
+            type: "follow_up_form",
+            formId: `post_voucher_${Date.now()}`,
+            title: "Stage Double-Entry Voucher",
+            description: `Target company: ${ctx.organization.name} (${ctx.organization.baseCurrencyCode})`,
+            toolName: "post_voucher",
+            fields: [
+              {
+                name: "voucher_type",
+                label: "Voucher Type",
+                type: "select",
+                required: true,
+                defaultValue: vType,
+                options: [
+                  { value: "JOURNAL", label: "Journal (JV)" },
+                  { value: "PAYMENT", label: "Payment (PV)" },
+                  { value: "RECEIPT", label: "Receipt (RV)" },
+                  { value: "CONTRA", label: "Contra (CV)" },
+                  { value: "DEBIT_NOTE", label: "Debit Note" },
+                  { value: "CREDIT_NOTE", label: "Credit Note" },
+                ],
+              },
+              { name: "debit_account", label: "Debit Ledger (Name or Code)", type: "text", required: true, defaultValue: dr ?? "", placeholder: "e.g. Office Expenses or Cash" },
+              { name: "credit_account", label: "Credit Ledger (Name or Code)", type: "text", required: true, defaultValue: cr ?? "", placeholder: "e.g. Bank Account" },
+              { name: "amount", label: `Amount (${ctx.organization.baseCurrencyCode})`, type: "number", required: true, defaultValue: amount ? String(amount) : "" },
+              { name: "posting_date", label: "Posting Date", type: "date", defaultValue: new Date().toISOString().slice(0, 10) },
+              { name: "narration", label: "Narration / Memo", type: "text", placeholder: "Monthly rent / settlement" },
+            ],
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 80,
+      };
+    }
+
+    // 9) Create Sales Invoice
+    if (/\b(create|post|raise|generate|issue)\b.*\b(sales\s*)?invoice\b/i.test(lower)) {
+      const customer = extractQuotedOrAfter(q, /(?:for|to)\s+["']?([A-Za-z0-9 &.,'-]{2,50}?)["']?(?=\s+(?:for|amount|of|₹|\$|£|€|\d)|$)/i);
+      const amount = extractAmount(q);
+      if (customer && amount) {
+        return {
+          mode: "DETERMINISTIC",
+          toolCalls: [
+            {
+              toolName: "create_sales_invoice",
+              args: {
+                customer,
+                description: "Services / Goods",
+                quantity: 1,
+                unit_price: amount,
+                tax_rate_pct: ctx.organization.activeTaxRegime === "INDIA_GST" ? 18 : 0,
+              },
+            },
+          ],
+          estimatedInputTokens: inputTokens,
+          estimatedOutputTokens: 70,
+        };
+      }
+      return {
+        mode: "DETERMINISTIC",
+        replyText: "Fill in the sales invoice details below to preview the exact tax split and AR/Revenue Dr/Cr posting:",
+        toolCalls: [],
+        followUpBlocks: [
+          {
+            type: "follow_up_form",
+            formId: `create_invoice_${Date.now()}`,
+            title: "Create Sales Invoice",
+            description: `Posts to ${ctx.organization.name} (${ctx.organization.baseCurrencyCode} • ${ctx.organization.activeTaxRegime})`,
+            toolName: "create_sales_invoice",
+            fields: [
+              { name: "customer", label: "Customer (Name or Code)", type: "text", required: true, defaultValue: customer ?? "", placeholder: "e.g. Acme Corp" },
+              { name: "description", label: "Line Description", type: "text", required: true, defaultValue: "Consulting & Software Services" },
+              { name: "quantity", label: "Quantity", type: "number", required: true, defaultValue: "1" },
+              { name: "unit_price", label: `Unit Price (${ctx.organization.baseCurrencyCode})`, type: "number", required: true, defaultValue: amount ? String(amount) : "" },
+              { name: "tax_rate_pct", label: "Tax Rate (%)", type: "number", defaultValue: ctx.organization.activeTaxRegime === "INDIA_GST" ? "18" : "0" },
+            ],
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 80,
+      };
+    }
+
+    // 10) Create Vendor Bill
+    if (/\b(create|post|record|enter)\b.*\b(vendor\s*)?bill\b/i.test(lower)) {
+      const vendor = extractQuotedOrAfter(q, /(?:from|for)\s+["']?([A-Za-z0-9 &.,'-]{2,50}?)["']?(?=\s+(?:for|amount|of|₹|\$|£|€|\d)|$)/i);
+      const amount = extractAmount(q);
+      if (vendor && amount) {
+        return {
+          mode: "DETERMINISTIC",
+          toolCalls: [
+            {
+              toolName: "create_vendor_bill",
+              args: {
+                vendor,
+                description: "Vendor Supplies / Services",
+                quantity: 1,
+                unit_price: amount,
+                tax_rate_pct: ctx.organization.activeTaxRegime === "INDIA_GST" ? 18 : 0,
+              },
+            },
+          ],
+          estimatedInputTokens: inputTokens,
+          estimatedOutputTokens: 70,
+        };
+      }
+      return {
+        mode: "DETERMINISTIC",
+        replyText: "Provide the vendor bill details below for dry-run Expense / Input Tax / AP verification:",
+        toolCalls: [],
+        followUpBlocks: [
+          {
+            type: "follow_up_form",
+            formId: `create_bill_${Date.now()}`,
+            title: "Record Vendor Bill",
+            description: `Target company: ${ctx.organization.name} (${ctx.organization.baseCurrencyCode})`,
+            toolName: "create_vendor_bill",
+            fields: [
+              { name: "vendor", label: "Vendor (Name or Code)", type: "text", required: true, defaultValue: vendor ?? "" },
+              { name: "description", label: "Expense / Item Description", type: "text", required: true, defaultValue: "Operating Supplies" },
+              { name: "unit_price", label: `Amount (${ctx.organization.baseCurrencyCode})`, type: "number", required: true, defaultValue: amount ? String(amount) : "" },
+              { name: "tax_rate_pct", label: "Tax Rate (%)", type: "number", defaultValue: ctx.organization.activeTaxRegime === "INDIA_GST" ? "18" : "0" },
+              { name: "vendor_invoice_ref", label: "Vendor Invoice Ref #", type: "text", placeholder: "INV-2026-009" },
+            ],
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 80,
+      };
+    }
+
+    // 11) Create Customer or Vendor Party
+    if (/\b(create|add|new)\b.*\b(customer|vendor|party|supplier|client)\b/i.test(lower)) {
+      const partyType = /\b(vendor|supplier)\b/i.test(lower) ? "VENDOR" : "CUSTOMER";
+      return {
+        mode: "DETERMINISTIC",
+        replyText: `Enter the ${partyType.toLowerCase()} master details below to preview and stage creation:`,
+        toolCalls: [],
+        followUpBlocks: [
+          {
+            type: "follow_up_form",
+            formId: `create_party_${Date.now()}`,
+            title: `Create ${partyType === "VENDOR" ? "Vendor" : "Customer"} Master`,
+            description: `Added to ${ctx.organization.name}`,
+            toolName: "create_party",
+            fields: [
+              { name: "code", label: "Code", type: "text", required: true, defaultValue: `${partyType === "VENDOR" ? "VEND" : "CUST"}-${Math.floor(100 + Math.random() * 899)}` },
+              { name: "name", label: "Party Name", type: "text", required: true, placeholder: "Horizon Logistics Pvt Ltd" },
+              {
+                name: "party_type",
+                label: "Type",
+                type: "select",
+                required: true,
+                defaultValue: partyType,
+                options: [
+                  { value: "CUSTOMER", label: "Customer" },
+                  { value: "VENDOR", label: "Vendor" },
+                  { value: "BOTH", label: "Both" },
+                ],
+              },
+              { name: "tax_id", label: "GSTIN / EIN / VAT (Optional)", type: "text" },
+              { name: "email", label: "Email (Optional)", type: "text" },
+            ],
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 80,
+      };
+    }
+
+    // 12) Run Payroll
+    if (/\b(run|process|execute)\b.*\bpayroll\b/i.test(lower)) {
+      const monthMatch = q.match(/\b(20\d{2}-\d{2})\b/);
+      const periodMonth = monthMatch?.[1] ?? new Date().toISOString().slice(0, 7);
+      return {
+        mode: "DETERMINISTIC",
+        toolCalls: [{ toolName: "run_payroll_cycle", args: { period_month: periodMonth } }],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 70,
+      };
+    }
+
+    // 13) Backup Snapshot
+    if (/\b(create|take|generate)\b.*\bbackup\b/i.test(lower)) {
+      return {
+        mode: "DETERMINISTIC",
+        toolCalls: [{ toolName: "create_backup_snapshot", args: {} }],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 60,
+      };
+    }
+
+    // 14) Domain Read Queries across all 14 ERP domains
+    if (/\b(chart of accounts|\bcoa\b|ledgers?)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "get_chart_of_accounts", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(day\s*book|vouchers?)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_vouchers", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\bcost\s*cent(re|er)/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_cost_centres", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\bbudget/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_budgets", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\bfixed\s*asset|depreciation/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_fixed_assets", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\bbank|reconcil|brs\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "get_bank_reconciliation_status", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\bcheque|check\s*register/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_cheques", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\boverdue\b.*\b(invoice|receivable|ar\b|customer)/i.test(lower) || /\b(receivable|ar\b)\b.*\boverdue/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_sales_documents", args: { doc_kind: "INVOICES", overdue_only: true } }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(sales\s*quote|quotes?)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_sales_documents", args: { doc_kind: "QUOTES" } }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(sales\s*order)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_sales_documents", args: { doc_kind: "ORDERS" } }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(sales|invoice|receivable)/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_sales_documents", args: { doc_kind: "INVOICES" } }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(subscription|deferred\s*rev)/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_subscriptions", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\bpos\b|retail\s*register/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "get_pos_summary", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\broute|field\s*sales/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_sales_routes", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(customer|vendor|supplier|part(y|ies))\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_parties", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\bpurchase\s*order|\bpos?\b/i.test(lower) && /\bpurchase/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_purchase_documents", args: { doc_kind: "POS" } }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(bill|payable|3-way|three-way|purchase)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_purchase_documents", args: { doc_kind: "BILLS" } }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(expense|spend|corporate\s*card|travel)/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_expense_claims", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\blow\s*stock|reorder/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_items_and_stock", args: { low_stock_only: true } }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(item|sku|inventory|stock|valuation)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_items_and_stock", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(godown|warehouse|bin)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_godowns", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(wms|putaway|picklist|shipment|quality|qc)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_wms_operations", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(bom|mrp|manufactur|production|job\s*work|work\s*center)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_manufacturing_overview", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(project|timesheet)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_projects_and_timesheets", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(payroll|payslip|salary\s*run)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_payroll_runs", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(employee|people|staff|headcount|contractor)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_people", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(donation|donor|fund|contribution|10bd)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_contributions_summary", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(gstr|gst|tds|vat|1099|e-?invoice|e-?way|compliance|tax\s*filing)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "get_compliance_overview", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(approval)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_approvals", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(lock|period\s*close)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_record_locks", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(edit\s*log|audit\s*trail|mca)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "query_edit_logs", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(fiscal\s*year|accounting\s*period)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_fiscal_years", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(user|rbac|role)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_users_and_roles", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(backup|restore)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_backups", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(custom\s*field|workflow|webhook|reporting\s*tag|customization)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_customization_config", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(search|find|lookup)\b/i.test(lower)) {
+      const term = q.replace(/^(search|find|lookup)\s*(for)?\s*/i, "").trim();
+      if (term) {
+        return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "global_erp_search", args: { query: term } }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+      }
+    }
+
+    // Default helpful response + instant CFO brief if prompt asks for general help/overview
+    if (/\b(help|what can you do|menu|capabilities|start)\b/i.test(lower)) {
+      return {
+        mode: "DETERMINISTIC",
+        replyText: [
+          `I am **PrimeBot**, your autonomous ERP Copilot for **${ctx.organization.name}** (${ctx.organization.baseCurrencyCode} • ${ctx.organization.activeTaxRegime}).`,
+          "",
+          "Here is what I can do right now — **100% free with zero API keys** (or enhanced with optional BYOK Gemini):",
+          "- **Executive CFO Analytics**: Ask for a *CFO Health Brief*, *P&L & Indirect Cash Flow*, *DSO/DPO & Runway*, or *Scan Anomalies*.",
+          "- **All 14 ERP Modules**: Query or stage actions across Accounting, Banking, Sales/O2C, Purchases/P2P, Spend, Inventory/WMS, Manufacturing/MRP, Projects, Payroll, Contributions, and Statutory Compliance.",
+          "- **Universal Data Ingestion**: Drag & drop CSV, JSON, Tally XML, Zoho Contacts, Bank CSV, or Invoice/Receipt images & PDFs (up to 2.5 MB) — I verify the target company first.",
+          "- **1-Click Formatted Exports**: Download any table or analytics report as **CSV**, multi-sheet **Excel (.xlsx)**, **JSON**, **Markdown**, or branded **Print/PDF**.",
+          "- **Strict Safety Guardrails**: Every write action previews balanced Dr/Cr, RBAC, and period locks first and requires your 1-click **Approve & Post**.",
+        ].join("\n"),
+        toolCalls: [],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 120,
+      };
+    }
+
+    // Fallback: run global search if short query, else CFO executive brief
+    if (q.length <= 32 && q.split(/\s+/).length <= 3) {
+      return {
+        mode: "DETERMINISTIC",
+        toolCalls: [{ toolName: "global_erp_search", args: { query: q } }],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 60,
+      };
+    }
+
+    return {
+      mode: "DETERMINISTIC",
+      toolCalls: [{ toolName: "get_cfo_executive_brief", args: {} }],
+      estimatedInputTokens: inputTokens,
+      estimatedOutputTokens: 100,
+    };
+  }
+}
+
+const geminiResponseSchema = z.object({
+  candidates: z
+    .array(
+      z.object({
+        content: z
+          .object({
+            parts: z.array(
+              z.object({
+                text: z.string().optional(),
+                functionCall: z
+                  .object({
+                    name: z.string(),
+                    args: z.record(z.unknown()).optional(),
+                  })
+                  .optional(),
+              })
+            ),
+          })
+          .optional(),
+      })
+    )
+    .optional(),
+  usageMetadata: z
+    .object({
+      promptTokenCount: z.number().optional(),
+      candidatesTokenCount: z.number().optional(),
+    })
+    .optional(),
+});
+
+/**
+ * Enhanced BYOK Gemini Connection Strategy:
+ * - Strictly passes API key via `x-goog-api-key` HTTP header (never URL query string).
+ * - Supports function calling over the unified snake_case ERP tool catalog + multimodal inlineData.
+ * - Validates API responses with Zod and falls back gracefully to DeterministicToolConnection.
+ */
+export class GeminiByokConnection implements ConnectionStrategy {
+  readonly mode = "GEMINI_BYOK" as const;
+  private readonly apiKey: string;
+  private readonly model: string;
+  private readonly fallback = new DeterministicToolConnection();
+
+  constructor(apiKey: string, model?: string) {
+    this.apiKey = apiKey;
+    this.model = model || env.GEMINI_MODEL;
+  }
+
+  async planTurn(params: {
+    prompt: string;
+    history: Array<{ role: "USER" | "ASSISTANT" | "TOOL"; content: string }>;
+    summaryText?: string | null;
+    ctx: BotExecutionContext;
+    attachments?: BotAttachment[];
+    structuredToolSubmission?: { toolName: string; args: Record<string, unknown> };
+  }): Promise<ConnectionPlan> {
+    if (params.structuredToolSubmission) {
+      return this.fallback.planTurn(params);
+    }
+
+    const systemInstruction = [
+      `You are PrimeBot, an enterprise autonomous ERP Copilot inside PrimeCore ERP.`,
+      `Active Company: ${params.ctx.organization.name} (Currency: ${params.ctx.organization.baseCurrencyCode}, Tax Regime: ${params.ctx.organization.activeTaxRegime}, GSTIN/Tax ID: ${params.ctx.organization.gstin ?? params.ctx.organization.vatNumber ?? params.ctx.organization.ein ?? "None"}).`,
+      `User Role: ${params.ctx.session.role}. Active Route: ${params.ctx.contextRoute ?? "/dashboard"}.`,
+      `Accessible Companies: ${params.ctx.companies.map((c) => `${c.name} [${c.baseCurrencyCode}]`).join(", ")}.`,
+      `Rules: Never invent financial numbers — ALWAYS invoke ERP tools to fetch live data or stage write previews. Never bypass company verification. All write tools automatically stage a dry-run confirmation card for user approval.`,
+      params.summaryText ? `Prior compacted conversation summary: ${params.summaryText}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const userParts: Array<Record<string, unknown>> = [{ text: params.prompt }];
+    if (params.attachments) {
+      for (const att of params.attachments.slice(0, 2)) {
+        if (att.base64Data && (att.mimeType.startsWith("image/") || att.mimeType === "application/pdf")) {
+          userParts.push({
+            inlineData: { mimeType: att.mimeType, data: att.base64Data },
+          });
+        } else if (att.textContent) {
+          userParts.push({
+            text: `\n[Attached File: ${att.name} (${att.mimeType})]\n${att.textContent.slice(0, 12000)}`,
+          });
+        }
+      }
+    }
+
+    const contents = [
+      ...params.history.slice(-8).map((m) => ({
+        role: m.role === "USER" ? "user" : "model",
+        parts: [{ text: m.content.slice(0, 2000) }],
+      })),
+      { role: "user", parts: userParts },
+    ];
+
+    try {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:generateContent`;
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": this.apiKey,
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemInstruction }] },
+          contents,
+          tools: [{ functionDeclarations: buildGeminiFunctionDeclarations() }],
+        }),
+      });
+
+      if (!response.ok) {
+        const fb = await this.fallback.planTurn(params);
+        return {
+          ...fb,
+          fallbackReason: `Gemini API returned HTTP ${response.status}; executed via zero-key deterministic engine.`,
+        };
+      }
+
+      const rawJson = await response.json();
+      const validated = geminiResponseSchema.safeParse(rawJson);
+      if (!validated.success) {
+        const fb = await this.fallback.planTurn(params);
+        return {
+          ...fb,
+          fallbackReason: "Gemini response failed schema validation; executed via deterministic engine.",
+        };
+      }
+
+      const parts = validated.data.candidates?.[0]?.content?.parts ?? [];
+      const toolCalls: PlannedToolCall[] = [];
+      const texts: string[] = [];
+      for (const part of parts) {
+        if (part.functionCall) {
+          toolCalls.push({
+            toolName: part.functionCall.name,
+            args: part.functionCall.args ?? {},
+          });
+        }
+        if (part.text) texts.push(part.text);
+      }
+
+      return {
+        mode: "GEMINI_BYOK",
+        replyText: texts.join("\n").trim() || undefined,
+        toolCalls,
+        estimatedInputTokens:
+          validated.data.usageMetadata?.promptTokenCount ?? estimateTokens(params.prompt),
+        estimatedOutputTokens:
+          validated.data.usageMetadata?.candidatesTokenCount ??
+          estimateTokens(texts.join(" ") || "tool_call"),
+      };
+    } catch {
+      const fb = await this.fallback.planTurn(params);
+      return {
+        ...fb,
+        fallbackReason: "Gemini request unavailable; seamlessly executed via zero-key deterministic engine.",
+      };
+    }
+  }
+
+  async synthesizeAfterTools(params: {
+    prompt: string;
+    toolSummaries: Array<{ toolName: string; summary: string }>;
+    ctx: BotExecutionContext;
+  }): Promise<{ text: string; inputTokens: number; outputTokens: number }> {
+    const synthesisPrompt = [
+      `User asked: "${params.prompt}"`,
+      `Active company: ${params.ctx.organization.name} (${params.ctx.organization.baseCurrencyCode})`,
+      `Live ERP tool results:`,
+      ...params.toolSummaries.map((s) => `- ${s.toolName}: ${s.summary}`),
+      `Write a concise, executive-grade 2-4 sentence insight summarizing the findings and next actionable step. Do not invent any numbers beyond the tool results.`,
+    ].join("\n");
+
+    try {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:generateContent`;
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": this.apiKey,
+        },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: synthesisPrompt }] }],
+        }),
+      });
+      if (!response.ok) {
+        return {
+          text: params.toolSummaries.map((s) => s.summary).join("\n\n"),
+          inputTokens: 0,
+          outputTokens: 0,
+        };
+      }
+      const rawJson = await response.json();
+      const validated = geminiResponseSchema.safeParse(rawJson);
+      const text = validated.success
+        ? validated.data.candidates?.[0]?.content?.parts
+            ?.map((p) => p.text)
+            .filter(Boolean)
+            .join("\n")
+            .trim()
+        : "";
+      return {
+        text: text || params.toolSummaries.map((s) => s.summary).join("\n\n"),
+        inputTokens: validated.success ? validated.data.usageMetadata?.promptTokenCount ?? 0 : 0,
+        outputTokens: validated.success ? validated.data.usageMetadata?.candidatesTokenCount ?? 0 : 0,
+      };
+    } catch {
+      return {
+        text: params.toolSummaries.map((s) => s.summary).join("\n\n"),
+        inputTokens: 0,
+        outputTokens: 0,
+      };
+    }
+  }
+}
+
+export function createConnectionStrategy(geminiApiKey?: string | null): ConnectionStrategy {
+  const key = geminiApiKey?.trim() || env.GEMINI_API_KEY?.trim();
+  if (key) {
+    return new GeminiByokConnection(key, env.GEMINI_MODEL);
+  }
+  return new DeterministicToolConnection();
+}

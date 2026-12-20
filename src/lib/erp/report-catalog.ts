@@ -221,6 +221,7 @@ export const REPORT_CATEGORIES: ReportCategory[] = [
     id: "data-analysis-reports",
     label: "Data Analysis Reports",
     items: [
+      { id: "da-primebot", label: "PrimeBot AI Copilot & CFO Advisor", href: "/intelligence/assistant" },
       { id: "da-audit", label: "Tally Audit Tools (RSF, Repeated, Holiday, Stale)", href: "/reports/suite?report=audit-tools" },
       { id: "da-saas", label: "SaaS MRR/ARR & Deferred Revenue Analytics", href: "/reports/suite?report=saas-metrics" },
       { id: "da-anomalies", label: "Anomaly & 90-Day Cash Forecast", href: "/intelligence/anomalies" },
@@ -257,6 +258,7 @@ export const GATEWAY_SECTIONS = [
   {
     heading: "UTILITIES",
     items: [
+      { label: "PrimeBot Copilot", href: "/intelligence/assistant", keyHint: "Alt+A" },
       { label: "Banking", href: "/banking/reconciliation", keyHint: "N" },
     ],
   },

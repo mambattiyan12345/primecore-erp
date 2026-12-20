@@ -43,6 +43,8 @@ interface ErpContextValue {
   setCompanyModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
   mobileNavOpen: boolean;
   setMobileNavOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  botDrawerOpen: boolean;
+  setBotDrawerOpen: React.Dispatch<React.SetStateAction<boolean>>;
   sidebarOpen: boolean;
   toggleSidebar: () => void;
 }
@@ -78,6 +80,7 @@ export function ErpProvider({
   const [calcOpen, setCalcOpen] = useState(false);
   const [companyModalOpen, setCompanyModalOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [botDrawerOpen, setBotDrawerOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   const toggleSidebar = useCallback(() => {
@@ -169,6 +172,8 @@ export function ErpProvider({
         setCompanyModalOpen,
         mobileNavOpen,
         setMobileNavOpen,
+        botDrawerOpen,
+        setBotDrawerOpen,
         sidebarOpen,
         toggleSidebar,
       }}

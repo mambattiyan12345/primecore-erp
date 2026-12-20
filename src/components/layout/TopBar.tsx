@@ -51,6 +51,7 @@ import {
   ShoppingBag,
   ShoppingCart,
   Sliders,
+  Sparkles,
   Store,
   Sun,
   Upload,
@@ -125,6 +126,7 @@ export const ERP_NAV_ITEMS: ErpNavItem[] = [
   { href: "/payroll/ess", label: "Employee Self-Service", icon: Users, section: "People & Payroll" },
 
   // Reports & Intelligence
+  { href: "/intelligence/assistant", label: "PrimeBot AI Copilot", shortcut: "Alt+A", icon: Sparkles, section: "Reports & Intelligence" },
   { href: "/reports/financials", label: "Financial Statements", icon: FileSpreadsheet, section: "Reports & Intelligence" },
   { href: "/reports/ledger-book", label: "Drill-Down Ledger Book", icon: FileText, section: "Reports & Intelligence" },
   { href: "/reports/suite?report=statistics", label: "Report Suite", shortcut: "Alt+E", icon: FileSpreadsheet, section: "Reports & Intelligence" },
@@ -161,6 +163,8 @@ export function TopBar() {
     setFindOpen,
     setCalcOpen,
     setCompanyModalOpen,
+    botDrawerOpen,
+    setBotDrawerOpen,
     mobileNavOpen,
     setMobileNavOpen,
     sidebarOpen,
@@ -374,6 +378,30 @@ export function TopBar() {
             Power
           </button>
         </div>
+
+        <Button
+          type="button"
+          variant={botDrawerOpen ? "default" : "outline"}
+          size="xs"
+          onClick={() => setBotDrawerOpen((p) => !p)}
+          className="h-7 gap-1.5 whitespace-nowrap px-2.5 text-xs font-medium"
+          title="Open PrimeBot AI Copilot (Alt+A)"
+          aria-label="Toggle PrimeBot AI Copilot"
+          aria-pressed={botDrawerOpen}
+        >
+          <Sparkles className="h-3.5 w-3.5 shrink-0" />
+          <span className="hidden sm:inline">PrimeBot</span>
+          <kbd
+            className={cn(
+              "hidden rounded border px-1 font-mono text-[9px] xl:inline",
+              botDrawerOpen
+                ? "border-primary-foreground/30 bg-primary-foreground/15 text-primary-foreground"
+                : "border-border bg-muted text-muted-foreground"
+            )}
+          >
+            Alt+A
+          </kbd>
+        </Button>
 
         <Button
           type="button"

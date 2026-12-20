@@ -1,0 +1,1107 @@
+import { describe, expect, it, vi, afterEach } from "vitest";
+import fs from "fs";
+import path from "path";
+import JSZip from "jszip";
+import { SafetyPolicyEngine, policy } from "@/lib/bot/safety-policy";
+import { assertTenantOwnership, evaluateCompanyMatch, TenantOwnershipError } from "@/lib/bot/company-guard";
+import { prisma } from "@/lib/db";
+import { POST as mcpPost } from "@/app/api/mcp/route";
+import { computeIndirectCashFlowMetrics } from "@/lib/accounting/financial-reports";
+import { compute90DayCashflowBuckets, computeCfoHealthScore } from "@/lib/bot/analytics-advisor";
+import { ErpAgent, decidePendingAction } from "@/lib/bot/agent";
+import { hasPermission } from "@/lib/auth/rbac";
+import { d } from "@/lib/decimal";
+import {
+  exportToCsv,
+  exportToExecutiveHtml,
+  exportToJson,
+  exportToMarkdown,
+  exportToXlsx,
+} from "@/lib/bot/exporter";
+import {
+  deterministicParseDocumentText,
+  parseDocumentWithOptionalAi,
+} from "@/lib/importers/ai-doc-parser";
+import {
+  ALL_ERP_TOOLS,
+  buildGeminiFunctionDeclarations,
+  buildMcpToolDefinitions,
+  createErpSafetyPolicyEngine,
+  getReadToolNames,
+  getWriteToolNames,
+  validateToolCatalogIdentifiers,
+} from "@/lib/bot/tool-registry";
+import { DeterministicToolConnection, GeminiByokConnection } from "@/lib/bot/connections";
+import { generateRawApiToken, hashApiToken, hasTokenScope } from "@/lib/bot/api-token";
+import { inspectUploadedData, validateAttachmentSize } from "@/lib/bot/ingestion";
+import { getErpTool } from "@/lib/bot/tool-registry";
+import { MAX_ATTACHMENT_BYTES, type BotExecutionContext, type CompanyCandidate, type ExportDataset } from "@/lib/bot/types";
+import type { TrialBalanceRow } from "@/types/accounting";
+
+const MOCK_COMPANIES: CompanyCandidate[] = [
+  {
+    organizationId: "org_in",
+    name: "Apex Tech India Pvt Ltd",
+    legalName: "Apex Tech India Private Limited",
+    baseCurrencyCode: "INR",
+    activeTaxRegime: "INDIA_GST",
+    gstin: "27AABCA1234F1Z5",
+    pan: "AABCA1234F",
+    ein: null,
+    vatNumber: null,
+    role: "OWNER",
+    isCurrent: true,
+  },
+  {
+    organizationId: "org_us",
+    name: "Apex Cloud Inc",
+    legalName: "Apex Cloud Incorporated",
+    baseCurrencyCode: "USD",
+    activeTaxRegime: "US_SALES_TAX",
+    gstin: null,
+    pan: null,
+    ein: "45-1234567",
+    vatNumber: null,
+    role: "ADMIN",
+    isCurrent: false,
+  },
+  {
+    organizationId: "org_uk",
+    name: "Apex Europe Ltd",
+    legalName: "Apex Europe Limited",
+    baseCurrencyCode: "GBP",
+    activeTaxRegime: "UK_EU_VAT",
+    gstin: null,
+    pan: null,
+    ein: null,
+    vatNumber: "GB123456789",
+    role: "ACCOUNTANT",
+    isCurrent: false,
+  },
+];
+
+function makeMockCtx(): BotExecutionContext {
+  return {
+    session: {
+      userId: "user_1",
+      organizationId: "org_in",
+      email: "cfo@apextech.in",
+      fullName: "Priya Sharma",
+      role: "OWNER",
+      preferredUxMode: "MODERN",
+    },
+    organization: MOCK_COMPANIES[0],
+    companies: MOCK_COMPANIES,
+    fiscalYearCode: "FY2026-27",
+    contextRoute: "/dashboard",
+    source: "IN_APP",
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("PrimeBot 9-Level Safety Policy Engine (Google Antigravity SDK parity)", () => {
+  it("enforces exact 9-level precedence order from Specific Deny down to Global Allow", () => {
+    const engine = new SafetyPolicyEngine([
+      policy.allowAll(),
+      policy.askUser("*"),
+      policy.denyAll(),
+      policy.allow("sales/*"),
+      policy.askUser("sales/*"),
+      policy.deny("sales/*"),
+      policy.allow("sales_list"),
+      policy.askUser("sales_post"),
+      policy.deny("sales_delete"),
+    ]);
+
+    expect(engine.evaluate("sales_delete", {}, { domain: "sales" })).toMatchObject({
+      decision: "DENY",
+      priorityLevel: 1,
+    });
+    expect(engine.evaluate("sales_post", {}, { domain: "sales" })).toMatchObject({
+      decision: "ASK_USER",
+      priorityLevel: 2,
+    });
+    expect(engine.evaluate("sales_list", {}, { domain: "sales" })).toMatchObject({
+      decision: "ALLOW",
+      priorityLevel: 3,
+    });
+    expect(engine.evaluate("sales_other", {}, { domain: "sales" })).toMatchObject({
+      decision: "DENY",
+      priorityLevel: 4,
+    });
+    expect(engine.evaluate("unknown_tool")).toMatchObject({
+      decision: "DENY",
+      priorityLevel: 7,
+    });
+  });
+
+  it("fails closed when a predicate (`when`) throws a runtime exception", () => {
+    const engine = new SafetyPolicyEngine([
+      policy.allowAll(),
+      policy.deny("post_voucher", {
+        name: "deny_broken_predicate",
+        when: () => {
+          throw new Error("Simulated predicate crash");
+        },
+      }),
+    ]);
+
+    const res = engine.evaluate("post_voucher", { amount: 100 });
+    expect(res.decision).toBe("DENY");
+    expect(res.failedClosed).toBe(true);
+    expect(res.matchedRule).toBe("deny_broken_predicate");
+  });
+
+  it("default ERP policy blocks forbidden tools, gates all writes with ASK_USER, allows reads, and denies unknown tools", () => {
+    const engine = createErpSafetyPolicyEngine();
+
+    expect(engine.evaluate("hard_delete_posted_voucher").decision).toBe("DENY");
+    expect(engine.evaluate("delete_edit_log").decision).toBe("DENY");
+    expect(engine.evaluate("nonexistent_arbitrary_tool").decision).toBe("DENY");
+
+    for (const readTool of getReadToolNames()) {
+      expect(engine.evaluate(readTool).decision, `Read tool ${readTool}`).toBe("ALLOW");
+    }
+    for (const writeTool of getWriteToolNames()) {
+      expect(engine.evaluate(writeTool).decision, `Write tool ${writeTool}`).toBe("ASK_USER");
+    }
+  });
+});
+
+describe("Multi-Company Identity Verification Guard", () => {
+  it("matches active company GSTIN cleanly without requiring confirmation", () => {
+    const res = evaluateCompanyMatch({
+      text: "Tax Invoice for Apex Tech India GSTIN: 27AABCA1234F1Z5 Total ₹50,000",
+      companies: MOCK_COMPANIES,
+      activeOrganizationId: "org_in",
+    });
+    expect(res.status).toBe("MATCHED_ACTIVE");
+    expect(res.matchedCompany?.organizationId).toBe("org_in");
+    expect(res.requiresConfirmation).toBe(false);
+  });
+
+  it("detects cross-company mismatch via US EIN and pauses for confirmation", () => {
+    const res = evaluateCompanyMatch({
+      text: "Vendor Bill for EIN 45-1234567 Total $4,200.00",
+      companies: MOCK_COMPANIES,
+      activeOrganizationId: "org_in",
+    });
+    expect(res.status).toBe("MISMATCH_OTHER_COMPANY");
+    expect(res.matchedCompany?.organizationId).toBe("org_us");
+    expect(res.requiresConfirmation).toBe(true);
+  });
+
+  it("detects cross-company mismatch via UK VAT number", () => {
+    const res = evaluateCompanyMatch({
+      text: "Invoice VAT GB123456789 Amount £1,250",
+      companies: MOCK_COMPANIES,
+      activeOrganizationId: "org_in",
+    });
+    expect(res.status).toBe("MISMATCH_OTHER_COMPANY");
+    expect(res.matchedCompany?.organizationId).toBe("org_uk");
+    expect(res.requiresConfirmation).toBe(true);
+  });
+
+  it("flags ambiguity when multiple company names appear in the same input", () => {
+    const res = evaluateCompanyMatch({
+      text: "Transfer billing between Apex Tech India and Apex Cloud Inc",
+      companies: MOCK_COMPANIES,
+      activeOrganizationId: "org_in",
+    });
+    expect(res.status).toBe("AMBIGUOUS");
+    expect(res.requiresConfirmation).toBe(true);
+  });
+
+  it("detects currency mismatch across companies when active company is INR and input is USD", () => {
+    const res = evaluateCompanyMatch({
+      text: "Post SaaS subscription invoice for USD 2,500",
+      companies: MOCK_COMPANIES,
+      activeOrganizationId: "org_in",
+    });
+    expect(res.status).toBe("MISMATCH_OTHER_COMPANY");
+    expect(res.matchedCompany?.organizationId).toBe("org_us");
+    expect(res.requiresConfirmation).toBe(true);
+  });
+
+  it("defaults safely to active company when no conflicting signals exist", () => {
+    const res = evaluateCompanyMatch({
+      text: "Show my overdue invoices",
+      companies: MOCK_COMPANIES,
+      activeOrganizationId: "org_in",
+    });
+    expect(res.status).toBe("NO_SIGNALS");
+    expect(res.requiresConfirmation).toBe(false);
+  });
+});
+
+describe("Indirect Operating Cash Flow & CFO Health Score Engine", () => {
+  it("computes true indirect operating cash flow (Net Profit + Depreciation - ΔAR - ΔInv + ΔAP) and DSO/DPO/Runway", () => {
+    const tbRows: TrialBalanceRow[] = [
+      {
+        accountId: "a1",
+        code: "4000",
+        name: "Sales Revenue",
+        nature: "INCOME",
+        groupName: "Sales Accounts",
+        scheduleIIICode: "PL_REV",
+        openingDebit: "0.00",
+        openingCredit: "0.00",
+        periodDebit: "0.00",
+        periodCredit: "1000000.00",
+        closingDebit: "0.00",
+        closingCredit: "1000000.00",
+        openingSide: "CR",
+      },
+      {
+        accountId: "a2",
+        code: "5000",
+        name: "Operating Expenses",
+        nature: "EXPENSE",
+        groupName: "Indirect Expenses",
+        scheduleIIICode: "PL_OPEX",
+        openingDebit: "0.00",
+        openingCredit: "0.00",
+        periodDebit: "600000.00",
+        periodCredit: "0.00",
+        closingDebit: "600000.00",
+        closingCredit: "0.00",
+        openingSide: "DR",
+      },
+      {
+        accountId: "a3",
+        code: "5100",
+        name: "Depreciation Expense",
+        nature: "EXPENSE",
+        groupName: "Depreciation",
+        scheduleIIICode: "PL_DEP",
+        openingDebit: "0.00",
+        openingCredit: "0.00",
+        periodDebit: "50000.00",
+        periodCredit: "0.00",
+        closingDebit: "50000.00",
+        closingCredit: "0.00",
+        openingSide: "DR",
+      },
+      {
+        accountId: "a4",
+        code: "1010",
+        name: "HDFC Bank",
+        nature: "ASSET",
+        groupName: "Bank Accounts",
+        scheduleIIICode: "BS_CA_CASH",
+        openingDebit: "200000.00",
+        openingCredit: "0.00",
+        periodDebit: "300000.00",
+        periodCredit: "0.00",
+        closingDebit: "500000.00",
+        closingCredit: "0.00",
+        openingSide: "DR",
+      },
+      {
+        accountId: "a5",
+        code: "1100",
+        name: "Trade Receivables",
+        nature: "ASSET",
+        groupName: "Sundry Debtors",
+        scheduleIIICode: "BS_CA_TR",
+        openingDebit: "100000.00",
+        openingCredit: "0.00",
+        periodDebit: "80000.00",
+        periodCredit: "0.00",
+        closingDebit: "180000.00",
+        closingCredit: "0.00",
+        openingSide: "DR",
+      },
+      {
+        accountId: "a6",
+        code: "1200",
+        name: "Stock In Hand",
+        nature: "ASSET",
+        groupName: "Inventory",
+        scheduleIIICode: "BS_CA_INV",
+        openingDebit: "50000.00",
+        openingCredit: "0.00",
+        periodDebit: "20000.00",
+        periodCredit: "0.00",
+        closingDebit: "70000.00",
+        closingCredit: "0.00",
+        openingSide: "DR",
+      },
+      {
+        accountId: "a7",
+        code: "2100",
+        name: "Trade Payables",
+        nature: "LIABILITY",
+        groupName: "Sundry Creditors",
+        scheduleIIICode: "BS_CL_TP",
+        openingDebit: "0.00",
+        openingCredit: "90000.00",
+        periodDebit: "0.00",
+        periodCredit: "40000.00",
+        closingDebit: "0.00",
+        closingCredit: "130000.00",
+        openingSide: "CR",
+      },
+    ];
+
+    const res = computeIndirectCashFlowMetrics({
+      tbRows,
+      openReceivablesTotal: "180000.00",
+      openPayablesTotal: "130000.00",
+    });
+
+    // Net Profit = 1,000,000 - 650,000 = 350,000
+    // Dep Add-Back = +50,000
+    // ΔAR = +80,000 (cash outflow -80,000)
+    // ΔInv = +20,000 (cash outflow -20,000)
+    // ΔAP = +40,000 (cash inflow +40,000)
+    // Working Capital Adj = 40,000 - 80,000 - 20,000 = -60,000
+    // Operating Cash Flow = 350,000 + 50,000 - 60,000 = 340,000.00
+    expect(res.summary.netProfit).toBe("350000.00");
+    expect(res.cashFlow.indirectBreakdown.depreciationAddBack).toBe("50000.00");
+    expect(res.cashFlow.indirectBreakdown.workingCapitalAdjustment).toBe("-60000.00");
+    expect(res.cashFlow.operatingCashFlow).toBe("340000.00");
+    expect(Number(res.ratios.dsoDays)).toBeCloseTo(65.7, 1);
+    expect(Number(res.ratios.currentRatio)).toBeGreaterThan(5);
+  });
+
+  it("scores healthy vs distressed companies accurately between 0 and 100", () => {
+    const healthy = computeCfoHealthScore({
+      currentRatio: "2.40",
+      cashRunwayMonths: "14.5",
+      cashAndBankClosing: "850000.00",
+      netMarginPct: "24.50",
+      operatingCashFlow: "420000.00",
+      dsoDays: "28.0",
+      dpoDays: "40.0",
+      overdueReceivables: "5000.00",
+      totalReceivables: "150000.00",
+      lowStockCount: 0,
+      negativeStockCount: 0,
+      totalItemsCount: 25,
+      criticalAnomalyCount: 0,
+      highAnomalyCount: 0,
+      trialBalanceBalanced: true,
+      lockedPeriodsCount: 3,
+    });
+    expect(healthy.healthScore).toBeGreaterThanOrEqual(90);
+    expect(healthy.grade).toBe("EXCELLENT");
+
+    const distressed = computeCfoHealthScore({
+      currentRatio: "0.45",
+      cashRunwayMonths: "0.5",
+      cashAndBankClosing: "0.00",
+      netMarginPct: "-18.00",
+      operatingCashFlow: "-250000.00",
+      dsoDays: "120.0",
+      dpoDays: "15.0",
+      overdueReceivables: "90000.00",
+      totalReceivables: "100000.00",
+      lowStockCount: 6,
+      negativeStockCount: 3,
+      totalItemsCount: 10,
+      criticalAnomalyCount: 4,
+      highAnomalyCount: 5,
+      trialBalanceBalanced: false,
+      lockedPeriodsCount: 0,
+    });
+    expect(distressed.healthScore).toBeLessThan(35);
+    expect(distressed.grade).toBe("CRITICAL");
+  });
+});
+
+describe("Multi-Format In-Memory Exporter (CSV, Real .xlsx, JSON, Markdown, Executive HTML)", () => {
+  const sampleDataset: ExportDataset = {
+    title: "Q4 Receivables & Margin Brief",
+    subtitle: "Includes <script>alert(1)</script> edge test",
+    companyName: "Apex & Sons <India>",
+    companyTaxId: "27AABCA1234F1Z5",
+    fiscalYear: "FY2026-27",
+    currencyCode: "INR",
+    kpis: [{ label: "Net Profit", value: "₹3,50,000.00", tone: "success" }],
+    sheets: [
+      {
+        name: "Receivables / AR: Summary",
+        columns: [
+          { key: "customer", label: "Customer" },
+          { key: "amount", label: "Amount", align: "right", format: "currency" },
+        ],
+        rows: [
+          { customer: 'Acme, "Global" Corp', amount: "125000.50" },
+          { customer: "Beta <Ltd> & Co", amount: 48000 },
+        ],
+      },
+      {
+        name: "KPIs",
+        columns: [{ key: "metric", label: "Metric" }, { key: "value", label: "Value" }],
+        rows: [{ metric: "Current Ratio", value: "2.15" }],
+      },
+    ],
+    advisoryNotes: [{ priority: "HIGH", title: "Collect Overdue", detail: "Follow up on 30+ day invoices." }],
+  };
+
+  it("generates valid RFC-4180 CSV with quoted commas and escaped quotes", () => {
+    const csv = exportToCsv(sampleDataset);
+    expect(csv).toContain("Customer,Amount");
+    expect(csv).toContain('"Acme, ""Global"" Corp",125000.50');
+  });
+
+  it("generates a real multi-sheet OOXML .xlsx binary readable by JSZip with proper XML escaping", async () => {
+    const bytes = await exportToXlsx(sampleDataset);
+    expect(bytes.byteLength).toBeGreaterThan(500);
+
+    const zip = await JSZip.loadAsync(bytes);
+    expect(zip.file("[Content_Types].xml")).not.toBeNull();
+    expect(zip.file("xl/workbook.xml")).not.toBeNull();
+    expect(zip.file("xl/styles.xml")).not.toBeNull();
+    expect(zip.file("xl/worksheets/sheet1.xml")).not.toBeNull();
+    expect(zip.file("xl/worksheets/sheet2.xml")).not.toBeNull();
+
+    const sheet1Xml = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
+    expect(sheet1Xml).toContain("Beta &lt;Ltd&gt; &amp; Co");
+    expect(sheet1Xml).toContain("<v>125000.5</v>");
+    expect(sheet1Xml).toContain("<v>48000</v>");
+  });
+
+  it("generates valid JSON, Markdown, and XSS-escaped Executive Print HTML", () => {
+    const json = JSON.parse(exportToJson(sampleDataset));
+    expect(json.meta.companyTaxId).toBe("27AABCA1234F1Z5");
+    expect(json.sheets).toHaveLength(2);
+
+    const md = exportToMarkdown(sampleDataset);
+    expect(md).toContain("# Q4 Receivables & Margin Brief");
+    expect(md).toContain("| Customer | Amount |");
+
+    const html = exportToExecutiveHtml(sampleDataset);
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).toContain("Apex &amp; Sons &lt;India&gt;");
+  });
+});
+
+describe("Hardened AI Document Parser (Header Auth, Zod, Multimodal, Multi-Currency)", () => {
+  it("extracts GSTIN, PAN, EIN, VAT, currency symbols, and classifies Sales Invoice vs Receipt vs Bill deterministically", () => {
+    const salesInv = deterministicParseDocumentText(
+      "Sales Invoice To: EuroTech GmbH\nInvoice No: INV-EU-99\nDate: 2026-08-15\nVAT: DE123456789\nTax: €180.00\nGrand Total: €1,180.00",
+      "INR"
+    );
+    expect(salesInv.documentType).toBe("SALES_INVOICE");
+    expect(salesInv.currencyCode).toBe("EUR");
+    expect(salesInv.taxId).toBe("DE123456789");
+    expect(salesInv.grandTotal).toBe("1180.00");
+    expect(salesInv.subtotal).toBe("1000.00");
+
+    const receipt = deterministicParseDocumentText(
+      "Uber Airport Receipt\nDate: 15/08/2026\nTotal: £42.50",
+      "GBP"
+    );
+    expect(receipt.documentType).toBe("EXPENSE_RECEIPT");
+    expect(receipt.currencyCode).toBe("GBP");
+    expect(receipt.documentDate).toBe("2026-08-15");
+  });
+
+  it("sends BYOK Gemini API key strictly in x-goog-api-key header (never URL query) with multimodal inlineData", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    documentType: "VENDOR_BILL",
+                    vendorOrPartyName: "Cloudflare Inc",
+                    taxId: "45-1234567",
+                    documentNumber: "CF-2026-88",
+                    documentDate: "2026-10-01",
+                    currencyCode: "USD",
+                    subtotal: "200.00",
+                    taxTotal: "0.00",
+                    grandTotal: "200.00",
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const draft = await parseDocumentWithOptionalAi("Cloudflare bill", {
+      apiKeyOverride: "AIza_TEST_SECRET_KEY",
+      defaultCurrencyCode: "USD",
+      attachment: { mimeType: "image/png", base64Data: "iVBORw0KGgo=" },
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [calledUrl, init] = fetchMock.mock.calls[0];
+    expect(String(calledUrl)).not.toContain("?key=");
+    expect(String(calledUrl)).not.toContain("AIza_TEST_SECRET_KEY");
+    expect((init.headers as Record<string, string>)["x-goog-api-key"]).toBe("AIza_TEST_SECRET_KEY");
+    expect(String(init.body)).toContain("inlineData");
+    expect(draft.mode).toBe("GEMINI_BYOK");
+    expect(draft.vendorOrPartyName).toBe("Cloudflare Inc");
+  });
+});
+
+describe("Unified Tool Registry, Connections, API Tokens & Workspace Skill", () => {
+  it("guarantees every ERP tool name and parameter is a strict Python snake_case identifier", () => {
+    const check = validateToolCatalogIdentifiers();
+    expect(check.violations).toEqual([]);
+    expect(check.valid).toBe(true);
+    expect(ALL_ERP_TOOLS.length).toBeGreaterThanOrEqual(45);
+    expect(buildMcpToolDefinitions().length).toBe(ALL_ERP_TOOLS.length);
+    expect(buildGeminiFunctionDeclarations().length).toBe(ALL_ERP_TOOLS.length);
+  });
+
+  it("deterministic zero-key connection routes analytics, financials, follow-up forms, and reports cleanly", async () => {
+    const conn = new DeterministicToolConnection();
+    const ctx = makeMockCtx();
+
+    const cfoPlan = await conn.planTurn({
+      prompt: "Generate a CFO executive health brief and guidance",
+      history: [],
+      ctx,
+    });
+    expect(cfoPlan.mode).toBe("DETERMINISTIC");
+    expect(cfoPlan.toolCalls[0]?.toolName).toBe("get_cfo_executive_brief");
+
+    const voucherFormPlan = await conn.planTurn({
+      prompt: "Post a journal voucher",
+      history: [],
+      ctx,
+    });
+    expect(voucherFormPlan.followUpBlocks?.[0]?.type).toBe("follow_up_form");
+
+    const reportPlan = await conn.planTurn({
+      prompt: "Run bills receivable report",
+      history: [],
+      ctx,
+    });
+    expect(reportPlan.toolCalls[0]).toEqual({
+      toolName: "run_erp_report",
+      args: { report_key: "bills-receivable" },
+    });
+  });
+
+  it("GeminiByokConnection sends x-goog-api-key header, parses function calls, and falls back gracefully on HTTP errors", async () => {
+    const ctx = makeMockCtx();
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        candidates: [
+          {
+            content: {
+              parts: [{ functionCall: { name: "get_financial_statements", args: {} } }],
+            },
+          },
+        ],
+        usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 25 },
+      }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const conn = new GeminiByokConnection("AIza_MOCK_KEY");
+    const plan = await conn.planTurn({ prompt: "Show my P&L", history: [], ctx });
+    expect(plan.mode).toBe("GEMINI_BYOK");
+    expect(plan.toolCalls[0]?.toolName).toBe("get_financial_statements");
+    expect((fetchMock.mock.calls[0][1].headers as Record<string, string>)["x-goog-api-key"]).toBe(
+      "AIza_MOCK_KEY"
+    );
+
+    // Fallback test on HTTP 429
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 429 });
+    const fbPlan = await conn.planTurn({ prompt: "Show CFO health score", history: [], ctx });
+    expect(fbPlan.mode).toBe("DETERMINISTIC");
+    expect(fbPlan.fallbackReason).toContain("HTTP 429");
+  });
+
+  it("generates hashed scoped API tokens and enforces 2.5 MB attachment limit", () => {
+    const issued = generateRawApiToken();
+    expect(issued.rawToken.startsWith("pc_live_")).toBe(true);
+    expect(hashApiToken(issued.rawToken)).toBe(issued.hash);
+    expect(hasTokenScope(["mcp:read", "mcp:stage_write"], "mcp:read")).toBe(true);
+    expect(hasTokenScope(["mcp:read", "mcp:stage_write"], "mcp:commit")).toBe(false);
+
+    expect(() =>
+      validateAttachmentSize({
+        name: "huge.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: MAX_ATTACHMENT_BYTES + 1,
+      })
+    ).toThrow(/2\.5 MB/);
+  });
+
+  it("ships valid primecore-erp-agent workspace skill & Python Google Antigravity companion script", () => {
+    const skillPath = path.resolve(process.cwd(), ".agents/skills/primecore-erp-agent/SKILL.md");
+    const matrixPath = path.resolve(
+      process.cwd(),
+      ".agents/skills/primecore-erp-agent/references/tool-safety-matrix.md"
+    );
+    const pyPath = path.resolve(process.cwd(), "scripts/agy_erp_agent.py");
+
+    const skillContent = fs.readFileSync(skillPath, "utf8");
+    expect(skillContent.startsWith("---")).toBe(true);
+    expect(skillContent).toContain("name: primecore-erp-agent");
+    expect(fs.existsSync(matrixPath)).toBe(true);
+
+    const pyContent = fs.readFileSync(pyPath, "utf8");
+    expect(pyContent).toContain("McpStreamableHttpServer");
+    expect(pyContent).toContain("policy.deny_all()");
+  });
+
+  it("enforces explicit tenant ownership checks and rejects cross-tenant foreign record IDs", async () => {
+    vi.spyOn(prisma.ledgerAccount, "count").mockResolvedValueOnce(1);
+    await expect(
+      assertTenantOwnership("org_in", { accountIds: ["acc_ok", "acc_other_org"] })
+    ).rejects.toBeInstanceOf(TenantOwnershipError);
+
+    vi.spyOn(prisma.party, "findFirst").mockResolvedValueOnce(null);
+    await expect(
+      assertTenantOwnership("org_in", { partyId: "party_foreign_org" })
+    ).rejects.toThrow(/Party ID does not belong/);
+
+    vi.spyOn(prisma.ledgerAccount, "count").mockResolvedValueOnce(2);
+    await expect(
+      assertTenantOwnership("org_in", { accountIds: ["acc_1", "acc_2"] })
+    ).resolves.toBeUndefined();
+  });
+
+  it("MCP /api/mcp endpoint rejects invalid Bearer tokens with 401 and serves JSON-RPC initialize & tools/list for valid scoped ApiToken", async () => {
+    // 1) Invalid bearer token -> 401
+    vi.spyOn(prisma.apiToken, "findUnique").mockResolvedValueOnce(null);
+    const unauthReq = new Request("http://localhost:3000/api/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer pc_live_invalid_token_1234567890",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    });
+    const unauthRes = await mcpPost(unauthReq);
+    expect(unauthRes.status).toBe(401);
+
+    // 2) Valid bearer token -> initialize + tools/list
+    const issued = generateRawApiToken();
+    const mockTokenRecord = {
+      id: "tok_1",
+      organizationId: "org_in",
+      userId: "user_1",
+      name: "Test Token",
+      tokenPrefix: issued.prefix,
+      tokenHash: issued.hash,
+      scopesJson: ["mcp:read", "mcp:stage_write"],
+      lastUsedAt: null,
+      expiresAt: null,
+      revokedAt: null,
+      createdAt: new Date(),
+      user: {
+        id: "user_1",
+        organizationId: "org_in",
+        email: "cfo@apextech.in",
+        passwordHash: "x",
+        fullName: "Priya Sharma",
+        role: "OWNER",
+        preferredUxMode: "MODERN",
+        isActive: true,
+        lastLoginAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    };
+    vi.spyOn(prisma.apiToken, "findUnique").mockResolvedValue(mockTokenRecord as never);
+    vi.spyOn(prisma.organizationMembership, "findUnique").mockResolvedValue({
+      id: "mem_1",
+      userId: "user_1",
+      organizationId: "org_in",
+      role: "OWNER",
+      isDefault: true,
+      createdAt: new Date(),
+    } as never);
+    vi.spyOn(prisma.apiToken, "update").mockResolvedValue(mockTokenRecord as never);
+
+    const initRes = await mcpPost(
+      new Request("http://localhost:3000/api/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${issued.rawToken}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+      })
+    );
+    expect(initRes.status).toBe(200);
+    const initJson = await initRes.json();
+    expect(initJson.result.serverInfo.name).toBe("primecore-erp-mcp");
+
+    const listRes = await mcpPost(
+      new Request("http://localhost:3000/api/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${issued.rawToken}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      })
+    );
+    expect(listRes.status).toBe(200);
+    const listJson = await listRes.json();
+    expect(listJson.result.tools.length).toBe(ALL_ERP_TOOLS.length + 1);
+    expect(
+      listJson.result.tools.some((t: { name: string }) => t.name === "get_cfo_executive_brief")
+    ).toBe(true);
+    expect(
+      listJson.result.tools.some((t: { name: string }) => t.name === "approve_pending_action")
+    ).toBe(true);
+  });
+});
+
+describe("PrimeBot Hardening & Adversarial Regression Suite", () => {
+  it("rejects unauthorized explicitTargetCompanyId and detects multi-EIN/VAT tax ID ambiguity", () => {
+    expect(() =>
+      evaluateCompanyMatch({
+        text: "Post invoice for $500",
+        companies: MOCK_COMPANIES,
+        activeOrganizationId: "org_in",
+        explicitTargetCompanyId: "org_unauthorized_foreign",
+      })
+    ).toThrow(TenantOwnershipError);
+
+    const multiTax = evaluateCompanyMatch({
+      text: "Intercompany billing between EIN 45-1234567 and VAT GB123456789",
+      companies: MOCK_COMPANIES,
+      activeOrganizationId: "org_in",
+    });
+    expect(multiTax.status).toBe("AMBIGUOUS");
+    expect(multiTax.requiresConfirmation).toBe(true);
+    expect(multiTax.candidates.map((c) => c.organizationId).sort()).toEqual(["org_uk", "org_us"]);
+  });
+
+  it("projects 90-day cashflow inflows across all three horizons (0-30d, 31-60d, 61-90d) including upcoming invoices", () => {
+    const now = new Date("2026-06-01T00:00:00.000Z");
+    const buckets = compute90DayCashflowBuckets({
+      now,
+      avgMonthlyPayroll: d("10000"),
+      openInvoices: [
+        { dueDate: new Date("2026-05-20T00:00:00.000Z"), balanceDue: "5000.00" }, // overdue -> 0-30d
+        { dueDate: new Date("2026-06-15T00:00:00.000Z"), balanceDue: "12000.00" }, // +14d -> 0-30d
+        { dueDate: new Date("2026-07-15T00:00:00.000Z"), balanceDue: "25000.00" }, // +44d -> 31-60d
+        { dueDate: new Date("2026-08-15T00:00:00.000Z"), balanceDue: "18000.00" }, // +75d -> 61-90d
+      ],
+      openBills: [
+        { dueDate: new Date("2026-06-20T00:00:00.000Z"), balanceDue: "4000.00" },
+        { dueDate: new Date("2026-07-20T00:00:00.000Z"), balanceDue: "6000.00" },
+      ],
+    });
+
+    expect(buckets[0]).toEqual({ bucket: "0–30 Days", inflow: 17000, outflow: 14000, net: 3000 });
+    expect(buckets[1]).toEqual({ bucket: "31–60 Days", inflow: 25000, outflow: 16000, net: 9000 });
+    expect(buckets[2]).toEqual({ bucket: "61–90 Days", inflow: 18000, outflow: 10000, net: 8000 });
+  });
+
+  it("flags unbalanced Tally JSON vouchers using decimal.js precision during ingestion inspection", async () => {
+    const unbalancedTallyJson = JSON.stringify({
+      vouchers: [
+        {
+          voucherType: "JOURNAL",
+          postingDate: "2026-06-01",
+          referenceNumber: "JV-BAD-1",
+          entries: [
+            { ledgerName: "Office Rent", amount: "1000.00", isDebit: true },
+            { ledgerName: "Bank", amount: "950.00", isDebit: false },
+          ],
+        },
+      ],
+    });
+    const preview = await inspectUploadedData({
+      rawText: unbalancedTallyJson,
+      companies: MOCK_COMPANIES,
+      activeOrganizationId: "org_in",
+      defaultCurrencyCode: "INR",
+    });
+    expect(preview.kind).toBe("TALLY_JSON");
+    expect(preview.invalidRows).toBe(1);
+    expect(preview.validRows).toBe(0);
+    expect(preview.errors[0]?.message).toContain("Unbalanced voucher");
+  });
+
+  it("strips XML 1.0 control characters from .xlsx and neutralizes CSV formula injection while keeping negative numbers", async () => {
+    const nastyDataset: ExportDataset = {
+      title: "Security\x00Test\x08Report",
+      sheets: [
+        {
+          name: "Data",
+          columns: [
+            { key: "label", label: "Label" },
+            { key: "amount", label: "Amount", format: "currency" },
+          ],
+          rows: [
+            { label: "=CMD|' /C calc'!A0", amount: "-1250.50" },
+            { label: "  Leading Space\x0BName  ", amount: "500.00" },
+          ],
+        },
+      ],
+    };
+
+    const csv = exportToCsv(nastyDataset);
+    expect(csv).toContain("'=CMD|' /C calc'!A0,-1250.50");
+
+    const xlsxBytes = await exportToXlsx(nastyDataset);
+    const zip = await JSZip.loadAsync(xlsxBytes);
+    const xml = await zip.file("xl/worksheets/sheet1.xml")!.async("string");
+    expect(xml).not.toMatch(/[\x00-\x08\x0B\x0C\x0E-\x1F]/);
+    expect(xml).toContain('xml:space="preserve"');
+  });
+
+  it("blocks VIEWER role from mutating compliance, anomaly scan, and company creation write tools", () => {
+    const toolsToCheck = ["generate_compliance_return", "scan_anomalies", "create_company"];
+    for (const name of toolsToCheck) {
+      const def = getErpTool(name);
+      expect(def?.requiredPermission, `Tool ${name} must define requiredPermission`).toBeTruthy();
+      expect(hasPermission("VIEWER", def!.requiredPermission!)).toBe(false);
+    }
+  });
+
+  it("enforces confirmedCompanyId targeting, avoids duplicate Gemini user turns, and enforces model budget", async () => {
+    vi.spyOn(prisma.botSession, "create").mockResolvedValue({ id: "sess_1" } as never);
+    vi.spyOn(prisma.botSession, "findUniqueOrThrow").mockResolvedValue({
+      summaryText: null,
+      totalTokens: 0,
+    } as never);
+    vi.spyOn(prisma.botMessage, "findMany").mockResolvedValue([
+      { id: "m0", role: "USER", content: "Prior message", createdAt: new Date() },
+      { id: "m1", role: "ASSISTANT", content: "Prior reply", createdAt: new Date() },
+    ] as never);
+    vi.spyOn(prisma.botMessage, "create").mockResolvedValue({ id: "m_saved" } as never);
+    vi.spyOn(prisma.botSession, "update").mockResolvedValue({ id: "sess_1" } as never);
+
+    // 1) Budget = 0 stops cleanly without calling connection
+    const planSpy = vi.fn();
+    const zeroBudgetAgent = new ErpAgent({
+      connection: { mode: "DETERMINISTIC", planTurn: planSpy },
+      budget: { maxModelCalls: 0 },
+    });
+    const budgetRes = await zeroBudgetAgent.runTurn({ prompt: "Hello", ctx: makeMockCtx() });
+    expect(budgetRes.stopReason).toBe("BUDGET_MODEL_CALLS_EXCEEDED");
+    expect(planSpy).not.toHaveBeenCalled();
+
+    // 2) Confirmed cross-company write stages under confirmed org_us (NOT active org_in) and does NOT duplicate current prompt in history
+    const pendingCreateSpy = vi
+      .spyOn(prisma.botPendingAction, "create")
+      .mockResolvedValue({ id: "pa_us_1" } as never);
+
+    const agent = new ErpAgent({
+      connection: {
+        mode: "DETERMINISTIC",
+        planTurn: async (p) => {
+          // Verify history contains ONLY prior turns (not the current prompt)
+          expect(p.history.map((h) => h.content)).toEqual(["Prior message", "Prior reply"]);
+          return {
+            mode: "DETERMINISTIC",
+            toolCalls: [{ toolName: "create_party", args: { code: "US-01", name: "Stripe US", party_type: "VENDOR" } }],
+            estimatedInputTokens: 20,
+            estimatedOutputTokens: 20,
+          };
+        },
+      },
+    });
+
+    const turnRes = await agent.runTurn({
+      prompt: "Create vendor Stripe US for EIN 45-1234567",
+      ctx: makeMockCtx(),
+      confirmedCompanyId: "org_us",
+    });
+
+    expect(turnRes.stopReason).toBe("AWAITING_USER_CONFIRMATION");
+    expect(pendingCreateSpy).toHaveBeenCalledTimes(1);
+    const createdData = pendingCreateSpy.mock.calls[0][0].data;
+    expect(createdData.targetCompanyId).toBe("org_us");
+    expect(createdData.actionSummary).toContain("Apex Cloud Inc");
+  });
+
+  it("prevents concurrent double-approval duplicate commits via atomic BotPendingAction claim", async () => {
+    const mockPending = {
+      id: "pa_race_1",
+      sessionId: null,
+      organizationId: "org_in",
+      userId: "user_1",
+      toolName: "switch_tax_regime",
+      domain: "company",
+      actionSummary: "Switch tax regime",
+      targetCompanyId: "org_in",
+      companyMatchJson: null,
+      argsJson: { tax_regime: "INDIA_GST" },
+      dryRunPreviewJson: {
+        checks: { rbacOk: true, periodLockOk: true, tenantOwnershipOk: true, companyMatched: true },
+      },
+      status: "PENDING",
+      resultJson: null,
+      errorMessage: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      decidedAt: null,
+      createdAt: new Date(),
+    };
+
+    vi.spyOn(prisma.botPendingAction, "findFirst").mockResolvedValue(mockPending as never);
+    // Simulate DB atomic compare-and-swap: first caller gets count=1, second concurrent caller gets count=0
+    vi.spyOn(prisma.botPendingAction, "updateMany")
+      .mockResolvedValueOnce({ count: 1 } as never)
+      .mockResolvedValueOnce({ count: 0 } as never);
+    vi.spyOn(prisma.botPendingAction, "update").mockResolvedValue({ ...mockPending, status: "APPROVED" } as never);
+    vi.spyOn(prisma.organization, "findUniqueOrThrow").mockResolvedValue({
+      id: "org_in",
+      name: "Apex Tech India Pvt Ltd",
+      legalName: "Apex Tech India Private Limited",
+      baseCurrencyCode: "INR",
+      activeTaxRegime: "INDIA_GST",
+      gstin: "27AABCA1234F1Z5",
+      pan: "AABCA1234F",
+      ein: null,
+      vatNumber: null,
+    } as never);
+    vi.spyOn(prisma.organizationMembership, "findMany").mockResolvedValue([] as never);
+    const orgUpdateSpy = vi.spyOn(prisma.organization, "update").mockResolvedValue({
+      id: "org_in",
+      name: "Apex Tech India Pvt Ltd",
+      activeTaxRegime: "INDIA_GST",
+    } as never);
+    vi.spyOn(prisma.editLog, "findFirst").mockResolvedValue({ version: 1 } as never);
+    vi.spyOn(prisma.editLog, "create").mockResolvedValue({ id: "el_1" } as never);
+
+    const session = makeMockCtx().session;
+    const [first, second] = await Promise.allSettled([
+      decidePendingAction({ pendingActionId: "pa_race_1", decision: "APPROVE", session }),
+      decidePendingAction({ pendingActionId: "pa_race_1", decision: "APPROVE", session }),
+    ]);
+
+    expect(first.status).toBe("fulfilled");
+    expect(second.status).toBe("rejected");
+    expect(orgUpdateSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses to commit a BotPendingAction whose stored dry-run periodLockOk guardrail failed", async () => {
+    const lockedPending = {
+      id: "pa_locked_1",
+      sessionId: null,
+      organizationId: "org_in",
+      userId: "user_1",
+      toolName: "post_voucher",
+      domain: "accounting",
+      actionSummary: "Post voucher into locked period",
+      targetCompanyId: "org_in",
+      companyMatchJson: null,
+      argsJson: {},
+      dryRunPreviewJson: {
+        warnings: ["Period Apr 2026 is locked."],
+        checks: { rbacOk: true, periodLockOk: false, tenantOwnershipOk: true, companyMatched: true },
+      },
+      status: "PENDING",
+      resultJson: null,
+      errorMessage: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      decidedAt: null,
+      createdAt: new Date(),
+    };
+
+    vi.spyOn(prisma.botPendingAction, "findFirst").mockResolvedValueOnce(lockedPending as never);
+    vi.spyOn(prisma.botPendingAction, "updateMany").mockResolvedValueOnce({ count: 1 } as never);
+    const updateSpy = vi
+      .spyOn(prisma.botPendingAction, "update")
+      .mockResolvedValueOnce({ ...lockedPending, status: "FAILED" } as never);
+
+    await expect(
+      decidePendingAction({
+        pendingActionId: "pa_locked_1",
+        decision: "APPROVE",
+        session: makeMockCtx().session,
+      })
+    ).rejects.toThrow(/Period Apr 2026 is locked/);
+    expect(updateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: "pa_locked_1" },
+        data: expect.objectContaining({ status: "FAILED" }),
+      })
+    );
+  });
+
+  it("MCP /api/mcp returns 202 for notifications, enforces mcp:read on resources/read, and matches Python companion tool lists", async () => {
+    const issued = generateRawApiToken();
+    const tokenWithoutRead = {
+      id: "tok_no_read",
+      organizationId: "org_in",
+      userId: "user_1",
+      name: "Stage Only",
+      tokenPrefix: issued.prefix,
+      tokenHash: issued.hash,
+      scopesJson: ["mcp:stage_write"],
+      lastUsedAt: null,
+      expiresAt: null,
+      revokedAt: null,
+      createdAt: new Date(),
+      user: {
+        id: "user_1",
+        organizationId: "org_in",
+        email: "cfo@apextech.in",
+        passwordHash: "x",
+        fullName: "Priya Sharma",
+        role: "OWNER",
+        preferredUxMode: "MODERN",
+        isActive: true,
+        lastLoginAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    };
+    vi.spyOn(prisma.apiToken, "findUnique").mockResolvedValue(tokenWithoutRead as never);
+    vi.spyOn(prisma.organizationMembership, "findUnique").mockResolvedValue({
+      id: "mem_1",
+      userId: "user_1",
+      organizationId: "org_in",
+      role: "OWNER",
+      isDefault: true,
+      createdAt: new Date(),
+    } as never);
+    vi.spyOn(prisma.apiToken, "update").mockResolvedValue(tokenWithoutRead as never);
+
+    // 1) Notification returns HTTP 202 Accepted
+    const notifRes = await mcpPost(
+      new Request("http://localhost:3000/api/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${issued.rawToken}` },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      })
+    );
+    expect(notifRes.status).toBe(202);
+
+    // 2) resources/read without mcp:read scope is rejected with -32003
+    const resRead = await mcpPost(
+      new Request("http://localhost:3000/api/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${issued.rawToken}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 9,
+          method: "resources/read",
+          params: { uri: "primecore://company/context" },
+        }),
+      })
+    );
+    const resReadJson = await resRead.json();
+    expect(resReadJson.error?.code).toBe(-32003);
+
+    // 3) Verify Python companion script READ_TOOLS & WRITE_TOOLS stay in exact lockstep with TypeScript registry
+    const pyText = fs.readFileSync(path.resolve(process.cwd(), "scripts/agy_erp_agent.py"), "utf8");
+    const pyReadBlock = pyText.match(/READ_TOOLS\s*=\s*\[([\s\S]*?)\]/)?.[1] ?? "";
+    const pyWriteBlock = pyText.match(/WRITE_TOOLS\s*=\s*\[([\s\S]*?)\]/)?.[1] ?? "";
+    const pyReads = [...pyReadBlock.matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]).sort();
+    const pyWrites = [...pyWriteBlock.matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]).sort();
+
+    expect(pyReads).toEqual([...getReadToolNames()].sort());
+    expect(pyWrites).toEqual([...getWriteToolNames(), "approve_pending_action"].sort());
+  });
+});
