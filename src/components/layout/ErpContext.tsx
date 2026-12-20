@@ -43,6 +43,8 @@ interface ErpContextValue {
   setCompanyModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
   mobileNavOpen: boolean;
   setMobileNavOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  sidebarOpen: boolean;
+  toggleSidebar: () => void;
 }
 
 const ErpContext = createContext<ErpContextValue | null>(null);
@@ -76,6 +78,19 @@ export function ErpProvider({
   const [calcOpen, setCalcOpen] = useState(false);
   const [companyModalOpen, setCompanyModalOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  const toggleSidebar = useCallback(() => {
+    setSidebarOpen((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("primecore_sidebar_open", next ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const setActiveFiscalYearId = useCallback((id: string) => {
     setActiveFiscalYearIdState(id);
@@ -91,6 +106,10 @@ export function ErpProvider({
       const saved = window.localStorage.getItem("primecore_active_fy");
       if (saved && fiscalYears.some((fy) => fy.id === saved)) {
         setActiveFiscalYearIdState(saved);
+      }
+      const savedSidebar = window.localStorage.getItem("primecore_sidebar_open");
+      if (savedSidebar === "0") {
+        setSidebarOpen(false);
       }
     } catch {
       // ignore
@@ -150,6 +169,8 @@ export function ErpProvider({
         setCompanyModalOpen,
         mobileNavOpen,
         setMobileNavOpen,
+        sidebarOpen,
+        toggleSidebar,
       }}
     >
       {children}

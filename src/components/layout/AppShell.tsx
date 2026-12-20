@@ -10,7 +10,7 @@ import { GATEWAY_SECTIONS } from "@/lib/erp/report-catalog";
 import { cn } from "@/lib/utils";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const { uxMode, setAltCOpen } = useErp();
+  const { uxMode, setAltCOpen, sidebarOpen } = useErp();
   const pathname = usePathname();
 
   return (
@@ -30,7 +30,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </main>
 
         {/* Right-Hand Gateway Panel in Power Mode (Unified Design Dialect, Independent Scroll) */}
-        {uxMode === "POWER" && (
+        {uxMode === "POWER" && sidebarOpen && (
           <aside className="no-print hidden h-full w-60 shrink-0 flex-col border-l border-border bg-sidebar lg:flex">
             <div className="flex h-9 shrink-0 items-center justify-between border-b border-border px-3">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-foreground">

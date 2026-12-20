@@ -13,6 +13,8 @@ import {
   Calculator,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   ClipboardCheck,
   Clock,
   Cog,
@@ -36,6 +38,8 @@ import {
   Menu,
   Moon,
   PackageCheck,
+  PanelLeftClose,
+  PanelLeftOpen,
   PieChart,
   ReceiptText,
   RefreshCw,
@@ -159,6 +163,8 @@ export function TopBar() {
     setCompanyModalOpen,
     mobileNavOpen,
     setMobileNavOpen,
+    sidebarOpen,
+    toggleSidebar,
   } = useErp();
   const [dark, setDark] = useState(false);
   const router = useRouter();
@@ -208,6 +214,23 @@ export function TopBar() {
           aria-label={mobileNavOpen ? "Close navigation menu" : "Open navigation menu"}
         >
           {mobileNavOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+        </Button>
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="hidden h-7 w-7 text-muted-foreground hover:text-foreground md:inline-flex"
+          onClick={toggleSidebar}
+          title={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+          aria-label={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+          aria-pressed={!sidebarOpen}
+        >
+          {sidebarOpen ? (
+            <PanelLeftClose className="h-4 w-4" />
+          ) : (
+            <PanelLeftOpen className="h-4 w-4" />
+          )}
         </Button>
 
         <Link
@@ -429,10 +452,27 @@ function SidebarNavContent({ onNavigate }: { onNavigate?: () => void }) {
     return Array.from(map.entries());
   }, [filter]);
 
+  const allCollapsed = useMemo(
+    () => sections.length > 0 && sections.every(([section]) => Boolean(collapsed[section])),
+    [sections, collapsed]
+  );
+
+  function handleToggleAllSections() {
+    if (allCollapsed) {
+      setCollapsed({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const [section] of sections) {
+        next[section] = true;
+      }
+      setCollapsed(next);
+    }
+  }
+
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {/* Sidebar Quick Filter */}
-      <div className="shrink-0 border-b border-border/70 p-2.5">
+      {/* Sidebar Quick Filter & Expand/Collapse All */}
+      <div className="shrink-0 space-y-2 border-b border-border/70 p-2.5">
         <div className="relative">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
           <input
@@ -454,6 +494,31 @@ function SidebarNavContent({ onNavigate }: { onNavigate?: () => void }) {
             </button>
           )}
         </div>
+        {!filter && sections.length > 0 && (
+          <div className="flex items-center justify-between px-0.5">
+            <span className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+              Menus ({sections.length})
+            </span>
+            <button
+              type="button"
+              onClick={handleToggleAllSections}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              title={allCollapsed ? "Expand all sub-menus" : "Collapse all sub-menus"}
+            >
+              {allCollapsed ? (
+                <>
+                  <ChevronsUpDown className="h-3 w-3" />
+                  <span>Expand All</span>
+                </>
+              ) : (
+                <>
+                  <ChevronsDownUp className="h-3 w-3" />
+                  <span>Collapse All</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Independently Scrollable Domain Groups */}
@@ -467,8 +532,7 @@ function SidebarNavContent({ onNavigate }: { onNavigate?: () => void }) {
           </div>
         ) : (
           sections.map(([section, items]) => {
-            const hasActive = items.some((i) => isNavItemActive(pathname, i.href));
-            const isCollapsed = !filter && !hasActive && Boolean(collapsed[section]);
+            const isCollapsed = !filter && Boolean(collapsed[section]);
             return (
               <div key={section} className="space-y-0.5">
                 <button
@@ -538,7 +602,7 @@ function SidebarNavContent({ onNavigate }: { onNavigate?: () => void }) {
 }
 
 export function ModernSidebar({ mobileOnly = false }: { mobileOnly?: boolean }) {
-  const { mobileNavOpen, setMobileNavOpen } = useErp();
+  const { mobileNavOpen, setMobileNavOpen, sidebarOpen } = useErp();
 
   useEffect(() => {
     if (!mobileNavOpen) return;
@@ -555,7 +619,7 @@ export function ModernSidebar({ mobileOnly = false }: { mobileOnly?: boolean }) 
   return (
     <>
       {/* Desktop Independent-Scroll Sidebar */}
-      {!mobileOnly && (
+      {!mobileOnly && sidebarOpen && (
         <aside className="no-print hidden h-full w-60 shrink-0 flex-col border-r border-border bg-sidebar md:flex">
           <SidebarNavContent />
         </aside>
