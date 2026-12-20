@@ -31,7 +31,8 @@ import {
   getWriteToolNames,
   validateToolCatalogIdentifiers,
 } from "@/lib/bot/tool-registry";
-import { DeterministicToolConnection, GeminiByokConnection } from "@/lib/bot/connections";
+import { DeterministicToolConnection, GeminiByokConnection, extractPartyDetails } from "@/lib/bot/connections";
+import { parseInlineMarkdown } from "@/lib/bot/inline-markdown";
 import { generateRawApiToken, hashApiToken, hasTokenScope } from "@/lib/bot/api-token";
 import { inspectUploadedData, validateAttachmentSize } from "@/lib/bot/ingestion";
 import { getErpTool } from "@/lib/bot/tool-registry";
@@ -1103,5 +1104,198 @@ describe("PrimeBot Hardening & Adversarial Regression Suite", () => {
 
     expect(pyReads).toEqual([...getReadToolNames()].sort());
     expect(pyWrites).toEqual([...getWriteToolNames(), "approve_pending_action"].sort());
+  });
+});
+
+describe("PrimeBot Live-Browser Polish: Inline Markdown & Zero-Key Entity Pre-filling", () => {
+  it("parses **bold**, `code`, and *italic* cleanly without stripping math, snake_case, or escaping raw HTML", () => {
+    const staged = parseInlineMarkdown(
+      "Staged dry-run preview for **Apex Tech India**: run `create_party`. Click **Approve & Post**."
+    );
+    expect(staged).toEqual([
+      { type: "text", text: "Staged dry-run preview for " },
+      { type: "bold", text: "Apex Tech India" },
+      { type: "text", text: ": run " },
+      { type: "code", text: "create_party" },
+      { type: "text", text: ". Click " },
+      { type: "bold", text: "Approve & Post" },
+      { type: "text", text: "." },
+    ]);
+
+    expect(parseInlineMarkdown("")).toEqual([]);
+    expect(parseInlineMarkdown("2 * 3 * 4 = 24")).toEqual([{ type: "text", text: "2 * 3 * 4 = 24" }]);
+    expect(parseInlineMarkdown("Check *CFO Health Brief* & <script>alert(1)</script>")).toEqual([
+      { type: "text", text: "Check " },
+      { type: "italic", text: "CFO Health Brief" },
+      { type: "text", text: " & <script>alert(1)</script>" },
+    ]);
+    expect(parseInlineMarkdown("Unmatched **bold and `code")).toEqual([
+      { type: "text", text: "Unmatched **bold and `code" },
+    ]);
+    expect(parseInlineMarkdown("**2 * 3 = 6**")).toEqual([{ type: "bold", text: "2 * 3 = 6" }]);
+  });
+
+  it("extracts party name, code, type, email, and tax ID from natural prompts in Zero-Key mode", async () => {
+    const conn = new DeterministicToolConnection();
+    const ctx = makeMockCtx();
+
+    // 1) Full prompt with name + code -> stages create_party immediately with exact args
+    const fullPlan = await conn.planTurn({
+      prompt: "Create customer Orbit Demo Systems with code CUST-ORB99",
+      history: [],
+      ctx,
+    });
+    expect(fullPlan.toolCalls).toEqual([
+      {
+        toolName: "create_party",
+        args: {
+          code: "CUST-ORB99",
+          name: "Orbit Demo Systems",
+          party_type: "CUSTOMER",
+        },
+      },
+    ]);
+
+    // 2) Vendor with comma-separated code, email, and GSTIN
+    const vendorPlan = await conn.planTurn({
+      prompt: "Add vendor Horizon Logistics Pvt Ltd, code: VEND-501, email: ap@horizon.in, GSTIN 27AABCA1234F1Z5",
+      history: [],
+      ctx,
+    });
+    expect(vendorPlan.toolCalls).toEqual([
+      {
+        toolName: "create_party",
+        args: {
+          code: "VEND-501",
+          name: "Horizon Logistics Pvt Ltd",
+          party_type: "VENDOR",
+          tax_id: "27AABCA1234F1Z5",
+          email: "ap@horizon.in",
+        },
+      },
+    ]);
+
+    // 3) Name only (no explicit code) -> pre-fills follow-up form Party Name instead of leaving blank
+    const nameOnlyPlan = await conn.planTurn({
+      prompt: "Create customer Orbit Demo Systems.",
+      history: [],
+      ctx,
+    });
+    expect(nameOnlyPlan.toolCalls).toEqual([]);
+    const nameOnlyForm = nameOnlyPlan.followUpBlocks?.[0];
+    expect(nameOnlyForm?.type).toBe("follow_up_form");
+    if (nameOnlyForm?.type === "follow_up_form") {
+      expect(nameOnlyForm.fields.find((f) => f.name === "name")?.defaultValue).toBe("Orbit Demo Systems");
+    }
+
+    // 4) Code only (no name) -> pre-fills code and keeps Party Name empty
+    const codeOnlyPlan = await conn.planTurn({
+      prompt: "Create a customer with code CUST-77",
+      history: [],
+      ctx,
+    });
+    expect(codeOnlyPlan.toolCalls).toEqual([]);
+    const codeOnlyForm = codeOnlyPlan.followUpBlocks?.[0];
+    expect(codeOnlyForm?.type).toBe("follow_up_form");
+    if (codeOnlyForm?.type === "follow_up_form") {
+      expect(codeOnlyForm.fields.find((f) => f.name === "code")?.defaultValue).toBe("CUST-77");
+      expect(codeOnlyForm.fields.find((f) => f.name === "name")?.defaultValue).toBe("");
+    }
+
+    // 5) Generic prompt -> leaves Party Name empty
+    const generic = extractPartyDetails("Create a new customer");
+    expect(generic.name).toBeNull();
+    expect(generic.code).toBeNull();
+    expect(generic.partyType).toBe("CUSTOMER");
+
+    // 6) Both customer & vendor + corporate abbreviation period preserved
+    const both = extractPartyDetails("Add customer & vendor Dual Partner Inc. with code dual-01");
+    expect(both).toEqual({
+      partyType: "BOTH",
+      name: "Dual Partner Inc.",
+      code: "DUAL-01",
+      taxId: null,
+      email: null,
+    });
+
+    // 7) Adversarial names: prefixes like Code/Pan/Ein, apostrophes, quoted commas, colons, "with", "and code", reversed order
+    expect(extractPartyDetails("Create customer CodeCraft Systems with code CUST-CC1")).toEqual({
+      partyType: "CUSTOMER",
+      name: "CodeCraft Systems",
+      code: "CUST-CC1",
+      taxId: null,
+      email: null,
+    });
+    expect(extractPartyDetails("Create customer Panoramic Logistics with code CUST-101")).toEqual({
+      partyType: "CUSTOMER",
+      name: "Panoramic Logistics",
+      code: "CUST-101",
+      taxId: null,
+      email: null,
+    });
+    expect(extractPartyDetails("Create customer Pan Pacific Logistics with code CUST-PAN1")).toEqual({
+      partyType: "CUSTOMER",
+      name: "Pan Pacific Logistics",
+      code: "CUST-PAN1",
+      taxId: null,
+      email: null,
+    });
+    expect(extractPartyDetails("Create customer Einsteinium Labs with code CUST-E1")).toEqual({
+      partyType: "CUSTOMER",
+      name: "Einsteinium Labs",
+      code: "CUST-E1",
+      taxId: null,
+      email: null,
+    });
+    expect(extractPartyDetails("Create customer O'Reilly Media with code CUST-OR1")).toEqual({
+      partyType: "CUSTOMER",
+      name: "O'Reilly Media",
+      code: "CUST-OR1",
+      taxId: null,
+      email: null,
+    });
+    expect(
+      extractPartyDetails('Create customer "Orbit Demo Systems, Inc." with code CUST-ORB99')
+    ).toEqual({
+      partyType: "CUSTOMER",
+      name: "Orbit Demo Systems, Inc.",
+      code: "CUST-ORB99",
+      taxId: null,
+      email: null,
+    });
+    expect(extractPartyDetails("Create customer: Orbit Demo Systems, code CUST-ORB99")).toEqual({
+      partyType: "CUSTOMER",
+      name: "Orbit Demo Systems",
+      code: "CUST-ORB99",
+      taxId: null,
+      email: null,
+    });
+    expect(
+      extractPartyDetails("Create customer Design with Purpose LLC with code CUST-DWP1")
+    ).toEqual({
+      partyType: "CUSTOMER",
+      name: "Design with Purpose LLC",
+      code: "CUST-DWP1",
+      taxId: null,
+      email: null,
+    });
+    expect(
+      extractPartyDetails("Create customer Orbit Demo Systems and code CUST-ORB99")
+    ).toEqual({
+      partyType: "CUSTOMER",
+      name: "Orbit Demo Systems",
+      code: "CUST-ORB99",
+      taxId: null,
+      email: null,
+    });
+    expect(
+      extractPartyDetails("Create customer with code CUST-ORB99 named Orbit Demo Systems")
+    ).toEqual({
+      partyType: "CUSTOMER",
+      name: "Orbit Demo Systems",
+      code: "CUST-ORB99",
+      taxId: null,
+      email: null,
+    });
   });
 });

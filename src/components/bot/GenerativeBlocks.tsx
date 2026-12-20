@@ -32,9 +32,27 @@ import {
 } from "recharts";
 import { Button } from "@/components/ui/button";
 import { Badge, Input, Label, Select } from "@/components/ui/input";
+import { InlineMarkdown } from "@/components/bot/InlineMarkdown";
 import { formatCompactCurrency } from "@/lib/decimal";
 import { cn } from "@/lib/utils";
 import type { ExportDataset, GenerativeBlock } from "@/lib/bot/types";
+
+export const RECHARTS_TOOLTIP_PROPS = {
+  contentStyle: {
+    backgroundColor: "hsl(var(--popover))",
+    border: "1px solid hsl(var(--border))",
+    color: "hsl(var(--popover-foreground))",
+    borderRadius: "8px",
+    fontSize: "12px",
+  },
+  labelStyle: {
+    color: "hsl(var(--popover-foreground))",
+    fontWeight: 600,
+  },
+  itemStyle: {
+    color: "hsl(var(--popover-foreground))",
+  },
+} as const;
 
 interface BlockCallbacks {
   onSendPrompt: (prompt: string, opts?: { confirmedCompanyId?: string }) => void;
@@ -221,7 +239,9 @@ function FollowUpFormBlock({
           <Sparkles className="h-3.5 w-3.5 text-primary" />
           <span>{block.title}</span>
         </div>
-        <p className="mt-0.5 text-xs text-muted-foreground">{block.description}</p>
+        <p className="mt-0.5 text-xs text-muted-foreground">
+          <InlineMarkdown text={block.description} />
+        </p>
       </div>
 
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -340,7 +360,11 @@ export function GenerativeBlockRenderer({
                   stroke="hsl(var(--muted-foreground))"
                   tickFormatter={(v) => formatCompactCurrency(v, cc)}
                 />
-                <Tooltip formatter={(val) => formatCompactCurrency(Number(val), cc)} />
+                <Tooltip
+                  {...RECHARTS_TOOLTIP_PROPS}
+                  cursor={{ stroke: "hsl(var(--muted-foreground))" }}
+                  formatter={(val) => formatCompactCurrency(Number(val), cc)}
+                />
                 <Legend wrapperStyle={{ fontSize: 11 }} />
                 {block.series.map((s) => (
                   <Area
@@ -363,7 +387,11 @@ export function GenerativeBlockRenderer({
                   stroke="hsl(var(--muted-foreground))"
                   tickFormatter={(v) => formatCompactCurrency(v, cc)}
                 />
-                <Tooltip formatter={(val) => formatCompactCurrency(Number(val), cc)} />
+                <Tooltip
+                  {...RECHARTS_TOOLTIP_PROPS}
+                  cursor={{ fill: "hsl(var(--muted) / 0.35)" }}
+                  formatter={(val) => formatCompactCurrency(Number(val), cc)}
+                />
                 <Legend wrapperStyle={{ fontSize: 11 }} />
                 {block.series.slice(0, 2).map((s) => (
                   <Bar key={s.key} dataKey={s.key} name={s.label} fill={s.color} radius={[4, 4, 0, 0]} />
@@ -387,7 +415,11 @@ export function GenerativeBlockRenderer({
                   stroke="hsl(var(--muted-foreground))"
                   tickFormatter={(v) => formatCompactCurrency(v, cc)}
                 />
-                <Tooltip formatter={(val) => formatCompactCurrency(Number(val), cc)} />
+                <Tooltip
+                  {...RECHARTS_TOOLTIP_PROPS}
+                  cursor={{ fill: "hsl(var(--muted) / 0.35)" }}
+                  formatter={(val) => formatCompactCurrency(Number(val), cc)}
+                />
                 <Legend wrapperStyle={{ fontSize: 11 }} />
                 {block.series.map((s) => (
                   <Bar key={s.key} dataKey={s.key} name={s.label} fill={s.color} radius={[4, 4, 0, 0]} />
@@ -486,7 +518,9 @@ export function GenerativeBlockRenderer({
             <div className="text-xs font-semibold text-foreground">
               Target Company Verification Required ({match.status.replace(/_/g, " ")})
             </div>
-            <p className="text-xs text-muted-foreground">{match.reasons.join(" ")}</p>
+            <p className="text-xs text-muted-foreground">
+              <InlineMarkdown text={match.reasons.join(" ")} />
+            </p>
           </div>
         </div>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -552,9 +586,13 @@ export function GenerativeBlockRenderer({
           <div>
             <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
               <ShieldCheck className="h-4 w-4 text-primary" />
-              <span>{block.preview.headline}</span>
+              <span>
+                <InlineMarkdown text={block.preview.headline} />
+              </span>
             </div>
-            <p className="mt-0.5 text-xs text-muted-foreground">{block.actionSummary}</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              <InlineMarkdown text={block.actionSummary} />
+            </p>
           </div>
           <Badge
             variant={
@@ -605,7 +643,7 @@ export function GenerativeBlockRenderer({
 
         {block.preview.warnings && block.preview.warnings.length > 0 && (
           <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-            {block.preview.warnings.join(" • ")}
+            <InlineMarkdown text={block.preview.warnings.join(" • ")} />
           </div>
         )}
 
@@ -676,7 +714,9 @@ export function GenerativeBlockRenderer({
 
         {live?.summary && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs text-emerald-700 dark:text-emerald-300">
-            <span>{live.summary}</span>
+            <span>
+              <InlineMarkdown text={live.summary} />
+            </span>
             {live.href && (
               <Link href={live.href} className="inline-flex items-center gap-1 font-semibold underline">
                 Open Record <ArrowRight className="h-3 w-3" />
@@ -792,9 +832,13 @@ export function GenerativeBlockRenderer({
                   >
                     {rec.priority}
                   </Badge>
-                  <span>{rec.title}</span>
+                  <span>
+                    <InlineMarkdown text={rec.title} />
+                  </span>
                 </div>
-                <div className="text-[11px] text-muted-foreground">{rec.impact}</div>
+                <div className="text-[11px] text-muted-foreground">
+                  <InlineMarkdown text={rec.impact} />
+                </div>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
                 {rec.actionPrompt && (

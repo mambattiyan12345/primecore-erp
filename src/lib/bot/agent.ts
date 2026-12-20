@@ -533,7 +533,7 @@ export class ErpAgent {
     }
 
     if (plan.fallbackReason) {
-      finalContent = `${finalContent}\n\n_${plan.fallbackReason}_`;
+      finalContent = `${finalContent}\n\n*${plan.fallbackReason}*`;
     }
 
     const savedMsg = await conversation.appendMessage({

@@ -8,7 +8,7 @@ import { PrimeBotWorkspace } from "@/components/bot/PrimeBotWorkspace";
 
 export default function PrimeBotAssistantPage() {
   return (
-    <div className="space-y-4">
+    <div className="flex flex-col gap-4">
       <PageHeader
         title="PrimeBot AI ERP Command Center"
         description="Autonomous ERP assistant, universal multi-company data ingestion, CFO health analytics, and multi-format report exports across all 14 PrimeCore modules."

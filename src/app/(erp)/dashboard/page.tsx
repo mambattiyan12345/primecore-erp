@@ -84,6 +84,7 @@ export default function DashboardPage() {
     altCOpen,
     helpOpen,
     companyModalOpen,
+    botDrawerOpen,
   } = useErp();
   const [summary, setSummary] = useState<FinancialSummary | null>(null);
   const [voucherCount, setVoucherCount] = useState<number>(0);
@@ -92,7 +93,7 @@ export default function DashboardPage() {
 
   useEffect(() => {
     if (uxMode !== "POWER") return;
-    const anyModalOpen = goToOpen || findOpen || altCOpen || helpOpen || companyModalOpen;
+    const anyModalOpen = goToOpen || findOpen || altCOpen || helpOpen || companyModalOpen || botDrawerOpen;
     if (anyModalOpen) return;
 
     const gatewayMap: Record<string, string> = {
@@ -128,7 +129,7 @@ export default function DashboardPage() {
     }
     window.addEventListener("keydown", onGatewayKey);
     return () => window.removeEventListener("keydown", onGatewayKey);
-  }, [uxMode, goToOpen, findOpen, altCOpen, helpOpen, companyModalOpen, router]);
+  }, [uxMode, goToOpen, findOpen, altCOpen, helpOpen, companyModalOpen, botDrawerOpen, router]);
 
   useEffect(() => {
     let active = true;

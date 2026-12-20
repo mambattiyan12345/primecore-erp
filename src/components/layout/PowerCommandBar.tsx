@@ -24,6 +24,7 @@ import {
 import { Field, Input, Select, Badge } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { TAX_REGIMES } from "@/lib/tax/regimes";
+import { isAltKeyShortcut } from "@/lib/ui/nav-utils";
 import type { SupportedTaxRegime } from "@/types/tax";
 
 const POWER_SHORTCUTS = [
@@ -197,24 +198,28 @@ export function PowerCommandBar() {
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if ((e.altKey && e.key.toLowerCase() === "g") || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k")) {
+      if (isAltKeyShortcut(e, "a")) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        setGoToOpen(false);
+        setFindOpen(false);
+        setBotDrawerOpen((prev) => !prev);
+        return;
+      }
+      if (isAltKeyShortcut(e, "g") || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k")) {
         e.preventDefault();
         setFindOpen(false);
         setGoToOpen((prev) => !prev);
         return;
       }
-      if (e.altKey && e.key.toLowerCase() === "f") {
+      if (isAltKeyShortcut(e, "f")) {
         e.preventDefault();
         setGoToOpen(false);
         setFindOpen((prev) => !prev);
         return;
       }
-      if (e.altKey && e.key.toLowerCase() === "a") {
-        e.preventDefault();
-        setBotDrawerOpen((prev) => !prev);
-        return;
-      }
-      if (e.altKey && e.key.toLowerCase() === "c") {
+      if (isAltKeyShortcut(e, "c")) {
         e.preventDefault();
         setAltCOpen((prev) => !prev);
         return;
@@ -683,6 +688,16 @@ export function PowerCommandBar() {
                 Alt+C
               </kbd>
               <span>Master</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setBotDrawerOpen((prev) => !prev)}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <kbd className="rounded border border-border bg-muted px-1 font-mono text-[10px] font-semibold text-primary dark:text-indigo-300">
+                Alt+A
+              </kbd>
+              <span>PrimeBot</span>
             </button>
           </div>
 

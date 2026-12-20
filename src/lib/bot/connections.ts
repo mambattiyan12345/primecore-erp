@@ -58,6 +58,84 @@ function extractQuotedOrAfter(text: string, regex: RegExp): string | null {
   return m?.[1]?.trim() || null;
 }
 
+export interface ExtractedPartyDetails {
+  partyType: "CUSTOMER" | "VENDOR" | "BOTH";
+  name: string | null;
+  code: string | null;
+  taxId: string | null;
+  email: string | null;
+}
+
+export function extractPartyDetails(prompt: string): ExtractedPartyDetails {
+  const q = prompt.trim();
+  const lower = q.toLowerCase();
+
+  const isBoth =
+    /\b(customer\s*(?:and|&|\/)\s*vendor|vendor\s*(?:and|&|\/)\s*customer)\b/i.test(lower);
+  const partyType: "CUSTOMER" | "VENDOR" | "BOTH" = isBoth
+    ? "BOTH"
+    : /\b(vendor|supplier)\b/i.test(lower)
+      ? "VENDOR"
+      : "CUSTOMER";
+
+  const emailMatch = q.match(/\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/);
+  const email = emailMatch?.[1] ?? null;
+
+  const codeMatch = q.match(
+    /\b(?:with\s+)?(?:party\s+|customer\s+|vendor\s+)?code(?:\s*(?:(?:is|as)\b|=|:)\s*|\s+)["']?([A-Za-z0-9][A-Za-z0-9_-]{1,31})["']?(?=\b|["',;)\s]|$)/i
+  );
+  const rawCode = codeMatch?.[1] ?? null;
+  const codeBlocklist = /^(?:and|or|with|for|named|called|name|email|gstin|tax|vat|ein|pan|is|as|a|an|the)$/i;
+  const code = rawCode && !codeBlocklist.test(rawCode) ? rawCode.toUpperCase() : null;
+
+  const taxMatch = q.match(
+    /\b(?:gstin|tax\s*id|vat(?:\s*(?:no\.?|number|id))?|ein|pan)(?:\s*(?:(?:is|as)\b|=|:)\s*|\s+)["']?((?=[A-Za-z0-9-]*\d)[A-Za-z0-9-]{6,25})["']?(?=\b|["',;)\s]|$)/i
+  );
+  const taxId = taxMatch?.[1]?.toUpperCase() ?? null;
+
+  const fieldStop =
+    "(?=\\s*(?:[,;]|\\(|$|(?:\\b(?:with|and)\\s+)?(?:(?:(?:a|the|party|customer|vendor)\\s+)?\\bcode(?:\\s*(?:(?:is|as)\\b|=|:)|\\s+)|\\bemail\\b|\\b[A-Za-z0-9._%+-]+@|\\b(?:gstin|tax\\s*id)\\b|\\b(?:vat(?:\\s*(?:no\\.?|number|id))?|ein|pan)(?:\\s*(?:(?:is|as)\\b|=|:)\\s*|\\s+)[\"']?(?=[A-Za-z0-9-]*\\d)[A-Za-z0-9-]{6,25})))";
+
+  const namedQuotedRe = /\b(?:named|called|name\s*(?:is|=|:))\s*"([^"\n]+)"/i;
+  const namedUnquotedRe = new RegExp(
+    `\\b(?:named|called|name\\s*(?:is|=|:))\\s+([^"\\n,;]+?)${fieldStop}`,
+    "i"
+  );
+  const entityPrefix =
+    "\\b(?:customer\\s*(?:and|&|\\/)\\s*vendor|vendor\\s*(?:and|&|\\/)\\s*customer|customer|vendor|party|supplier|client)(?:\\s+master|\\s+record|\\s+account)?(?:\\s*[:=-]\\s*|\\s+)";
+  const afterEntityQuotedRe = new RegExp(`${entityPrefix}"([^"\\n]+)"`, "i");
+  const afterEntityUnquotedRe = new RegExp(`${entityPrefix}([^"\\n,;]+?)${fieldStop}`, "i");
+
+  let rawName: string | null = null;
+  const match =
+    q.match(namedQuotedRe) ??
+    q.match(namedUnquotedRe) ??
+    q.match(afterEntityQuotedRe) ??
+    q.match(afterEntityUnquotedRe);
+  if (match?.[1]) {
+    rawName = match[1];
+  }
+
+  let name: string | null = null;
+  if (rawName) {
+    let cleaned = rawName
+      .replace(/^["'\s:=-]+|["'\s,;:-]+$/g, "")
+      .replace(/^(?:for|as|to|named|called)\s+/i, "")
+      .trim();
+    // Strip trailing sentence period unless part of a corporate abbreviation (Co., Inc., Ltd., Pvt., Corp.)
+    if (cleaned.endsWith(".") && !/\b(?:Co|Inc|Ltd|Pvt|Corp|LLC|LLP)\.$/i.test(cleaned)) {
+      cleaned = cleaned.replace(/\.+$/, "").trim();
+    }
+    const genericBlocklist =
+      /^(?:a|an|the|new|master|record|account|entry|details?|profile|please|now|here|with|code|in\s+.+)$/i;
+    if (cleaned.length >= 2 && !genericBlocklist.test(cleaned)) {
+      name = cleaned;
+    }
+  }
+
+  return { partyType, name, code, taxId, email };
+}
+
 /**
  * 100% Free Zero-Key Deterministic Connection Strategy.
  * Intelligently routes prompts & attachments across all 14 ERP domains, extracts slots,
@@ -463,21 +541,54 @@ export class DeterministicToolConnection implements ConnectionStrategy {
 
     // 11) Create Customer or Vendor Party
     if (/\b(create|add|new)\b.*\b(customer|vendor|party|supplier|client)\b/i.test(lower)) {
-      const partyType = /\b(vendor|supplier)\b/i.test(lower) ? "VENDOR" : "CUSTOMER";
+      const extracted = extractPartyDetails(q);
+      const { partyType, name, code, taxId, email } = extracted;
+
+      if (name && code) {
+        return {
+          mode: "DETERMINISTIC",
+          toolCalls: [
+            {
+              toolName: "create_party",
+              args: {
+                code,
+                name,
+                party_type: partyType,
+                ...(taxId ? { tax_id: taxId } : {}),
+                ...(email ? { email } : {}),
+              },
+            },
+          ],
+          estimatedInputTokens: inputTokens,
+          estimatedOutputTokens: 70,
+        };
+      }
+
+      const suggestedCode =
+        code ??
+        `${partyType === "VENDOR" ? "VEND" : "CUST"}-${Math.floor(100 + Math.random() * 899)}`;
+
       return {
         mode: "DETERMINISTIC",
-        replyText: `Enter the ${partyType.toLowerCase()} master details below to preview and stage creation:`,
+        replyText: `Enter the ${partyType === "BOTH" ? "customer/vendor" : partyType.toLowerCase()} master details below to preview and stage creation:`,
         toolCalls: [],
         followUpBlocks: [
           {
             type: "follow_up_form",
             formId: `create_party_${Date.now()}`,
-            title: `Create ${partyType === "VENDOR" ? "Vendor" : "Customer"} Master`,
+            title: `Create ${partyType === "VENDOR" ? "Vendor" : partyType === "BOTH" ? "Customer & Vendor" : "Customer"} Master`,
             description: `Added to ${ctx.organization.name}`,
             toolName: "create_party",
             fields: [
-              { name: "code", label: "Code", type: "text", required: true, defaultValue: `${partyType === "VENDOR" ? "VEND" : "CUST"}-${Math.floor(100 + Math.random() * 899)}` },
-              { name: "name", label: "Party Name", type: "text", required: true, placeholder: "Horizon Logistics Pvt Ltd" },
+              { name: "code", label: "Code", type: "text", required: true, defaultValue: suggestedCode },
+              {
+                name: "name",
+                label: "Party Name",
+                type: "text",
+                required: true,
+                defaultValue: name ?? "",
+                placeholder: "Horizon Logistics Pvt Ltd",
+              },
               {
                 name: "party_type",
                 label: "Type",
@@ -490,8 +601,8 @@ export class DeterministicToolConnection implements ConnectionStrategy {
                   { value: "BOTH", label: "Both" },
                 ],
               },
-              { name: "tax_id", label: "GSTIN / EIN / VAT (Optional)", type: "text" },
-              { name: "email", label: "Email (Optional)", type: "text" },
+              { name: "tax_id", label: "GSTIN / EIN / VAT (Optional)", type: "text", defaultValue: taxId ?? "" },
+              { name: "email", label: "Email (Optional)", type: "text", defaultValue: email ?? "" },
             ],
           },
         ],

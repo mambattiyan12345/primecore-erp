@@ -208,7 +208,7 @@ export function TopBar() {
   return (
     <header className="no-print z-30 flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-3 sm:px-4">
       {/* Left: Brand, Company & Fiscal Year */}
-      <div className="flex min-w-0 items-center gap-2">
+      <div className="flex min-w-0 shrink items-center gap-1.5 xl:gap-2">
         <Button
           type="button"
           variant="ghost"
@@ -252,14 +252,14 @@ export function TopBar() {
         <button
           type="button"
           onClick={() => setCompanyModalOpen(true)}
-          className="hidden h-7 max-w-[190px] items-center gap-1.5 rounded-md border border-border bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent md:inline-flex"
+          className="hidden h-7 min-w-0 max-w-[120px] items-center gap-1.5 rounded-md border border-border bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent md:inline-flex lg:max-w-[140px] xl:max-w-[160px]"
           title={`Switch or Create Company (F3) • Base Currency: ${organization.baseCurrencyCode}`}
         >
           <span className="truncate">{organization.name}</span>
           <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
             {organization.baseCurrencyCode}
           </span>
-          <kbd className="hidden shrink-0 rounded border border-border bg-muted px-1 font-mono text-[9px] text-muted-foreground xl:inline">
+          <kbd className="hidden shrink-0 rounded border border-border bg-muted px-1 font-mono text-[9px] text-muted-foreground 2xl:inline">
             F3
           </kbd>
         </button>
@@ -285,16 +285,17 @@ export function TopBar() {
       </div>
 
       {/* Center: Command Palette & Quick Find */}
-      <div className="hidden min-w-0 items-center gap-1.5 sm:flex">
+      <div className="hidden shrink-0 items-center gap-1.5 sm:flex">
         <button
           type="button"
           onClick={() => setGoToOpen(true)}
-          className="inline-flex h-7 items-center gap-2 rounded-md border border-border bg-background px-2.5 text-xs text-muted-foreground transition-colors hover:border-ring/50 hover:bg-accent hover:text-foreground"
+          className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs text-muted-foreground transition-colors hover:border-ring/50 hover:bg-accent hover:text-foreground"
           title="Open Go To & Command Palette (Cmd+K or Alt+G)"
         >
           <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-          <span className="whitespace-nowrap">Go To reports &amp; modules...</span>
-          <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+          <span className="whitespace-nowrap 2xl:hidden">Go To...</span>
+          <span className="hidden whitespace-nowrap 2xl:inline">Go To reports &amp; modules...</span>
+          <kbd className="hidden rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground xl:inline">
             Alt+G
           </kbd>
         </button>
@@ -303,7 +304,7 @@ export function TopBar() {
           variant="outline"
           size="xs"
           onClick={() => setFindOpen(true)}
-          className="hidden h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground xl:inline-flex"
+          className="hidden h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground 2xl:inline-flex"
           title="Find in masters and transactions (Alt+F)"
         >
           <span>Find</span>
@@ -314,7 +315,7 @@ export function TopBar() {
       </div>
 
       {/* Right: Tax Regime, Mode Toggle, Tools & Account */}
-      <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+      <div className="flex shrink-0 items-center gap-1.5 2xl:gap-2">
         <Button
           type="button"
           variant="ghost"
@@ -390,7 +391,7 @@ export function TopBar() {
           aria-pressed={botDrawerOpen}
         >
           <Sparkles className="h-3.5 w-3.5 shrink-0" />
-          <span className="hidden sm:inline">PrimeBot</span>
+          <span className="hidden lg:inline">PrimeBot</span>
           <kbd
             className={cn(
               "hidden rounded border px-1 font-mono text-[9px] xl:inline",
@@ -436,7 +437,7 @@ export function TopBar() {
           <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary/15 text-[10px] font-semibold text-primary dark:bg-primary/20 dark:text-indigo-300">
             {initials}
           </span>
-          <span className="max-w-[110px] truncate text-xs font-medium text-foreground">
+          <span className="hidden max-w-[96px] truncate text-xs font-medium text-foreground xl:inline 2xl:max-w-[120px]">
             {user.fullName}
           </span>
         </div>

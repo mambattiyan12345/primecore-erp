@@ -13,3 +13,18 @@ export function isNavItemActive(pathname: string, href: string): boolean {
     : cleanHref;
   return normalizedPath === normalizedHref;
 }
+
+/**
+ * Matches an `Alt+<letter>` keyboard shortcut reliably across OS keyboard layouts
+ * (e.g., macOS Option+A emits `key: "å"` with `code: "KeyA"`, while Windows/Linux emit `key: "a"`).
+ * Ignores Ctrl/Meta combos (including AltGr which sets both ctrlKey and altKey).
+ */
+export function isAltKeyShortcut(
+  e: { altKey: boolean; ctrlKey?: boolean; metaKey?: boolean; key?: string; code?: string },
+  letter: string
+): boolean {
+  if (!e.altKey || e.ctrlKey || e.metaKey) return false;
+  const lower = letter.toLowerCase();
+  const expectedCode = `Key${lower.toUpperCase()}`;
+  return (e.key ?? "").toLowerCase() === lower || e.code === expectedCode;
+}

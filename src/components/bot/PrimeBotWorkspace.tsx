@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Badge, Input, Label } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { GenerativeBlockRenderer } from "@/components/bot/GenerativeBlocks";
+import { InlineMarkdown } from "@/components/bot/InlineMarkdown";
 import { TAX_REGIMES } from "@/lib/tax/regimes";
 import { cn } from "@/lib/utils";
 import {
@@ -97,7 +98,7 @@ export function PrimeBotWorkspace({
   mode?: "drawer" | "page";
   onCloseDrawer?: () => void;
 }) {
-  const { organization, fiscalYears, activeFiscalYearId, activeTaxRegime } = useErp();
+  const { organization, fiscalYears, activeFiscalYearId, activeTaxRegime, uxMode } = useErp();
   const pathname = usePathname();
   const activeFy = fiscalYears.find((f) => f.id === activeFiscalYearId);
   const regimeLabel = TAX_REGIMES[activeTaxRegime]?.shortLabel ?? activeTaxRegime;
@@ -116,7 +117,7 @@ export function PrimeBotWorkspace({
   const [attachments, setAttachments] = useState<BotAttachment[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const messageStreamRef = useRef<HTMLDivElement | null>(null);
 
   // Per-session BYOK Gemini Key (stored in sessionStorage only — never sent to DB)
   const [byokOpen, setByokOpen] = useState(false);
@@ -202,7 +203,10 @@ export function PrimeBotWorkspace({
   }, []);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (messages.length === 0 && !sending) return;
+    const container = messageStreamRef.current;
+    if (!container) return;
+    container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
   }, [messages, sending]);
 
   const handleFiles = useCallback(async (fileList: FileList | File[]) => {
@@ -420,10 +424,15 @@ export function PrimeBotWorkspace({
   return (
     <div
       className={cn(
-        "flex min-h-0 flex-1 overflow-hidden",
+        "flex min-h-0 overflow-hidden",
         mode === "page"
-          ? "h-[calc(100vh-11.5rem)] rounded-xl border border-border bg-card shadow-sm"
-          : "h-full flex-col bg-background"
+          ? cn(
+              "rounded-xl border border-border bg-card shadow-sm",
+              uxMode === "POWER"
+                ? "h-[calc(100vh-15.5rem)] min-h-[420px]"
+                : "h-[calc(100vh-13.5rem)] min-h-[460px]"
+            )
+          : "h-full flex-1 flex-col bg-background"
       )}
       onDragOver={(e) => {
         e.preventDefault();
@@ -642,7 +651,7 @@ export function PrimeBotWorkspace({
         )}
 
         {/* Message Stream */}
-        <div className="erp-scroll min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+        <div ref={messageStreamRef} className="erp-scroll min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
           {messagesLoading ? (
             <div className="space-y-3">
               <Skeleton className="h-14 w-3/4" />
@@ -696,7 +705,9 @@ export function PrimeBotWorkspace({
                       : "border border-border bg-background text-foreground"
                   )}
                 >
-                  <div className="whitespace-pre-wrap">{msg.content}</div>
+                  <div className="whitespace-pre-wrap">
+                    {msg.role === "USER" ? msg.content : <InlineMarkdown text={msg.content} />}
+                  </div>
                   {msg.attachments && msg.attachments.length > 0 && (
                     <div className="mt-2 flex flex-wrap gap-1.5">
                       {msg.attachments.map((att, i) => (
@@ -743,7 +754,6 @@ export function PrimeBotWorkspace({
               {error}
             </div>
           )}
-          <div ref={endRef} />
         </div>
 
         {/* Composer */}
@@ -806,7 +816,7 @@ export function PrimeBotWorkspace({
             </Button>
 
             <textarea
-              rows={1}
+              rows={2}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               onPaste={(e) => {
@@ -822,8 +832,12 @@ export function PrimeBotWorkspace({
                 }
               }}
               aria-label="Ask PrimeBot"
-              placeholder={`Ask PrimeBot about ${organization.name}, post a voucher, upload a CSV/invoice, or request a CFO brief...`}
-              className="max-h-28 min-h-[36px] flex-1 resize-none rounded-md border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              placeholder={
+                mode === "drawer"
+                  ? `Ask PrimeBot about ${organization.name}, upload files, or request a CFO brief...`
+                  : `Ask PrimeBot about ${organization.name}, post a voucher, upload a CSV/invoice, or request a CFO brief...`
+              }
+              className="max-h-28 min-h-[52px] flex-1 resize-none rounded-md border border-input bg-background px-3 py-2 text-xs leading-5 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             />
 
             <Button

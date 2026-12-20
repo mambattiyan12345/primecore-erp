@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { formatCompactCurrency } from "@/lib/decimal";
-import { isNavItemActive } from "@/lib/ui/nav-utils";
+import { isAltKeyShortcut, isNavItemActive } from "@/lib/ui/nav-utils";
 import { humanizeEnum } from "@/lib/utils";
 import fs from "fs";
 import path from "path";
@@ -94,6 +94,20 @@ describe("isNavItemActive", () => {
   });
 });
 
+describe("isAltKeyShortcut", () => {
+  it("matches Alt+A across Windows/Linux key and macOS Option+A code fallback", () => {
+    expect(isAltKeyShortcut({ altKey: true, key: "a", code: "KeyA" }, "a")).toBe(true);
+    expect(isAltKeyShortcut({ altKey: true, key: "A", code: "KeyA" }, "a")).toBe(true);
+    expect(isAltKeyShortcut({ altKey: true, key: "å", code: "KeyA" }, "a")).toBe(true);
+    expect(isAltKeyShortcut({ altKey: false, key: "a", code: "KeyA" }, "a")).toBe(false);
+    expect(isAltKeyShortcut({ altKey: true, ctrlKey: true, key: "a", code: "KeyA" }, "a")).toBe(false);
+    expect(isAltKeyShortcut({ altKey: true, metaKey: true, key: "a", code: "KeyA" }, "a")).toBe(false);
+    expect(isAltKeyShortcut({ altKey: true, key: "g", code: "KeyG" }, "a")).toBe(false);
+    expect(isAltKeyShortcut({ altKey: true, code: "KeyA" }, "a")).toBe(true);
+    expect(isAltKeyShortcut({ altKey: true }, "a")).toBe(false);
+  });
+});
+
 describe("humanizeEnum", () => {
   it("formats UPPER_SNAKE_CASE accounting & tax enums cleanly", () => {
     expect(humanizeEnum("INPUT_TAX")).toBe("Input Tax");
@@ -147,6 +161,7 @@ describe("PrimeCore UI/UX design system & WCAG AA invariants", () => {
     expect(contrastRatio(light["--warning"], light["--warning-foreground"])).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(light["--foreground"], light["--background"])).toBeGreaterThanOrEqual(7.0);
     expect(contrastRatio(light["--muted-foreground"], light["--muted"])).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(light["--popover-foreground"], light["--popover"])).toBeGreaterThanOrEqual(7.0);
 
     // Dark mode AA checks
     expect(contrastRatio(dark["--primary"], dark["--primary-foreground"])).toBeGreaterThanOrEqual(4.5);
@@ -157,6 +172,7 @@ describe("PrimeCore UI/UX design system & WCAG AA invariants", () => {
     expect(contrastRatio(dark["--warning"], dark["--card"])).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(dark["--foreground"], dark["--background"])).toBeGreaterThanOrEqual(7.0);
     expect(contrastRatio(dark["--muted-foreground"], dark["--muted"])).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(dark["--popover-foreground"], dark["--popover"])).toBeGreaterThanOrEqual(7.0);
   });
 
   it("has a valid workspace Antigravity UI/UX skill with YAML frontmatter", () => {
