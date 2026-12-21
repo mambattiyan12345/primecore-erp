@@ -2,6 +2,7 @@ import type { ApprovalStatus, Prisma, Role } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { d, toDbDecimal } from "@/lib/decimal";
 import { recordEditLog } from "@/lib/governance/edit-log";
+import { assertNotLocked } from "@/lib/governance/record-lock";
 
 /**
  * Checks whether an entity requires multi-step approval based on active ApprovalWorkflow rules.
@@ -95,6 +96,13 @@ export async function processApprovalDecision(params: {
       throw new Error(`Approval request is already ${request.status}`);
     }
 
+    // Maker-Checker Segregation of Duties (SoD): requester cannot approve their own request
+    if (request.requestedById === params.actorId) {
+      throw new Error(
+        "Segregation of Duties violation: the user who submitted this request cannot approve or decide it."
+      );
+    }
+
     const step = request.workflow.steps.find(
       (s) => s.stepOrder === request.currentStep
     );
@@ -146,11 +154,31 @@ export async function processApprovalDecision(params: {
       },
     });
 
-    // If Voucher approval finishes, update voucher status accordingly
+    // If Voucher approval finishes, enforce tenant ownership & re-check period/module/doc locks before posting
     if (request.entityType === "Voucher") {
+      const voucher = await tx.voucher.findFirst({
+        where: { id: request.entityId, organizationId: params.organizationId },
+      });
+      if (!voucher) {
+        throw new Error("Referenced voucher not found in organization");
+      }
+
       if (nextStatus === "APPROVED") {
+        if (voucher.status === "CANCELLED") {
+          throw new Error("Cannot post a cancelled voucher via approval");
+        }
+        await assertNotLocked(
+          {
+            organizationId: params.organizationId,
+            postingDate: voucher.postingDate,
+            entityType: "Voucher",
+            entityId: voucher.id,
+            moduleKey: "ACCOUNTING",
+          },
+          tx
+        );
         await tx.voucher.update({
-          where: { id: request.entityId },
+          where: { id: voucher.id },
           data: {
             status: "POSTED",
             postedById: params.actorId,
@@ -159,7 +187,7 @@ export async function processApprovalDecision(params: {
         });
       } else if (nextStatus === "REJECTED") {
         await tx.voucher.update({
-          where: { id: request.entityId },
+          where: { id: voucher.id },
           data: { status: "DRAFT" },
         });
       }

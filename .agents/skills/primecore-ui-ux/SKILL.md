@@ -71,7 +71,13 @@ primitives.
   - Right-align (`text-right`) all numeric and currency columns and inputs in tables and
     voucher/invoice line grids.
   - Format monetary values using `formatCurrency(value, organization.baseCurrencyCode)` from
-    `@/lib/decimal`. Never render raw unformatted strings like `Total 2000`.
+    `@/lib/ui/formatters` (re-exported from `@/lib/decimal`). Never render raw unformatted
+    strings like `Total 2000`.
+  - **No Hardcoded Currency Symbols or Statutory Ceilings**: Never hardcode `₹`, `$`, `£`,
+    `€`, or jurisdiction-specific figures (such as `₹25,000`) inside headings, subtitles,
+    captions, table headers, or KPI labels. Always derive currency symbols from
+    `organization.baseCurrencyCode` and statutory captions/labels from `activeTaxRegime`
+    (`TAX_REGIMES[activeTaxRegime]`).
   - Format chart axes using `formatCompactCurrency(value, currencyCode)` (e.g., `₹20L`,
     `₹1.2Cr`, `$40K`) — never raw `6000000` ticks.
   - Pair negative profit/loss or overdue values with semantic color **plus** an explicit
@@ -115,20 +121,56 @@ primitives.
   the bottom of pages.
 - **Structured Tables Over Pipe Strings**: Replace pipe-delimited summary strings
   (`Total 2000 | Due 0 | Voucher ...`) with aligned columns or structured `DataGrid` tables.
-- **Accessible Dialogs & Drawers**: Use `SlideOver` (`@/components/ui/slide-over`) with
-  `role="dialog"`, `aria-modal="true"`, backdrop click-to-close, and layered `Escape`
-  dismissal (topmost modal consumes `Escape` via capture-phase `preventDefault()` so
-  nested drawers retain unsaved form state). Every centered modal MUST use
-  `flex max-h-[85vh] flex-col overflow-hidden` with a `shrink-0` header and a
-  `min-h-0 flex-1 overflow-y-auto` scrollable body so long lists never clip off-screen.
-- **Tailwind v3.4 Class Discipline**: This repository uses Tailwind CSS v3.4. Never use
+- **Shared Formatters & Status Semantics (§4.2)**:
+  - Always import `humanizeEnum`, `statusBadgeVariant`, `formatCurrency`, `formatDateShort`,
+    `formatDateTimeShort`, `formatPercent`, and `formatQuantity` from `@/lib/ui/formatters`
+    across all ERP pages, self-service portals, and print templates.
+  - Never expose raw backend enum tokens (`INDIA_GST`, `SUPER_ADMIN`, `PARTIALLY_PAID`,
+    `SALES_INVOICE`, `MATCHED_IN_2B`) in UI copy, dropdown labels, or badges. Always pass
+    status strings through `<Badge variant={statusBadgeVariant(status)} dot>{humanizeEnum(status)}</Badge>`.
+- **Accessible Dialogs & Drawers (§4.3)**:
+  - Use `SlideOver` (`@/components/ui/slide-over`) for create/edit forms and `Modal`
+    (`@/components/ui/modal`) for compact multi-section configs and confirmations. Both
+    primitives carry `role="dialog"`, `aria-modal="true"`, backdrop click-to-close, and
+    layered LIFO `Escape` dismissal via `useEscapeStack` (`@/lib/ui/escape-stack`) so
+    closing a nested dialog never discards unsaved state in an underlying drawer.
+  - Every centered `Modal` MUST use `flex max-h-[85vh] flex-col overflow-hidden` with a
+    `shrink-0` header and a `min-h-0 flex-1 overflow-y-auto` scrollable body so long lists
+    never clip off-screen.
+  - Reserve `bottom-8` clearance (or `pb-10` on scrollable panes/drawers when Power Mode is
+    active) so the `h-8` bottom keyboard function bar never obscures action buttons or
+    pagination controls.
+- **Tailwind v3.4 Class Discipline (§4.4)**: This repository uses Tailwind CSS v3.4. Never use
   Tailwind v4-only utilities (`shadow-xs`, non-standard `/12` opacity) or typos (`py-0.2`);
   stick to valid v3 utilities (`shadow-sm`, `/10`, `/15`, `/20`, `py-0.5`).
-- **Smooth, Subtle Motion**:
+- **Smooth, Subtle Motion (§4.5)**:
   - Use compositor-only properties (`transform`, `opacity`, `color`, `background-color`,
     `border-color`) with `150ms cubic-bezier(0.16, 1, 0.3, 1)`.
   - Always honor `@media (prefers-reduced-motion: reduce)` (already enforced globally in
     `src/app/globals.css`).
+- **Print & PDF Standards (§4.6)**:
+  - Wrap every route under `src/app/print/**` in `<PrintShell>` (`@/components/shared/PrintShell`)
+    with `backHref`, RBAC/tenant authorization check, and org `templatePrefsJson` header/footer/watermark
+    support.
+  - Use `formatCurrency`, right-aligned `tabular-nums`, `humanizeEnum`, `formatDateShort`, and
+    regime-aware `TAX_REGIMES[code].itemCodeLabel` (`HSN / SAC` vs `UNSPSC / Tax Code` vs
+    `Commodity / CN Code`).
+  - Enforce clean print CSS: `@media print` light-mode override (pure white canvas, crisp dark
+    ink regardless of active dark theme), `thead { display: table-header-group; }` so headers
+    repeat across pages, and `tr { break-inside: avoid; }` to prevent split line items.
+  - Use `landscape={true}` / `@page { size: landscape; }` on wide registers with `>= 7`
+    columns (e.g. `payroll-register`), and `size="receipt"` on 80mm thermal POS receipts.
+- **Responsive Breakpoint Guardrails (§4.7)**:
+  - Verify layouts cleanly across `390px` (mobile), `768px` (tablet), `1024px` (laptop), and
+    `1280px` (desktop) with zero horizontal page overflow.
+  - **Forbid bare `grid-cols-3+` classes** (`grid-cols-3`, `grid-cols-4`, `grid-cols-5`,
+    `grid-cols-6`) on forms, KPI rows, or multi-column layouts. Always start with
+    `grid-cols-1` and step up responsively (e.g., `grid-cols-1 sm:grid-cols-2 lg:grid-cols-4`).
+  - Wrap every non-`DataGrid` `<table>` in an `overflow-x-auto` (`erp-scroll`) container so
+    wide financial tables scroll internally instead of breaking the viewport shell.
+  - Maintain mobile drawer parity for Workspace Context selectors (company switcher, fiscal
+    year selector, tax regime switcher, theme & Power Mode toggles) so narrow viewports never
+    lose navigation or context controls.
 - **Dark Mode Persistence**: Always toggle `.dark` on `document.documentElement` with
   `color-scheme: dark` and persist preference in `localStorage`.
 
@@ -144,4 +186,7 @@ Before completing any UI task in PrimeCore ERP, verify every item:
 4. [ ] Every async list/KPI renders a `Skeleton` during load (no premature empty state or `₹0.00` flash).
 5. [ ] Light Mode, Dark Mode, and Power Mode all maintain WCAG AA contrast with zero hardcoded legacy colors (`#0b4f6c`, `bg-slate-50`, raw `amber-400/20`).
 6. [ ] Sidebar scrolls independently without blanking `<main>`, TopBar never wraps, and only one nav item is active at a time.
-7. [ ] All checks pass: `npm run typecheck`, `npm run lint`, `npm test`, and `npm run build`.
+7. [ ] No hardcoded currency symbols (`₹`/`$`/`£`/`€`) or statutory ceilings (e.g. `₹25,000`) in UI headings/captions; all enums/statuses use `humanizeEnum()` + `statusBadgeVariant()` from `@/lib/ui/formatters`.
+8. [ ] No bare `grid-cols-3+` classes; responsive at `390px`/`768px`/`1024px`/`1280px`; non-`DataGrid` tables wrapped in `overflow-x-auto`; Power Mode `bottom-8` clearance respected.
+9. [ ] Print routes wrap in `<PrintShell>` with `@media print` light-mode override, `thead` repeat, `tr` break-avoid, and landscape for `>= 7`-column registers.
+10. [ ] All checks pass: `npm run typecheck`, `npm run lint`, `npm test`, and `npm run build`.

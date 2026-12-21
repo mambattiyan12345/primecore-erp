@@ -5,6 +5,7 @@ import { d, isEqualMoney, mulMoney, round4, roundRate, sumMoney, toDbDecimal } f
 import { assertNotLocked } from "@/lib/governance/record-lock";
 import { recordEditLog } from "@/lib/governance/edit-log";
 import { evaluateAndTriggerApproval } from "@/lib/governance/approval-engine";
+import { TenantOwnershipError } from "@/lib/bot/company-guard";
 import type { CreateVoucherInput } from "@/types/accounting";
 
 export const voucherLineSchema = z
@@ -177,6 +178,38 @@ export async function createAndPostVoucher(
       tx
     );
 
+    const uniqueAccountIds = Array.from(new Set(computedLines.map((l) => l.accountId)));
+    const ownedAccounts = await tx.ledgerAccount.findMany({
+      where: {
+        id: { in: uniqueAccountIds },
+        organizationId: parsed.organizationId,
+      },
+      select: { id: true },
+    });
+    if (ownedAccounts.length !== uniqueAccountIds.length) {
+      throw new TenantOwnershipError(
+        "One or more voucher ledger accounts do not belong to the active organization."
+      );
+    }
+
+    const uniqueCostCentreIds = Array.from(
+      new Set(computedLines.map((l) => l.costCentreId).filter((id): id is string => Boolean(id)))
+    );
+    if (uniqueCostCentreIds.length > 0) {
+      const ownedCostCentres = await tx.costCentre.findMany({
+        where: {
+          id: { in: uniqueCostCentreIds },
+          organizationId: parsed.organizationId,
+        },
+        select: { id: true },
+      });
+      if (ownedCostCentres.length !== uniqueCostCentreIds.length) {
+        throw new TenantOwnershipError(
+          "One or more voucher cost centres do not belong to the active organization."
+        );
+      }
+    }
+
     const org = await tx.organization.findUniqueOrThrow({
       where: { id: parsed.organizationId },
       select: { activeTaxRegime: true },
@@ -262,7 +295,7 @@ export async function createAndPostVoucher(
         organizationId: parsed.organizationId,
         entityType: "Voucher",
         entityId: voucher.id,
-        action: parsed.postImmediately && !approvalRequest ? "POST" : "CREATE",
+        action: shouldPost && !approvalRequest ? "POST" : "CREATE",
         nextJson: voucher,
         reason: parsed.narration ?? `Created ${parsed.voucherType} voucher ${voucherNumber}`,
         actorId,

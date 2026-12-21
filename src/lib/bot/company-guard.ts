@@ -49,6 +49,26 @@ export async function loadUserCompanyContext(userId: string, activeOrganizationI
     memberships = [];
   }
 
+  const resolveFallbackRole = async (): Promise<string> => {
+    try {
+      const currentUser = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { role: true, organizationId: true, isActive: true },
+      });
+      if (currentUser?.isActive && currentUser.organizationId === activeOrganizationId) {
+        return currentUser.role;
+      }
+    } catch {
+      // Fail closed to least-privilege VIEWER if DB lookup is unavailable
+    }
+    return "VIEWER";
+  };
+
+  const needsFallbackRole =
+    memberships.length === 0 ||
+    !memberships.some((m) => m.organization.id === activeOrganizationId);
+  const fallbackRole = needsFallbackRole ? await resolveFallbackRole() : "VIEWER";
+
   const companies: CompanyCandidate[] =
     memberships.length > 0
       ? memberships.map((m) => ({
@@ -75,7 +95,7 @@ export async function loadUserCompanyContext(userId: string, activeOrganizationI
             pan: currentOrg.pan,
             ein: currentOrg.ein,
             vatNumber: currentOrg.vatNumber,
-            role: "OWNER",
+            role: fallbackRole,
             isCurrent: true,
           },
         ];
@@ -91,7 +111,7 @@ export async function loadUserCompanyContext(userId: string, activeOrganizationI
       pan: currentOrg.pan,
       ein: currentOrg.ein,
       vatNumber: currentOrg.vatNumber,
-      role: "ACCOUNTANT",
+      role: fallbackRole,
       isCurrent: true,
     };
 

@@ -18,7 +18,8 @@ export interface DefaultAccountGroupSpec {
 
 /**
  * Complete 28 TallyPrime Account Groups (15 Primary + 13 Sub-Groups)
- * mapped to Schedule III financial reporting lines.
+ * mapped to Companies Act 2013 Schedule III Division I/II financial reporting lines,
+ * with split Indian GST, Statutory Payroll, Staff Loan, GRNI, and Gratuity ledgers.
  */
 export const TALLY_28_GROUPS: DefaultAccountGroupSpec[] = [
   // 1-15 Primary Groups
@@ -44,6 +45,7 @@ export const TALLY_28_GROUPS: DefaultAccountGroupSpec[] = [
     scheduleIIICode: "BS_CL_OTHER",
     accounts: [
       { code: "2200", name: "Unearned / Deferred Subscription Revenue", openingSide: "CR" },
+      { code: "2210", name: "Goods Received Not Invoiced (GRNI Clearing)", openingSide: "CR" },
       { code: "2300", name: "Net Salaries & Contractor Payable", openingSide: "CR" },
     ],
   },
@@ -69,6 +71,16 @@ export const TALLY_28_GROUPS: DefaultAccountGroupSpec[] = [
     name: "Current Assets",
     nature: "ASSET",
     scheduleIIICode: "BS_CA_OTHER",
+    accounts: [
+      // Per ICAI Schedule III Guidance Note: Balances with government authorities (GST ITC / TDS Receivable) belong under Other Current Assets (BS_CA_OTHER)
+      { code: "1200", name: "Input GST / VAT Credit Receivable", openingSide: "DR", taxCode: "INPUT_TAX" },
+      { code: "1201", name: "Input CGST Credit", openingSide: "DR", taxCode: "INPUT_CGST" },
+      { code: "1202", name: "Input SGST / UTGST Credit", openingSide: "DR", taxCode: "INPUT_SGST" },
+      { code: "1203", name: "Input IGST Credit", openingSide: "DR", taxCode: "INPUT_IGST" },
+      { code: "1204", name: "Input GST Cess Credit", openingSide: "DR", taxCode: "INPUT_CESS" },
+      { code: "1205", name: "Input GST Credit — RCM", openingSide: "DR", taxCode: "INPUT_RCM" },
+      { code: "1210", name: "TDS Receivable & Advance Income Tax", openingSide: "DR", taxCode: "TDS_RECEIVABLE" },
+    ],
   },
   {
     code: "GRP-BRANCH",
@@ -141,9 +153,11 @@ export const TALLY_28_GROUPS: DefaultAccountGroupSpec[] = [
     scheduleIIICode: "PL_EXP_OTHER",
     accounts: [
       { code: "6000", name: "Salaries & Wages", openingSide: "DR" },
+      { code: "6010", name: "Gratuity & Employee Benefit Expense", openingSide: "DR" },
       { code: "6100", name: "Office Rent & Utilities", openingSide: "DR" },
       { code: "6200", name: "Depreciation Expense", openingSide: "DR" },
       { code: "6300", name: "Realized / Unrealized Forex Loss", openingSide: "DR" },
+      { code: "6400", name: "Ineligible Input Tax Expense (Sec 17(5))", openingSide: "DR" },
     ],
   },
 
@@ -187,7 +201,19 @@ export const TALLY_28_GROUPS: DefaultAccountGroupSpec[] = [
     scheduleIIICode: "BS_CL_TAX",
     accounts: [
       { code: "2100", name: "Output GST / Sales Tax / VAT Payable", openingSide: "CR", taxCode: "OUTPUT_TAX" },
+      { code: "2101", name: "Output CGST Payable", openingSide: "CR", taxCode: "OUTPUT_CGST" },
+      { code: "2102", name: "Output SGST / UTGST Payable", openingSide: "CR", taxCode: "OUTPUT_SGST" },
+      { code: "2103", name: "Output IGST Payable", openingSide: "CR", taxCode: "OUTPUT_IGST" },
+      { code: "2104", name: "Output GST Cess Payable", openingSide: "CR", taxCode: "OUTPUT_CESS" },
+      { code: "2105", name: "RCM GST Liability Payable (Cash)", openingSide: "CR", taxCode: "OUTPUT_RCM" },
       { code: "2150", name: "Statutory Payroll Payables (EPF/ESI/PT/TDS)", openingSide: "CR" },
+      { code: "2151", name: "EPF Payable (A/c 1 — EE 12% + ER 3.67%)", openingSide: "CR" },
+      { code: "2152", name: "EPS Payable (A/c 10 — ER 8.33%)", openingSide: "CR" },
+      { code: "2153", name: "EDLI & EPF Admin Payable (A/c 2 & 21)", openingSide: "CR" },
+      { code: "2154", name: "ESI Payable (EE 0.75% + ER 3.25%)", openingSide: "CR" },
+      { code: "2155", name: "Professional Tax Payable", openingSide: "CR" },
+      { code: "2156", name: "Salary TDS Payable (Sec 192 / Form 24Q)", openingSide: "CR" },
+      { code: "2157", name: "Vendor TDS Payable (Sec 194x / Form 26Q)", openingSide: "CR" },
     ],
   },
   {
@@ -196,6 +222,10 @@ export const TALLY_28_GROUPS: DefaultAccountGroupSpec[] = [
     nature: "LIABILITY",
     parentCode: "GRP-CL",
     scheduleIIICode: "BS_CL_PROV",
+    accounts: [
+      { code: "2400", name: "Provision for Gratuity (AS 15 / Ind AS 19)", openingSide: "CR" },
+      { code: "2410", name: "Provision for Income Tax (Current Tax)", openingSide: "CR" },
+    ],
   },
   {
     code: "GRP-CL-AP",
@@ -232,7 +262,7 @@ export const TALLY_28_GROUPS: DefaultAccountGroupSpec[] = [
     parentCode: "GRP-CA",
     scheduleIIICode: "BS_CA_LOANS",
     accounts: [
-      { code: "1200", name: "Input GST / VAT Credit Receivable", openingSide: "DR", taxCode: "INPUT_TAX" },
+      { code: "1250", name: "Employee Loans & Advances", openingSide: "DR" },
     ],
   },
   {
@@ -320,7 +350,7 @@ export async function seedDefaultCoa(
     groupIdByCode.set(g.code, g.id);
   }
 
-  // Pass 2: Batch-create all mandatory ERP system ledgers
+  // Pass 2: Batch-create all mandatory ERP system ledgers (idempotent via skipDuplicates)
   const ledgerPayloads: Array<{
     organizationId: string;
     code: string;

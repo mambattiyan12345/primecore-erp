@@ -37,6 +37,50 @@ const updateProfileSchema = z.object({
   templatePrefsJson: z.record(z.unknown()).optional(),
 });
 
+function validateSafeLogoUrl(rawUrl: string | null): string | null {
+  if (rawUrl === null) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith("javascript:") ||
+    lower.startsWith("data:") ||
+    lower.startsWith("vbscript:") ||
+    lower.includes("image/svg+xml") ||
+    lower.includes("text/html")
+  ) {
+    throw new Error("Invalid logoUrl: only https:// image URLs are permitted (javascript:, data:, HTML, and SVG are blocked).");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Invalid logoUrl format.");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error("Invalid logoUrl: only https:// URLs are permitted.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Invalid logoUrl: embedded credentials are not permitted.");
+  }
+  if (parsed.pathname.toLowerCase().endsWith(".svg")) {
+    throw new Error("Invalid logoUrl: SVG logos are not permitted; use PNG, JPEG, or WebP.");
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "169.254.169.254"
+  ) {
+    throw new Error("Invalid logoUrl: localhost, internal, and metadata hosts are blocked.");
+  }
+  return parsed.toString();
+}
+
 export async function GET() {
   try {
     const session = await requireSession();
@@ -230,8 +274,10 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ organization: membership.organization, role: membership.role });
     }
 
-    const adminSession = await requireSession("locks:manage");
+    const adminSession = await requireSession("org:manage");
     const input = updateProfileSchema.parse(body);
+    const safeLogoUrl =
+      input.logoUrl !== undefined ? validateSafeLogoUrl(input.logoUrl) : undefined;
     const updated = await prisma.organization.update({
       where: { id: adminSession.organizationId },
       data: {
@@ -242,7 +288,7 @@ export async function PATCH(req: Request) {
         ...(input.ein !== undefined ? { ein: input.ein } : {}),
         ...(input.vatNumber !== undefined ? { vatNumber: input.vatNumber } : {}),
         ...(input.msmeUdyamNumber !== undefined ? { msmeUdyamNumber: input.msmeUdyamNumber } : {}),
-        ...(input.logoUrl !== undefined ? { logoUrl: input.logoUrl } : {}),
+        ...(safeLogoUrl !== undefined ? { logoUrl: safeLogoUrl } : {}),
         ...(input.templatePrefsJson !== undefined
           ? { templatePrefsJson: input.templatePrefsJson as never }
           : {}),

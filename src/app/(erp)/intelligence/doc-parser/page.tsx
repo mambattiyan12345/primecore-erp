@@ -1,10 +1,13 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { FileScan, Sparkles, Upload } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input, Select, Badge } from "@/components/ui/input";
+import { Field, Input, Select, Textarea, Badge } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { PageHeader } from "@/components/shared/PageHeader";
 import { useErp } from "@/components/layout/ErpContext";
+import { humanizeEnum } from "@/lib/ui/formatters";
 
 export default function DocParserPage() {
   const { organization } = useErp();
@@ -23,6 +26,9 @@ export default function DocParserPage() {
   const [taxRatePct, setTaxRatePct] = useState("18");
   const [modeBadge, setModeBadge] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [isError, setIsError] = useState(false);
+  const [extracting, setExtracting] = useState(false);
+  const [posting, setPosting] = useState(false);
 
   useEffect(() => {
     Promise.all([
@@ -49,88 +55,157 @@ export default function DocParserPage() {
 
   async function handleExtract() {
     setStatusMsg(null);
-    const res = await fetch("/api/intelligence", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind: "DOC_PARSE", rawText }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const p = data.parsed;
-      setModeBadge(p.mode);
-      if (p.documentNumber) setDocRef(p.documentNumber);
-      if (p.documentDate) setDocDate(p.documentDate);
-      if (p.subtotal) setSubtotal(p.subtotal);
-      setStatusMsg(`Extracted via ${p.mode} (100% free fallback when GEMINI_API_KEY is unset).`);
+    setIsError(false);
+    setExtracting(true);
+    try {
+      const res = await fetch("/api/intelligence", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "DOC_PARSE", rawText }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const p = data.parsed;
+        setModeBadge(p.mode);
+        if (p.documentNumber) setDocRef(p.documentNumber);
+        if (p.documentDate) setDocDate(p.documentDate);
+        if (p.subtotal) setSubtotal(p.subtotal);
+        setStatusMsg(
+          `Extracted fields via ${humanizeEnum(p.mode)} (deterministic regex fallback when no AI key is configured).`
+        );
+      } else {
+        setIsError(true);
+        setStatusMsg("Failed to parse document text.");
+      }
+    } finally {
+      setExtracting(false);
     }
   }
 
   async function handlePostBill(e: React.FormEvent) {
     e.preventDefault();
     setStatusMsg(null);
-    const expAcc = accounts.find((a) => a.code === "5000")?.id ?? accounts[0]?.id;
-    const inTaxAcc = accounts.find((a) => a.code === "1200")?.id ?? accounts[0]?.id;
-    const apAcc = accounts.find((a) => a.code === "2000")?.id ?? accounts[0]?.id;
+    setIsError(false);
+    setPosting(true);
+    try {
+      const expAcc = accounts.find((a) => a.code === "5000")?.id ?? accounts[0]?.id;
+      const inTaxAcc = accounts.find((a) => a.code === "1200")?.id ?? accounts[0]?.id;
+      const apAcc = accounts.find((a) => a.code === "2000")?.id ?? accounts[0]?.id;
 
-    const res = await fetch("/api/purchases/documents", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        kind: "BILL",
-        vendorId,
-        vendorInvoiceRef: docRef,
-        billDate: docDate,
-        dueDate: docDate,
-        currencyCode: organization.baseCurrencyCode,
-        exchangeRate: "1",
-        expenseAccountId: expAcc,
-        inputTaxAccountId: inTaxAcc,
-        payableAccountId: apAcc,
-        lines: [{ description: `Scanned Bill ${docRef}`, quantity: "1", unitPrice: subtotal, taxRatePct }],
-      }),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      setStatusMsg(`Posted Vendor Bill ${data.bill.billNumber} (${data.bill.voucher?.voucherNumber ?? ""})`);
-    } else {
-      setStatusMsg(data.error ?? "Failed to save Vendor Bill");
+      const res = await fetch("/api/purchases/documents", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "BILL",
+          vendorId,
+          vendorInvoiceRef: docRef,
+          billDate: docDate,
+          dueDate: docDate,
+          currencyCode: organization.baseCurrencyCode,
+          exchangeRate: "1",
+          expenseAccountId: expAcc,
+          inputTaxAccountId: inTaxAcc,
+          payableAccountId: apAcc,
+          lines: [
+            { description: `Scanned Bill ${docRef}`, quantity: "1", unitPrice: subtotal, taxRatePct },
+          ],
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setStatusMsg(
+          `Posted vendor bill ${data.bill.billNumber} (${data.bill.voucher?.voucherNumber ?? ""}).`
+        );
+      } else {
+        setIsError(true);
+        setStatusMsg(data.error ?? "Failed to save Vendor Bill");
+      }
+    } finally {
+      setPosting(false);
     }
   }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-xl font-bold">Smart Docs — Split-Screen Scanner & Manual Entry</h1>
-          <p className="text-xs text-muted-foreground">
-            Optional BYOK GEMINI_API_KEY scanner with 100% free deterministic regex + side-by-side manual fallback
-          </p>
+    <div className="space-y-5">
+      <PageHeader
+        title="Smart Document Parser"
+        description="Split-screen invoice scanner with optional BYOK AI extraction and free deterministic regex fallback."
+        badge={
+          modeBadge ? (
+            <Badge variant="success" dot>
+              Mode: {humanizeEnum(modeBadge)}
+            </Badge>
+          ) : null
+        }
+        actions={
+          <Button type="button" size="sm" variant="outline" onClick={handleExtract} disabled={extracting}>
+            <Sparkles className="h-3.5 w-3.5" />
+            {extracting ? "Extracting..." : "Extract Fields"}
+          </Button>
+        }
+      />
+
+      {statusMsg && (
+        <div
+          role={isError ? "alert" : "status"}
+          className={
+            isError
+              ? "rounded-md border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
+              : "rounded-md border border-emerald-600/25 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300"
+          }
+        >
+          {statusMsg}
         </div>
-        {modeBadge && <Badge variant="success">Parser Mode: {modeBadge}</Badge>}
-      </div>
+      )}
 
-      {statusMsg && <div className="rounded-md border bg-card p-3 text-xs">{statusMsg}</div>}
-
-      <div className="grid gap-4 md:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Card>
           <CardHeader>
-            <CardTitle>Document Preview / Raw OCR Text</CardTitle>
-            <CardDescription>Runs strictly in memory (Vercel serverless-safe)</CardDescription>
+            <CardTitle className="flex items-center gap-2">
+              <FileScan className="h-4 w-4 text-muted-foreground" />
+              Document Preview &amp; OCR Text
+            </CardTitle>
+            <CardDescription>Processes files strictly in memory (serverless-safe)</CardDescription>
           </CardHeader>
-          <CardContent className="space-y-3">
-            <input type="file" accept=".pdf,.png,.jpg,.jpeg,.txt" onChange={handleFileChange} className="text-xs" />
-            {fileName && <div className="text-xs text-muted-foreground">Loaded: {fileName}</div>}
+          <CardContent className="space-y-4">
+            <Field label="Upload PDF, Image, or Text File" htmlFor="parser-file">
+              <label
+                htmlFor="parser-file"
+                className="flex cursor-pointer items-center justify-center gap-2 rounded-md border border-dashed border-border bg-muted/30 px-4 py-3 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span>{fileName ?? "Choose .pdf, .png, .jpg, or .txt"}</span>
+                <input
+                  id="parser-file"
+                  type="file"
+                  accept=".pdf,.png,.jpg,.jpeg,.txt"
+                  onChange={handleFileChange}
+                  className="sr-only"
+                />
+              </label>
+            </Field>
+
             {previewUrl && (
-              <iframe src={previewUrl} title="Document Preview" className="h-56 w-full rounded border" />
+              <iframe
+                src={previewUrl}
+                title="Document Preview"
+                className="h-56 w-full rounded-md border border-border"
+              />
             )}
-            <textarea
-              rows={6}
-              value={rawText}
-              onChange={(e) => setRawText(e.target.value)}
-              className="w-full rounded-md border bg-background p-2 font-mono text-xs"
-            />
-            <Button type="button" variant="outline" onClick={handleExtract}>
-              Extract Fields (BYOK AI / Free Fallback)
+
+            <Field label="Raw OCR / Invoice Text" htmlFor="parser-raw">
+              <Textarea
+                id="parser-raw"
+                rows={7}
+                value={rawText}
+                onChange={(e) => setRawText(e.target.value)}
+                className="font-mono text-xs"
+              />
+            </Field>
+
+            <Button type="button" variant="outline" size="sm" onClick={handleExtract} disabled={extracting}>
+              <Sparkles className="h-3.5 w-3.5" />
+              {extracting ? "Extracting..." : "Extract Fields (AI / Free Fallback)"}
             </Button>
           </CardContent>
         </Card>
@@ -138,38 +213,72 @@ export default function DocParserPage() {
         <Card>
           <CardHeader>
             <CardTitle>Side-by-Side Vendor Bill Entry</CardTitle>
-            <CardDescription>Verify extracted fields and post balanced PURCHASE voucher</CardDescription>
+            <CardDescription>Verify extracted fields and post a balanced PURCHASE voucher</CardDescription>
           </CardHeader>
           <CardContent>
-            <form onSubmit={handlePostBill} className="space-y-3">
-              <div className="space-y-1">
-                <label className="text-xs font-medium">Vendor</label>
-                <Select value={vendorId} onChange={(e) => setVendorId(e.target.value)}>
+            <form onSubmit={handlePostBill} className="space-y-4">
+              <Field label="Vendor" htmlFor="bill-vendor" required>
+                <Select
+                  id="bill-vendor"
+                  value={vendorId}
+                  onChange={(e) => setVendorId(e.target.value)}
+                >
+                  {vendors.length === 0 && <option value="">No vendors found</option>}
                   {vendors.map((v) => (
-                    <option key={v.id} value={v.id}>{v.name}</option>
+                    <option key={v.id} value={v.id}>
+                      {v.name}
+                    </option>
                   ))}
                 </Select>
+              </Field>
+
+              <Field label="Vendor Invoice #" htmlFor="bill-ref" required>
+                <Input
+                  id="bill-ref"
+                  value={docRef}
+                  onChange={(e) => setDocRef(e.target.value)}
+                  className="font-mono"
+                  required
+                />
+              </Field>
+
+              <Field label="Bill Date" htmlFor="bill-date" required>
+                <Input
+                  id="bill-date"
+                  type="date"
+                  value={docDate}
+                  onChange={(e) => setDocDate(e.target.value)}
+                  required
+                />
+              </Field>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field
+                  label={`Taxable Subtotal (${organization.baseCurrencyCode})`}
+                  htmlFor="bill-subtotal"
+                  required
+                >
+                  <Input
+                    id="bill-subtotal"
+                    value={subtotal}
+                    onChange={(e) => setSubtotal(e.target.value)}
+                    className="text-right font-mono tabular-nums"
+                    required
+                  />
+                </Field>
+                <Field label="Tax Rate (%)" htmlFor="bill-tax" required>
+                  <Input
+                    id="bill-tax"
+                    value={taxRatePct}
+                    onChange={(e) => setTaxRatePct(e.target.value)}
+                    className="text-right font-mono tabular-nums"
+                    required
+                  />
+                </Field>
               </div>
-              <div className="space-y-1">
-                <label className="text-xs font-medium">Vendor Invoice #</label>
-                <Input value={docRef} onChange={(e) => setDocRef(e.target.value)} required />
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs font-medium">Bill Date</label>
-                <Input type="date" value={docDate} onChange={(e) => setDocDate(e.target.value)} required />
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <label className="text-xs font-medium">Taxable Subtotal</label>
-                  <Input value={subtotal} onChange={(e) => setSubtotal(e.target.value)} required />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-medium">Tax Rate %</label>
-                  <Input value={taxRatePct} onChange={(e) => setTaxRatePct(e.target.value)} required />
-                </div>
-              </div>
-              <Button type="submit" className="w-full">
-                Create & Post Vendor Bill
+
+              <Button type="submit" className="w-full" disabled={posting || !vendorId}>
+                {posting ? "Posting Bill..." : "Create & Post Vendor Bill"}
               </Button>
             </form>
           </CardContent>

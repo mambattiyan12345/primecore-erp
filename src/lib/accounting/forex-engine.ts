@@ -48,33 +48,77 @@ export async function runForexRevaluation(params: {
 
     let totalGainLoss = d(0);
 
+    const foreignAccountIds = foreignAccounts.map((a) => a.id);
+    const foreignCurrencies = Array.from(new Set(foreignAccounts.map((a) => a.currencyCode)));
+
+    const [allRates, allPostedLines] = await Promise.all([
+      foreignCurrencies.length > 0
+        ? tx.exchangeRate.findMany({
+            where: {
+              organizationId: params.organizationId,
+              fromCurrency: { in: foreignCurrencies },
+              toCurrency: org.baseCurrencyCode,
+              effectiveDate: { lte: revalDt },
+            },
+            orderBy: { effectiveDate: "desc" },
+          })
+        : Promise.resolve([]),
+      foreignAccountIds.length > 0
+        ? tx.voucherLine.findMany({
+            where: {
+              accountId: { in: foreignAccountIds },
+              voucher: {
+                organizationId: params.organizationId,
+                status: "POSTED",
+                postingDate: { lte: revalDt },
+              },
+            },
+            include: {
+              voucher: {
+                select: {
+                  voucherType: true,
+                  currencyCode: true,
+                },
+              },
+            },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const latestRateByCurrency = new Map<string, (typeof allRates)[number]>();
+    for (const r of allRates) {
+      if (!latestRateByCurrency.has(r.fromCurrency)) {
+        latestRateByCurrency.set(r.fromCurrency, r);
+      }
+    }
+
+    const linesByAccount = new Map<string, (typeof allPostedLines)>();
+    for (const line of allPostedLines) {
+      const bucket = linesByAccount.get(line.accountId) ?? [];
+      bucket.push(line);
+      linesByAccount.set(line.accountId, bucket);
+    }
+
     for (const acc of foreignAccounts) {
-      const latestRate = await tx.exchangeRate.findFirst({
-        where: {
-          organizationId: params.organizationId,
-          fromCurrency: acc.currencyCode,
-          toCurrency: org.baseCurrencyCode,
-          effectiveDate: { lte: revalDt },
-        },
-        orderBy: { effectiveDate: "desc" },
-      });
+      const latestRate = latestRateByCurrency.get(acc.currencyCode);
       if (!latestRate) continue;
 
-      const postedLines = await tx.voucherLine.findMany({
-        where: {
-          accountId: acc.id,
-          voucher: {
-            organizationId: params.organizationId,
-            status: "POSTED",
-            postingDate: { lte: revalDt },
-          },
-        },
-      });
+      const postedLines = linesByAccount.get(acc.id) ?? [];
 
-      const foreignNet = postedLines.reduce(
-        (sum, l) => sum.plus(d(l.debitAmount.toString())).minus(d(l.creditAmount.toString())),
-        d(0)
-      );
+      // Exclude FOREX_REVAL and base-currency adjustment lines from foreignNet so
+      // prior base-currency revaluation deltas never compound into the foreign balance.
+      const foreignNet = postedLines.reduce((sum, l) => {
+        if (
+          l.voucher.voucherType === "FOREX_REVAL" ||
+          l.voucher.currencyCode === org.baseCurrencyCode
+        ) {
+          return sum;
+        }
+        return sum.plus(d(l.debitAmount.toString())).minus(d(l.creditAmount.toString()));
+      }, d(0));
+
+      // baseNet includes ALL posted lines (including prior FOREX_REVAL adjustments)
+      // so the incremental delta equals (revaluedBase - currentBookBase).
       const baseNet = postedLines.reduce(
         (sum, l) => sum.plus(d(l.baseDebit.toString())).minus(d(l.baseCredit.toString())),
         d(0)

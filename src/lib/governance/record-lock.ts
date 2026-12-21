@@ -9,8 +9,22 @@ export class RecordLockError extends Error {
   }
 }
 
+const ENTITY_TO_MODULE_KEY: Record<string, string> = {
+  Voucher: "ACCOUNTING",
+  LedgerAccount: "ACCOUNTING",
+  SalesInvoice: "SALES",
+  CreditNote: "SALES",
+  CustomerPayment: "SALES",
+  VendorBill: "PURCHASES",
+  DebitNote: "PURCHASES",
+  VendorPayment: "PURCHASES",
+  PosInvoice: "POS",
+  PayrollRun: "PAYROLL",
+  ProductionOrder: "MANUFACTURING",
+};
+
 /**
- * Verifies neither the target accounting period nor the specific document is locked.
+ * Verifies neither the target accounting period, module, nor specific document is locked.
  */
 export async function assertNotLocked(
   params: {
@@ -18,6 +32,7 @@ export async function assertNotLocked(
     postingDate?: Date;
     entityType?: string;
     entityId?: string;
+    moduleKey?: string;
   },
   tx?: Prisma.TransactionClient
 ): Promise<void> {
@@ -44,6 +59,7 @@ export async function assertNotLocked(
         scopeType: "PERIOD",
         isActive: true,
         period: {
+          fiscalYear: { organizationId: params.organizationId },
           startDate: { lte: params.postingDate },
           endDate: { gte: params.postingDate },
         },
@@ -53,6 +69,30 @@ export async function assertNotLocked(
     if (activePeriodLock) {
       throw new RecordLockError(
         `Period lock active (${activePeriodLock.period?.name ?? "Period"}): ${activePeriodLock.reason}`
+      );
+    }
+  }
+
+  const candidateModuleKeys = Array.from(
+    new Set(
+      [
+        params.moduleKey?.trim().toUpperCase(),
+        params.entityType ? ENTITY_TO_MODULE_KEY[params.entityType] : undefined,
+      ].filter((v): v is string => Boolean(v))
+    )
+  );
+  if (candidateModuleKeys.length > 0) {
+    const moduleLock = await client.recordLock.findFirst({
+      where: {
+        organizationId: params.organizationId,
+        scopeType: "MODULE",
+        moduleKey: { in: candidateModuleKeys },
+        isActive: true,
+      },
+    });
+    if (moduleLock) {
+      throw new RecordLockError(
+        `Module lock active (${moduleLock.moduleKey}): ${moduleLock.reason}`
       );
     }
   }
@@ -86,23 +126,49 @@ export async function createRecordLock(params: {
   lockedById: string;
 }) {
   return prisma.$transaction(async (tx) => {
+    let verifiedPeriodId: string | null = null;
+    if (params.scopeType === "PERIOD") {
+      if (!params.periodId) {
+        throw new Error("periodId is required for a PERIOD record lock.");
+      }
+      const period = await tx.accountingPeriod.findFirst({
+        where: {
+          id: params.periodId,
+          fiscalYear: { organizationId: params.organizationId },
+        },
+        select: { id: true },
+      });
+      if (!period) {
+        throw new Error("Accounting period not found in active organization.");
+      }
+      verifiedPeriodId = period.id;
+    }
+
+    const normalizedModuleKey =
+      params.scopeType === "MODULE"
+        ? params.moduleKey?.trim().toUpperCase() || null
+        : params.moduleKey ?? null;
+    if (params.scopeType === "MODULE" && !normalizedModuleKey) {
+      throw new Error("moduleKey is required for a MODULE record lock.");
+    }
+
     const lock = await tx.recordLock.create({
       data: {
         organizationId: params.organizationId,
         scopeType: params.scopeType,
         entityType: params.entityType ?? null,
         entityId: params.entityId ?? null,
-        periodId: params.periodId ?? null,
-        moduleKey: params.moduleKey ?? null,
+        periodId: verifiedPeriodId,
+        moduleKey: normalizedModuleKey,
         reason: params.reason,
         lockedById: params.lockedById,
         isActive: true,
       },
     });
 
-    if (params.scopeType === "PERIOD" && params.periodId) {
+    if (params.scopeType === "PERIOD" && verifiedPeriodId) {
       await tx.accountingPeriod.update({
-        where: { id: params.periodId },
+        where: { id: verifiedPeriodId },
         data: { status: "CLOSED" },
       });
     }
@@ -144,10 +210,19 @@ export async function releaseRecordLock(params: {
     });
 
     if (existing.scopeType === "PERIOD" && existing.periodId) {
-      await tx.accountingPeriod.update({
-        where: { id: existing.periodId },
-        data: { status: "OPEN" },
+      const ownedPeriod = await tx.accountingPeriod.findFirst({
+        where: {
+          id: existing.periodId,
+          fiscalYear: { organizationId: params.organizationId },
+        },
+        select: { id: true },
       });
+      if (ownedPeriod) {
+        await tx.accountingPeriod.update({
+          where: { id: ownedPeriod.id },
+          data: { status: "OPEN" },
+        });
+      }
     }
 
     await recordEditLog(

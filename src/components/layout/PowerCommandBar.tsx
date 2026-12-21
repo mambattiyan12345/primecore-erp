@@ -25,6 +25,9 @@ import { Field, Input, Select, Badge } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { TAX_REGIMES } from "@/lib/tax/regimes";
 import { isAltKeyShortcut } from "@/lib/ui/nav-utils";
+import { useEscapeStack } from "@/lib/ui/escape-stack";
+import { humanizeEnum } from "@/lib/ui/formatters";
+import { cn } from "@/lib/utils";
 import type { SupportedTaxRegime } from "@/types/tax";
 
 const POWER_SHORTCUTS = [
@@ -159,9 +162,22 @@ export function PowerCommandBar() {
   const [mCode, setMCode] = useState("");
   const [mName, setMName] = useState("");
   const [mPartyType, setMPartyType] = useState<"CUSTOMER" | "VENDOR">("CUSTOMER");
+  const [mItemType, setMItemType] = useState<
+    "FINISHED_GOOD" | "RAW_MATERIAL" | "SUB_ASSEMBLY" | "CONSUMABLE" | "SERVICE"
+  >("FINISHED_GOOD");
+  const [mCategoryName, setMCategoryName] = useState("Departments");
   const [mPrice, setMPrice] = useState("100");
   const [mStatus, setMStatus] = useState<string | null>(null);
   const router = useRouter();
+
+  // Register overlays on global LIFO Escape stack (higher priority dismisses first)
+  useEscapeStack(botDrawerOpen, () => setBotDrawerOpen(false), 40);
+  useEscapeStack(calcOpen, () => setCalcOpen(false), 45);
+  useEscapeStack(goToOpen, () => setGoToOpen(false), 50);
+  useEscapeStack(findOpen, () => setFindOpen(false), 50);
+  useEscapeStack(companyModalOpen, () => setCompanyModalOpen(false), 50);
+  useEscapeStack(helpOpen, () => setHelpOpen(false), 50);
+  useEscapeStack(altCOpen, () => setAltCOpen(false), 60);
 
   const loadCustomViews = useCallback(() => {
     try {
@@ -309,52 +325,6 @@ export function PowerCommandBar() {
         router.push("/payroll/runs");
         return;
       }
-      if (e.key === "Escape") {
-        // Close only the topmost PowerCommandBar overlay and consume Escape so underlying SlideOvers stay open
-        if (altCOpen) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          setAltCOpen(false);
-          return;
-        }
-        if (helpOpen) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          setHelpOpen(false);
-          return;
-        }
-        if (companyModalOpen) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          setCompanyModalOpen(false);
-          return;
-        }
-        if (findOpen) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          setFindOpen(false);
-          return;
-        }
-        if (goToOpen) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          setGoToOpen(false);
-          return;
-        }
-        if (calcOpen) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          setCalcOpen(false);
-          return;
-        }
-        if (botDrawerOpen) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
-          setBotDrawerOpen(false);
-          return;
-        }
-        return;
-      }
 
       if (uxMode === "POWER") {
         const target = e.target as HTMLElement | null;
@@ -378,13 +348,6 @@ export function PowerCommandBar() {
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [
     uxMode,
-    goToOpen,
-    findOpen,
-    altCOpen,
-    helpOpen,
-    calcOpen,
-    companyModalOpen,
-    botDrawerOpen,
     setGoToOpen,
     setFindOpen,
     setAltCOpen,
@@ -419,11 +382,14 @@ export function PowerCommandBar() {
   async function handleInlineMasterCreate(e: React.FormEvent) {
     e.preventDefault();
     setMStatus(null);
+    const code = mCode.trim();
+    const name = mName.trim();
+
     if (masterKind === "PARTY") {
       const res = await fetch("/api/sales/parties", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code: mCode, name: mName, partyType: mPartyType }),
+        body: JSON.stringify({ code, name, partyType: mPartyType }),
       });
       if (res.ok) {
         setMCode("");
@@ -437,10 +403,14 @@ export function PowerCommandBar() {
       const accRes = await fetch("/api/accounting/accounts");
       const accData = await accRes.json();
       const firstGroupId = accData.groups?.[0]?.id;
+      if (!firstGroupId) {
+        setMStatus("Create an Account Group first in Chart of Accounts.");
+        return;
+      }
       const res = await fetch("/api/accounting/accounts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code: mCode, name: mName, groupId: firstGroupId }),
+        body: JSON.stringify({ code, name, groupId: firstGroupId }),
       });
       if (res.ok) {
         setMCode("");
@@ -454,7 +424,7 @@ export function PowerCommandBar() {
       const res = await fetch("/api/wms/items", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ kind: "UOM", code: mCode, name: mName }),
+        body: JSON.stringify({ kind: "UOM", code, name }),
       });
       const d = await res.json();
       setMStatus(res.ok ? "Unit of Measure created inline." : d.error ?? "Failed");
@@ -466,7 +436,7 @@ export function PowerCommandBar() {
       const res = await fetch("/api/wms/godowns", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ kind: "GODOWN", code: mCode, name: mName }),
+        body: JSON.stringify({ code, name }),
       });
       const d = await res.json();
       setMStatus(res.ok ? "Godown created inline." : d.error ?? "Failed");
@@ -475,22 +445,14 @@ export function PowerCommandBar() {
         setMName("");
       }
     } else if (masterKind === "COST_CENTRE") {
-      const ccRes = await fetch("/api/accounting/cost-centres");
-      const ccData = await ccRes.json();
-      let categoryId = ccData.categories?.[0]?.id;
-      if (!categoryId) {
-        const catRes = await fetch("/api/accounting/cost-centres", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ kind: "CATEGORY", name: "Primary Cost Category" }),
-        });
-        const catData = await catRes.json();
-        categoryId = catData.category?.id;
-      }
       const res = await fetch("/api/accounting/cost-centres", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ kind: "CENTRE", code: mCode, name: mName, categoryId }),
+        body: JSON.stringify({
+          categoryName: mCategoryName.trim() || "Departments",
+          code,
+          name,
+        }),
       });
       const d = await res.json();
       setMStatus(res.ok ? "Cost Centre created inline." : d.error ?? "Failed");
@@ -511,13 +473,17 @@ export function PowerCommandBar() {
         const uData = await uRes.json();
         uomId = uData.uom?.id;
       }
+      if (!uomId) {
+        setMStatus("Failed to initialize a default Unit of Measure.");
+        return;
+      }
       const res = await fetch("/api/wms/items", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          kind: "ITEM",
-          sku: mCode,
-          name: mName,
+          sku: code,
+          name,
+          itemType: mItemType,
           uomId,
           standardCost: mPrice,
           sellingPrice: mPrice,
@@ -1101,7 +1067,7 @@ export function PowerCommandBar() {
                         <div className="min-w-0">
                           <div className="truncate font-semibold text-foreground">{c.name}</div>
                           <div className="text-[11px] text-muted-foreground">
-                            {c.baseCurrencyCode} · {regimeLabel} · {c.role}
+                            {c.baseCurrencyCode} · {regimeLabel} · {humanizeEnum(c.role)}
                           </div>
                         </div>
                         {c.isCurrent ? (
@@ -1232,6 +1198,31 @@ export function PowerCommandBar() {
                   </Select>
                 </Field>
               )}
+              {masterKind === "COST_CENTRE" && (
+                <Field label="Cost Category" htmlFor="altc-cc-category">
+                  <Input
+                    id="altc-cc-category"
+                    placeholder="e.g. Departments"
+                    value={mCategoryName}
+                    onChange={(e) => setMCategoryName(e.target.value)}
+                  />
+                </Field>
+              )}
+              {masterKind === "ITEM" && (
+                <Field label="Item Type" htmlFor="altc-item-type">
+                  <Select
+                    id="altc-item-type"
+                    value={mItemType}
+                    onChange={(e) => setMItemType(e.target.value as typeof mItemType)}
+                  >
+                    <option value="FINISHED_GOOD">Finished Good</option>
+                    <option value="RAW_MATERIAL">Raw Material</option>
+                    <option value="SUB_ASSEMBLY">Sub-Assembly</option>
+                    <option value="CONSUMABLE">Consumable</option>
+                    <option value="SERVICE">Service</option>
+                  </Select>
+                </Field>
+              )}
               <Field
                 label={masterKind === "ITEM" ? "SKU Code" : "Code"}
                 htmlFor="altc-code"
@@ -1280,7 +1271,14 @@ export function PowerCommandBar() {
 
       {/* Ctrl+N Inline Calculator Dock */}
       {calcOpen && (
-        <div className="no-print fixed bottom-0 left-0 right-0 z-40 border-t border-border bg-popover px-4 py-2.5 shadow-2xl">
+        <div
+          role="region"
+          aria-label="Inline Calculator"
+          className={cn(
+            "no-print fixed left-0 right-0 z-40 border-t border-border bg-popover px-4 py-2.5 shadow-2xl",
+            uxMode === "POWER" ? "bottom-8" : "bottom-0"
+          )}
+        >
           <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-2.5 text-xs">
             <div className="flex items-center gap-2 font-semibold text-foreground">
               <Calculator className="h-4 w-4 text-primary" />

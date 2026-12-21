@@ -65,34 +65,47 @@ export async function importZohoCsvParties(params: {
 
   let importedRows = 0;
   const createdPartyIds: string[] = [];
+  const updatedPartyIds: string[] = [];
   const errors: Array<{ rowNumber: number; errorMessage: string }> = [];
+
+  const existingParties = await prisma.party.findMany({
+    where: {
+      organizationId: params.organizationId,
+      code: { in: rows.map((r) => r.code) },
+    },
+    select: { id: true, code: true },
+  });
+  const existingByCode = new Map(existingParties.map((p) => [p.code, p.id]));
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     try {
-      const party = await prisma.party.upsert({
-        where: {
-          organizationId_code: {
+      const existingId = existingByCode.get(row.code);
+      if (existingId) {
+        await prisma.party.update({
+          where: { id: existingId },
+          data: {
+            name: row.name,
+            email: row.email ?? null,
+            taxId: row.taxId ?? null,
+          },
+        });
+        updatedPartyIds.push(existingId);
+      } else {
+        const party = await prisma.party.create({
+          data: {
             organizationId: params.organizationId,
             code: row.code,
+            name: row.name,
+            partyType: row.partyType,
+            email: row.email ?? null,
+            taxId: row.taxId ?? null,
+            currencyCode: row.currencyCode ?? "INR",
           },
-        },
-        create: {
-          organizationId: params.organizationId,
-          code: row.code,
-          name: row.name,
-          partyType: row.partyType,
-          email: row.email ?? null,
-          taxId: row.taxId ?? null,
-          currencyCode: row.currencyCode ?? "INR",
-        },
-        update: {
-          name: row.name,
-          email: row.email ?? null,
-          taxId: row.taxId ?? null,
-        },
-      });
-      createdPartyIds.push(party.id);
+        });
+        existingByCode.set(row.code, party.id);
+        createdPartyIds.push(party.id);
+      }
       importedRows++;
     } catch (err) {
       errors.push({
@@ -110,7 +123,7 @@ export async function importZohoCsvParties(params: {
       totalRows: rows.length,
       importedRows,
       failedRows: errors.length,
-      summaryJson: { createdPartyIds } as Prisma.InputJsonValue,
+      summaryJson: { createdPartyIds, updatedPartyIds } as Prisma.InputJsonValue,
       errors: {
         create: errors.map((e) => ({
           rowNumber: e.rowNumber,

@@ -1682,6 +1682,8 @@ model CorporateCard {
 
   organization Organization               @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   transactions CorporateCardTransaction[]
+
+  @@index([organizationId])
 }
 
 model CorporateCardTransaction {
@@ -1736,6 +1738,8 @@ model PosShift {
   terminal     PosTerminal  @relation(fields: [terminalId], references: [id])
   cashier      User         @relation(fields: [cashierId], references: [id])
   invoices     PosInvoice[]
+
+  @@index([organizationId])
 }
 
 model PosInvoice {
@@ -2794,6 +2798,8 @@ model BankStatementImport {
   organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   bankAccount  BankAccount         @relation(fields: [bankAccountId], references: [id], onDelete: Cascade)
   lines        BankStatementLine[]
+
+  @@index([organizationId])
 }
 
 model BankStatementLine {
@@ -2829,6 +2835,8 @@ model BankMatchRule {
   createdAt      DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
 }
 
 model ChequeRegister {
@@ -2843,6 +2851,8 @@ model ChequeRegister {
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   bankAccount  BankAccount  @relation(fields: [bankAccountId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
 }
 
 // ============================================================================
@@ -2861,6 +2871,8 @@ model TaxReturnFiling {
   generatedAt    DateTime             @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
 }
 
 model EInvoiceRecord {
@@ -2888,6 +2900,8 @@ model EWayBillRecord {
   generatedAt    DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
 }
 
 model ImportJob {
@@ -2904,6 +2918,8 @@ model ImportJob {
 
   organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   errors       ImportRowError[]
+
+  @@index([organizationId])
 }
 
 model ImportRowError {
@@ -2932,6 +2948,8 @@ model AnomalyAlert {
   detectedAt     DateTime        @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
 }
 
 model CashflowForecast {
@@ -2946,6 +2964,8 @@ model CashflowForecast {
 
   organization Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   lines        CashflowForecastLine[]
+
+  @@index([organizationId])
 }
 
 model CashflowForecastLine {
@@ -2969,6 +2989,8 @@ model BackupJob {
   createdAt      DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
 }
 
 // ============================================================================
@@ -3049,6 +3071,8 @@ model DunningRule {
   createdAt      DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
 }
 
 model RequestForQuote {
@@ -3120,6 +3144,8 @@ model LandedCostAllocation {
   createdAt      DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
 }
 
 model QualityTemplate {
@@ -3147,6 +3173,8 @@ model QualityRule {
   createdAt      DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
 }
 
 model QualityInspection {
@@ -3227,6 +3255,8 @@ model TimesheetEntry {
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   project      ErpProject   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
 }
 
 model DocumentFile {
@@ -3244,6 +3274,8 @@ model DocumentFile {
   createdAt      DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
 }
 
 model CustomFieldDef {
@@ -3288,6 +3320,8 @@ model WorkflowRule {
   createdAt      DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
 }
 
 model WebhookEndpoint {
@@ -3300,6 +3334,8 @@ model WebhookEndpoint {
   createdAt      DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
 }
 
 model ContributionFund {
@@ -3330,6 +3366,8 @@ model Donor {
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   donations    Donation[]
+
+  @@index([organizationId])
 }
 
 model Donation {
@@ -3379,6 +3417,8 @@ model JourneyPlan {
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   route        SalesRoute   @relation(fields: [routeId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
 }
 
 // ============================================================================

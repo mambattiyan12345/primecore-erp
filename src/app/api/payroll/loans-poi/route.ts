@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { requireSession } from "@/lib/auth/session";
+import { handleApiError, TenantOwnershipError } from "@/lib/api/error-handler";
 import { d, toDbDecimal } from "@/lib/decimal";
 import { disburseEmployeeLoan } from "@/lib/erp/people-service";
 
@@ -25,10 +26,7 @@ export async function GET() {
     ]);
     return NextResponse.json({ loans, declarations });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to load loans and POI" }, { status: 500 });
+    return handleApiError(error, "Failed to load loans and POI", 500);
   }
 }
 
@@ -47,6 +45,7 @@ export async function POST(req: Request) {
       const input = schema.parse(body);
       const loan = await disburseEmployeeLoan({
         organizationId: session.organizationId,
+        actorId: session.userId,
         ...input,
       });
       return NextResponse.json({ loan }, { status: 201 });
@@ -63,6 +62,13 @@ export async function POST(req: Request) {
         proofVerified: z.boolean().default(true),
       });
       const input = schema.parse(body);
+      const person = await prisma.person.findFirst({
+        where: { id: input.personId, organizationId: session.organizationId },
+        select: { id: true },
+      });
+      if (!person) {
+        throw new TenantOwnershipError("Employee does not belong to the active organization.");
+      }
       const poi = await prisma.taxDeclarationPOI.upsert({
         where: {
           personId_fiscalYearCode: {
@@ -92,12 +98,6 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ error: "Unsupported Loans/POI operation" }, { status: 400 });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.errors[0]?.message }, { status: 400 });
-    }
-    return NextResponse.json({ error: "Loans/POI operation failed" }, { status: 400 });
+    return handleApiError(error, "Loans/POI operation failed", 400);
   }
 }

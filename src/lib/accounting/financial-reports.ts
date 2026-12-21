@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/db";
 import { d, divMoney, roundMoney, toMoneyString } from "@/lib/decimal";
+import { evaluateMsme43BhCompliance } from "@/lib/tax/india-gst";
 import type { TrialBalanceRow } from "@/types/accounting";
 
 export interface AgingBuckets {
@@ -10,7 +11,34 @@ export interface AgingBuckets {
   total: string;
 }
 
+export interface ScheduleIIIMsmePayablesDisclosure {
+  msmeTotalOutstanding: string;
+  msmeOverdueBeyondStatutoryLimit: string;
+  msmeOverdueBillCount: number;
+  nonMsmeTotalOutstanding: string;
+  ageingBuckets: {
+    msme: { lt1Yr: string; y1To2: string; y2To3: string; gt3Yr: string };
+    others: { lt1Yr: string; y1To2: string; y2To3: string; gt3Yr: string };
+  };
+}
+
+export interface ScheduleIIIProfitAndLoss {
+  revenueFromOperations: string;
+  otherIncome: string;
+  totalIncome: string;
+  costOfGoodsAndMaterials: string;
+  employeeBenefitsExpense: string;
+  depreciationAndAmortization: string;
+  otherExpenses: string;
+  totalExpenses: string;
+  profitBeforeTax: string;
+}
+
 export interface FinancialStatementsResult {
+  period?: {
+    fromDate: string | null;
+    asOfDate: string;
+  };
   trialBalance: Awaited<ReturnType<typeof getTrialBalance>>;
   summary: {
     totalIncome: string;
@@ -27,13 +55,21 @@ export interface FinancialStatementsResult {
   };
   cashFlow: {
     operatingCashFlow: string;
+    investingCashFlow: string;
+    financingCashFlow: string;
+    netCashChange: string;
+    cashAndBankOpening: string;
     cashAndBankClosing: string;
+    reconciledClosingCash: string;
+    cashReconciles: boolean;
     indirectBreakdown: {
       netProfit: string;
       depreciationAddBack: string;
       deltaReceivables: string;
       deltaInventory: string;
       deltaPayables: string;
+      deltaOtherCurrentAssets: string;
+      deltaOtherCurrentLiabilities: string;
       workingCapitalAdjustment: string;
     };
   };
@@ -54,17 +90,28 @@ export interface FinancialStatementsResult {
   scheduleIII: {
     equityAndLiabilities: Array<{ code: string; label: string; amount: string }>;
     assets: Array<{ code: string; label: string; amount: string }>;
+    statementOfProfitAndLoss: ScheduleIIIProfitAndLoss;
+    msmePayablesDisclosure?: ScheduleIIIMsmePayablesDisclosure;
   };
 }
 
+/**
+ * Computes AR/AP aging buckets converted strictly to base currency (balanceDue * exchangeRate).
+ */
 export function computeAgingBuckets(
-  items: Array<{ dueDate: Date; balanceDue: { toString(): string } }>,
+  items: Array<{
+    dueDate: Date;
+    balanceDue: { toString(): string };
+    exchangeRate?: { toString(): string } | string | null;
+  }>,
   now: Date
 ): AgingBuckets {
   const buckets = { b0_30: d(0), b31_60: d(0), b61_90: d(0), b90plus: d(0) };
   for (const item of items) {
-    const bal = d(item.balanceDue.toString());
-    if (bal.lte(0)) continue;
+    const rawBal = d(item.balanceDue.toString());
+    if (rawBal.lte(0)) continue;
+    const rate = item.exchangeRate ? d(item.exchangeRate.toString()) : d(1);
+    const bal = roundMoney(rawBal.times(rate), 2);
     const days = Math.max(
       0,
       Math.floor((now.getTime() - item.dueDate.getTime()) / (1000 * 60 * 60 * 24))
@@ -84,6 +131,12 @@ export function computeAgingBuckets(
   };
 }
 
+/**
+ * Full AS 3 / Ind AS 7 Indirect Cash Flow (CFO + CFI + CFF + Cash Reconciliation)
+ * and Companies Act 2013 Schedule III Division I/II BS & P&L aggregator.
+ * Classifies Trade Receivables/Payables strictly by scheduleIIICode (BS_CA_TR / BS_CL_TP),
+ * falling back to label heuristics ONLY when scheduleIIICode is absent.
+ */
 export function computeIndirectCashFlowMetrics(input: {
   tbRows: TrialBalanceRow[];
   openReceivablesTotal: string;
@@ -97,95 +150,181 @@ export function computeIndirectCashFlowMetrics(input: {
   let totalEquity = d(0);
   let currentAssets = d(0);
   let currentLiabilities = d(0);
-  let cashEquivalents = d(0);
+  let cashOpening = d(0);
+  let cashClosing = d(0);
   let depreciationExpense = d(input.depreciationVoucherTotal ?? "0");
 
+  // Schedule III P&L lines
+  let revFromOps = d(0);
+  let otherIncome = d(0);
+  let cogsAndMaterials = d(0);
+  let employeeBenefits = d(0);
+  let depForPnl = d(0);
+  let otherExpenses = d(0);
+
+  // Working Capital Opening vs Closing
   let arOpening = d(0);
   let arClosing = d(0);
   let invOpening = d(0);
   let invClosing = d(0);
   let apOpening = d(0);
   let apClosing = d(0);
+  let otherCaOpening = d(0);
+  let otherCaClosing = d(0);
+  let otherClOpening = d(0);
+  let otherClClosing = d(0);
 
-  const scheduleIIIByCode = new Map<string, { label: string; amount: ReturnType<typeof d>; side: "ASSET" | "EQ_LIAB" }>();
+  // Investing & Financing Opening vs Closing
+  let ncaOpening = d(0);
+  let ncaClosing = d(0);
+  let financingLiabOpening = d(0);
+  let financingLiabClosing = d(0);
+  let equityOpening = d(0);
+  let equityClosing = d(0);
+
+  const scheduleIIIByCode = new Map<
+    string,
+    { label: string; amount: ReturnType<typeof d>; side: "ASSET" | "EQ_LIAB" }
+  >();
 
   for (const row of input.tbRows) {
     const openNet = d(row.openingDebit).minus(d(row.openingCredit));
     const closeNet = d(row.closingDebit).minus(d(row.closingCredit));
     const labelKey = `${row.groupName} ${row.name}`.toLowerCase();
-    const s3 = row.scheduleIIICode ?? "";
+    const s3 = (row.scheduleIIICode ?? "").trim();
 
     if (row.nature === "INCOME") {
-      totalIncome = totalIncome.plus(closeNet.negated());
-    }
-    if (row.nature === "EXPENSE") {
-      totalExpense = totalExpense.plus(closeNet);
-      if (
-        !input.depreciationVoucherTotal &&
-        (labelKey.includes("depreciation") || labelKey.includes("amortization"))
-      ) {
-        depreciationExpense = depreciationExpense.plus(closeNet.gt(0) ? closeNet : d(0));
+      const inc = closeNet.negated();
+      totalIncome = totalIncome.plus(inc);
+      if (s3 === "PL_REV_OTHER" || (!s3 && labelKey.includes("indirect"))) {
+        otherIncome = otherIncome.plus(inc);
+      } else {
+        revFromOps = revFromOps.plus(inc);
       }
     }
+
+    if (row.nature === "EXPENSE") {
+      totalExpense = totalExpense.plus(closeNet);
+      const isDep =
+        s3 === "PL_DEP" ||
+        labelKey.includes("depreciation") ||
+        labelKey.includes("amortization");
+      if (isDep) {
+        depForPnl = depForPnl.plus(closeNet);
+        if (!input.depreciationVoucherTotal) {
+          depreciationExpense = depreciationExpense.plus(closeNet.gt(0) ? closeNet : d(0));
+        }
+      } else if (s3 === "PL_EXP_COGS" || s3 === "PL_EXP_COGM") {
+        cogsAndMaterials = cogsAndMaterials.plus(closeNet);
+      } else if (
+        s3 === "PL_EXP_EMP" ||
+        labelKey.includes("salar") ||
+        labelKey.includes("wage") ||
+        labelKey.includes("gratuity") ||
+        labelKey.includes("payroll")
+      ) {
+        employeeBenefits = employeeBenefits.plus(closeNet);
+      } else {
+        otherExpenses = otherExpenses.plus(closeNet);
+      }
+    }
+
     if (row.nature === "ASSET") {
       totalAssets = totalAssets.plus(closeNet);
+      const isCash = s3 === "BS_CA_CASH" || (!s3 && (labelKey.includes("cash") || labelKey.includes("bank")));
+      const isTr = s3 === "BS_CA_TR" || (!s3 && (labelKey.includes("sundry debtor") || labelKey.includes("accounts receivable")));
+      const isInv = s3 === "BS_CA_INV" || (!s3 && (labelKey.includes("inventory") || labelKey.includes("stock-in-hand") || labelKey.includes("stock in hand")));
       const isCurrentAsset =
         s3.startsWith("BS_CA") ||
-        labelKey.includes("current asset") ||
-        labelKey.includes("receivable") ||
-        labelKey.includes("debtor") ||
-        labelKey.includes("inventory") ||
-        labelKey.includes("stock") ||
-        labelKey.includes("cash") ||
-        labelKey.includes("bank");
+        isCash ||
+        isTr ||
+        isInv ||
+        (!s3 && labelKey.includes("current asset"));
+
       if (isCurrentAsset) {
         currentAssets = currentAssets.plus(closeNet);
       }
-      if (s3 === "BS_CA_CASH" || labelKey.includes("cash") || labelKey.includes("bank")) {
-        cashEquivalents = cashEquivalents.plus(closeNet);
-      }
-      if (s3 === "BS_CA_TR" || labelKey.includes("receivable") || labelKey.includes("debtor")) {
+      if (isCash) {
+        cashOpening = cashOpening.plus(openNet);
+        cashClosing = cashClosing.plus(closeNet);
+      } else if (isTr) {
         arOpening = arOpening.plus(openNet);
         arClosing = arClosing.plus(closeNet);
-      }
-      if (s3 === "BS_CA_INV" || labelKey.includes("inventory") || labelKey.includes("stock in hand")) {
+      } else if (isInv) {
         invOpening = invOpening.plus(openNet);
         invClosing = invClosing.plus(closeNet);
+      } else if (isCurrentAsset) {
+        otherCaOpening = otherCaOpening.plus(openNet);
+        otherCaClosing = otherCaClosing.plus(closeNet);
+      } else {
+        // Non-Current Asset (PPE, Investments, Other NCA) -> Investing Activities
+        ncaOpening = ncaOpening.plus(openNet);
+        ncaClosing = ncaClosing.plus(closeNet);
       }
+
       const code = s3 || "BS_ASSETS_OTHER";
-      const cur = scheduleIIIByCode.get(code) ?? { label: row.groupName, amount: d(0), side: "ASSET" as const };
+      const cur = scheduleIIIByCode.get(code) ?? {
+        label: row.groupName,
+        amount: d(0),
+        side: "ASSET" as const,
+      };
       cur.amount = cur.amount.plus(closeNet);
       scheduleIIIByCode.set(code, cur);
     }
+
     if (row.nature === "LIABILITY") {
       const liabOpen = openNet.negated();
       const liabClose = closeNet.negated();
       totalLiabilities = totalLiabilities.plus(liabClose);
+
+      const isTp =
+        s3 === "BS_CL_TP" ||
+        (!s3 && (labelKey.includes("sundry creditor") || labelKey.includes("accounts payable") || labelKey.includes("trade payable")));
+      const isBorrowing = s3 === "BS_NCL_BORR" || s3 === "BS_CL_BORR";
       const isCurrentLiab =
         s3.startsWith("BS_CL") ||
-        labelKey.includes("current liab") ||
-        labelKey.includes("payable") ||
-        labelKey.includes("creditor") ||
-        labelKey.includes("duties") ||
-        labelKey.includes("tax");
+        isTp ||
+        (!s3 && (labelKey.includes("current liab") || labelKey.includes("duties") || labelKey.includes("tax")));
+
       if (isCurrentLiab) {
         currentLiabilities = currentLiabilities.plus(liabClose);
       }
-      if (s3 === "BS_CL_TP" || labelKey.includes("payable") || labelKey.includes("creditor")) {
+      if (isTp) {
         apOpening = apOpening.plus(liabOpen);
         apClosing = apClosing.plus(liabClose);
+      } else if (isBorrowing || !isCurrentLiab) {
+        // Borrowings & Long-Term Liabilities -> Financing Activities
+        financingLiabOpening = financingLiabOpening.plus(liabOpen);
+        financingLiabClosing = financingLiabClosing.plus(liabClose);
+      } else {
+        otherClOpening = otherClOpening.plus(liabOpen);
+        otherClClosing = otherClClosing.plus(liabClose);
       }
+
       const code = s3 || "BS_LIAB_OTHER";
-      const cur = scheduleIIIByCode.get(code) ?? { label: row.groupName, amount: d(0), side: "EQ_LIAB" as const };
+      const cur = scheduleIIIByCode.get(code) ?? {
+        label: row.groupName,
+        amount: d(0),
+        side: "EQ_LIAB" as const,
+      };
       cur.amount = cur.amount.plus(liabClose);
       scheduleIIIByCode.set(code, cur);
     }
+
     if (row.nature === "EQUITY") {
-      const eq = closeNet.negated();
-      totalEquity = totalEquity.plus(eq);
+      const eqOpen = openNet.negated();
+      const eqClose = closeNet.negated();
+      totalEquity = totalEquity.plus(eqClose);
+      equityOpening = equityOpening.plus(eqOpen);
+      equityClosing = equityClosing.plus(eqClose);
+
       const code = s3 || "BS_EQ_CAPITAL";
-      const cur = scheduleIIIByCode.get(code) ?? { label: row.groupName, amount: d(0), side: "EQ_LIAB" as const };
-      cur.amount = cur.amount.plus(eq);
+      const cur = scheduleIIIByCode.get(code) ?? {
+        label: row.groupName,
+        amount: d(0),
+        side: "EQ_LIAB" as const,
+      };
+      cur.amount = cur.amount.plus(eqClose);
       scheduleIIIByCode.set(code, cur);
     }
   }
@@ -193,16 +332,40 @@ export function computeIndirectCashFlowMetrics(input: {
   const netProfit = totalIncome.minus(totalExpense);
   const totalEquityWithProfit = totalEquity.plus(netProfit);
 
-  // Indirect Operating Cash Flow:
-  // Net Profit + Non-Cash Depreciation - ΔAR - ΔInventory + ΔAP
+  // AS 3 / Ind AS 7 Indirect Operating Cash Flow (CFO):
+  // Net Profit + Depreciation - ΔAR - ΔInventory - ΔOtherCA + ΔAP + ΔOtherCL
   const deltaAR = arClosing.minus(arOpening);
   const deltaInventory = invClosing.minus(invOpening);
   const deltaAP = apClosing.minus(apOpening);
-  const workingCapitalAdjustment = deltaAP.minus(deltaAR).minus(deltaInventory);
+  const deltaOtherCA = otherCaClosing.minus(otherCaOpening);
+  const deltaOtherCL = otherClClosing.minus(otherClOpening);
+  const workingCapitalAdjustment = deltaAP
+    .plus(deltaOtherCL)
+    .minus(deltaAR)
+    .minus(deltaInventory)
+    .minus(deltaOtherCA);
   const operatingCashFlow = roundMoney(
     netProfit.plus(depreciationExpense).plus(workingCapitalAdjustment),
     2
   );
+
+  // Cash Flow from Investing Activities (CFI):
+  // Net PPE & NCA cash purchase = -(ΔNet NCA + Depreciation Add-Back)
+  const deltaNca = ncaClosing.minus(ncaOpening);
+  const investingCashFlow = roundMoney(deltaNca.plus(depreciationExpense).negated(), 2);
+
+  // Cash Flow from Financing Activities (CFF):
+  // ΔBorrowings/NCL + ΔEquity (excluding current period profit)
+  const deltaFinancingLiab = financingLiabClosing.minus(financingLiabOpening);
+  const deltaEquity = equityClosing.minus(equityOpening);
+  const financingCashFlow = roundMoney(deltaFinancingLiab.plus(deltaEquity), 2);
+
+  const netCashChange = roundMoney(
+    operatingCashFlow.plus(investingCashFlow).plus(financingCashFlow),
+    2
+  );
+  const reconciledClosingCash = roundMoney(cashOpening.plus(netCashChange), 2);
+  const cashReconciles = reconciledClosingCash.minus(roundMoney(cashClosing, 2)).abs().lte("0.05");
 
   const currentRatio = currentLiabilities.gt(0)
     ? divMoney(currentAssets, currentLiabilities, 2).toFixed(2)
@@ -229,24 +392,25 @@ export function computeIndirectCashFlowMetrics(input: {
       ? apClosing
       : d(0);
 
-  const dsoDays = totalIncome.gt(0)
-    ? divMoney(arForDso.times(365), totalIncome, 1).toFixed(1)
+  const dsoBase = revFromOps.gt(0) ? revFromOps : totalIncome;
+  const dpoBase = cogsAndMaterials.gt(0) ? cogsAndMaterials : totalExpense;
+
+  const dsoDays = dsoBase.gt(0)
+    ? divMoney(arForDso.times(365), dsoBase, 1).toFixed(1)
     : "0.0";
-  const dpoDays = totalExpense.gt(0)
-    ? divMoney(apForDpo.times(365), totalExpense, 1).toFixed(1)
+  const dpoDays = dpoBase.gt(0)
+    ? divMoney(apForDpo.times(365), dpoBase, 1).toFixed(1)
     : "0.0";
 
-  // Monthly burn = positive cash outflow when net operating cash flow or profit is negative,
-  // or monthly operating expense run-rate when estimating burn
   const monthlyExpenseRunRate = divMoney(totalExpense, 12, 2);
   const netMonthlyBurn = operatingCashFlow.lt(0)
     ? divMoney(operatingCashFlow.abs(), 12, 2)
     : d(0);
   const effectiveMonthlyBurn = netMonthlyBurn.gt(0) ? netMonthlyBurn : monthlyExpenseRunRate;
   const cashRunwayMonths =
-    effectiveMonthlyBurn.gt(0) && cashEquivalents.gt(0)
-      ? divMoney(cashEquivalents, effectiveMonthlyBurn, 1).toFixed(1)
-      : cashEquivalents.gt(0)
+    effectiveMonthlyBurn.gt(0) && cashClosing.gt(0)
+      ? divMoney(cashClosing, effectiveMonthlyBurn, 1).toFixed(1)
+      : cashClosing.gt(0)
         ? "24.0+"
         : "0.0";
 
@@ -262,6 +426,18 @@ export function computeIndirectCashFlowMetrics(input: {
     label: "Current Period Profit / (Loss)",
     amount: toMoneyString(netProfit),
   });
+
+  const statementOfProfitAndLoss: ScheduleIIIProfitAndLoss = {
+    revenueFromOperations: toMoneyString(revFromOps),
+    otherIncome: toMoneyString(otherIncome),
+    totalIncome: toMoneyString(totalIncome),
+    costOfGoodsAndMaterials: toMoneyString(cogsAndMaterials),
+    employeeBenefitsExpense: toMoneyString(employeeBenefits),
+    depreciationAndAmortization: toMoneyString(depForPnl),
+    otherExpenses: toMoneyString(otherExpenses),
+    totalExpenses: toMoneyString(totalExpense),
+    profitBeforeTax: toMoneyString(netProfit),
+  };
 
   return {
     summary: {
@@ -279,13 +455,21 @@ export function computeIndirectCashFlowMetrics(input: {
     },
     cashFlow: {
       operatingCashFlow: toMoneyString(operatingCashFlow),
-      cashAndBankClosing: toMoneyString(cashEquivalents),
+      investingCashFlow: toMoneyString(investingCashFlow),
+      financingCashFlow: toMoneyString(financingCashFlow),
+      netCashChange: toMoneyString(netCashChange),
+      cashAndBankOpening: toMoneyString(cashOpening),
+      cashAndBankClosing: toMoneyString(cashClosing),
+      reconciledClosingCash: toMoneyString(reconciledClosingCash),
+      cashReconciles,
       indirectBreakdown: {
         netProfit: toMoneyString(netProfit),
         depreciationAddBack: toMoneyString(depreciationExpense),
         deltaReceivables: toMoneyString(deltaAR),
         deltaInventory: toMoneyString(deltaInventory),
         deltaPayables: toMoneyString(deltaAP),
+        deltaOtherCurrentAssets: toMoneyString(deltaOtherCA),
+        deltaOtherCurrentLiabilities: toMoneyString(deltaOtherCL),
         workingCapitalAdjustment: toMoneyString(workingCapitalAdjustment),
       },
     },
@@ -302,31 +486,120 @@ export function computeIndirectCashFlowMetrics(input: {
     scheduleIII: {
       equityAndLiabilities,
       assets,
+      statementOfProfitAndLoss,
+    },
+  };
+}
+
+function buildScheduleIIIMsmeDisclosure(
+  openBills: Array<{
+    billDate: Date;
+    dueDate: Date;
+    balanceDue: { toString(): string };
+    exchangeRate: { toString(): string };
+    vendor: { msmeUdyamNumber: string | null };
+  }>,
+  now: Date
+): ScheduleIIIMsmePayablesDisclosure {
+  let msmeTotal = d(0);
+  let msmeOverdueAmt = d(0);
+  let msmeOverdueCount = 0;
+  let nonMsmeTotal = d(0);
+
+  const msmeAge = { lt1Yr: d(0), y1To2: d(0), y2To3: d(0), gt3Yr: d(0) };
+  const otherAge = { lt1Yr: d(0), y1To2: d(0), y2To3: d(0), gt3Yr: d(0) };
+
+  for (const b of openBills) {
+    const rawBal = d(b.balanceDue.toString());
+    if (rawBal.lte(0)) continue;
+    const baseBal = roundMoney(rawBal.times(d(b.exchangeRate.toString())), 2);
+    const daysFromDue = Math.max(0, Math.floor((now.getTime() - b.dueDate.getTime()) / 86400_000));
+    const msme = evaluateMsme43BhCompliance({
+      msmeUdyamNumber: b.vendor.msmeUdyamNumber,
+      billDate: b.billDate,
+      dueDate: b.dueDate,
+      asOfDate: now,
+      balanceDue: rawBal.toFixed(2),
+    });
+
+    const target = msme.applicable ? msmeAge : otherAge;
+    if (daysFromDue < 365) target.lt1Yr = target.lt1Yr.plus(baseBal);
+    else if (daysFromDue < 730) target.y1To2 = target.y1To2.plus(baseBal);
+    else if (daysFromDue < 1095) target.y2To3 = target.y2To3.plus(baseBal);
+    else target.gt3Yr = target.gt3Yr.plus(baseBal);
+
+    if (msme.applicable) {
+      msmeTotal = msmeTotal.plus(baseBal);
+      if (msme.atRiskFor43BhDisallowance) {
+        msmeOverdueAmt = msmeOverdueAmt.plus(baseBal);
+        msmeOverdueCount += 1;
+      }
+    } else {
+      nonMsmeTotal = nonMsmeTotal.plus(baseBal);
+    }
+  }
+
+  return {
+    msmeTotalOutstanding: toMoneyString(msmeTotal),
+    msmeOverdueBeyondStatutoryLimit: toMoneyString(msmeOverdueAmt),
+    msmeOverdueBillCount: msmeOverdueCount,
+    nonMsmeTotalOutstanding: toMoneyString(nonMsmeTotal),
+    ageingBuckets: {
+      msme: {
+        lt1Yr: toMoneyString(msmeAge.lt1Yr),
+        y1To2: toMoneyString(msmeAge.y1To2),
+        y2To3: toMoneyString(msmeAge.y2To3),
+        gt3Yr: toMoneyString(msmeAge.gt3Yr),
+      },
+      others: {
+        lt1Yr: toMoneyString(otherAge.lt1Yr),
+        y1To2: toMoneyString(otherAge.y1To2),
+        y2To3: toMoneyString(otherAge.y2To3),
+        gt3Yr: toMoneyString(otherAge.gt3Yr),
+      },
     },
   };
 }
 
 export async function getFinancialStatements(params: {
   organizationId: string;
+  fromDate?: Date;
   asOfDate?: Date;
 }): Promise<FinancialStatementsResult> {
   const now = params.asOfDate ?? new Date();
   const [tb, openInvoices, openBills, depVouchers] = await Promise.all([
-    getTrialBalance({ organizationId: params.organizationId, asOfDate: params.asOfDate }),
+    getTrialBalance({
+      organizationId: params.organizationId,
+      fromDate: params.fromDate,
+      asOfDate: params.asOfDate,
+    }),
     prisma.salesInvoice.findMany({
       where: { organizationId: params.organizationId, status: { in: ["POSTED", "PARTIAL"] } },
-      select: { dueDate: true, balanceDue: true },
+      select: { dueDate: true, balanceDue: true, exchangeRate: true },
     }),
     prisma.vendorBill.findMany({
       where: { organizationId: params.organizationId, status: { in: ["POSTED", "PARTIAL"] } },
-      select: { dueDate: true, balanceDue: true },
+      select: {
+        billDate: true,
+        dueDate: true,
+        balanceDue: true,
+        exchangeRate: true,
+        vendor: { select: { msmeUdyamNumber: true } },
+      },
     }),
     prisma.voucher.aggregate({
       where: {
         organizationId: params.organizationId,
         voucherType: "DEPRECIATION",
         status: "POSTED",
-        ...(params.asOfDate ? { postingDate: { lte: params.asOfDate } } : {}),
+        ...(params.fromDate || params.asOfDate
+          ? {
+              postingDate: {
+                ...(params.fromDate ? { gte: params.fromDate } : {}),
+                ...(params.asOfDate ? { lte: params.asOfDate } : {}),
+              },
+            }
+          : {}),
       },
       _sum: { totalBaseDebit: true },
     }),
@@ -334,6 +607,7 @@ export async function getFinancialStatements(params: {
 
   const receivablesAging = computeAgingBuckets(openInvoices, now);
   const payablesAging = computeAgingBuckets(openBills, now);
+  const msmePayablesDisclosure = buildScheduleIIIMsmeDisclosure(openBills, now);
   const depVoucherTotal = depVouchers._sum.totalBaseDebit?.toString() ?? "";
 
   const computed = computeIndirectCashFlowMetrics({
@@ -344,6 +618,10 @@ export async function getFinancialStatements(params: {
   });
 
   return {
+    period: {
+      fromDate: params.fromDate ? params.fromDate.toISOString().slice(0, 10) : null,
+      asOfDate: now.toISOString().slice(0, 10),
+    },
     trialBalance: tb,
     summary: computed.summary,
     cashFlow: computed.cashFlow,
@@ -352,12 +630,22 @@ export async function getFinancialStatements(params: {
       receivables: receivablesAging,
       payables: payablesAging,
     },
-    scheduleIII: computed.scheduleIII,
+    scheduleIII: {
+      ...computed.scheduleIII,
+      msmePayablesDisclosure,
+    },
   };
 }
 
+/**
+ * Computes Trial Balance with optional Fiscal-Year `fromDate` boundary:
+ * - Balance Sheet accounts (ASSET/LIABILITY/EQUITY) carry forward opening balances + prior-period activity.
+ * - P&L accounts (INCOME/EXPENSE) isolate `[fromDate, asOfDate]` activity, folding prior-period net P&L
+ *   into Retained Earnings (`BS_EQ_RES`) so Trial Balance remains 100% mathematically balanced!
+ */
 export async function getTrialBalance(params: {
   organizationId: string;
+  fromDate?: Date;
   asOfDate?: Date;
 }) {
   const accounts = await prisma.ledgerAccount.findMany({
@@ -366,37 +654,100 @@ export async function getTrialBalance(params: {
     orderBy: { code: "asc" },
   });
 
-  const postedLines = await prisma.voucherLine.findMany({
-    where: {
-      voucher: {
-        organizationId: params.organizationId,
-        status: "POSTED",
-        ...(params.asOfDate ? { postingDate: { lte: params.asOfDate } } : {}),
+  const [priorLines, periodLines] = await Promise.all([
+    params.fromDate
+      ? prisma.voucherLine.findMany({
+          where: {
+            voucher: {
+              organizationId: params.organizationId,
+              status: "POSTED",
+              postingDate: { lt: params.fromDate },
+            },
+          },
+          select: { accountId: true, baseDebit: true, baseCredit: true },
+        })
+      : Promise.resolve([]),
+    prisma.voucherLine.findMany({
+      where: {
+        voucher: {
+          organizationId: params.organizationId,
+          status: "POSTED",
+          ...(params.fromDate || params.asOfDate
+            ? {
+                postingDate: {
+                  ...(params.fromDate ? { gte: params.fromDate } : {}),
+                  ...(params.asOfDate ? { lte: params.asOfDate } : {}),
+                },
+              }
+            : {}),
+        },
       },
-    },
-    select: {
-      accountId: true,
-      baseDebit: true,
-      baseCredit: true,
-    },
-  });
+      select: { accountId: true, baseDebit: true, baseCredit: true },
+    }),
+  ]);
 
-  const byAccount = new Map<string, { dr: ReturnType<typeof d>; cr: ReturnType<typeof d> }>();
-  for (const line of postedLines) {
-    const curr = byAccount.get(line.accountId) ?? { dr: d(0), cr: d(0) };
+  const priorByAccount = new Map<string, { dr: ReturnType<typeof d>; cr: ReturnType<typeof d> }>();
+  for (const line of priorLines) {
+    const curr = priorByAccount.get(line.accountId) ?? { dr: d(0), cr: d(0) };
     curr.dr = curr.dr.plus(d(line.baseDebit.toString()));
     curr.cr = curr.cr.plus(d(line.baseCredit.toString()));
-    byAccount.set(line.accountId, curr);
+    priorByAccount.set(line.accountId, curr);
   }
+
+  const periodByAccount = new Map<string, { dr: ReturnType<typeof d>; cr: ReturnType<typeof d> }>();
+  for (const line of periodLines) {
+    const curr = periodByAccount.get(line.accountId) ?? { dr: d(0), cr: d(0) };
+    curr.dr = curr.dr.plus(d(line.baseDebit.toString()));
+    curr.cr = curr.cr.plus(d(line.baseCredit.toString()));
+    periodByAccount.set(line.accountId, curr);
+  }
+
+  // If fromDate is set, fold prior-period Income/Expense net profit into Retained Earnings opening
+  let priorPnlNetCredit = d(0);
+  if (params.fromDate) {
+    for (const acc of accounts) {
+      if (acc.group.nature === "INCOME" || acc.group.nature === "EXPENSE") {
+        const openAmt = d(acc.openingBalance.toString());
+        const openSigned = acc.openingSide === "DR" ? openAmt : openAmt.negated();
+        const prior = priorByAccount.get(acc.id) ?? { dr: d(0), cr: d(0) };
+        const priorNetDr = openSigned.plus(prior.dr).minus(prior.cr);
+        // Credit excess = profit (negative netDr -> positive credit)
+        priorPnlNetCredit = priorPnlNetCredit.minus(priorNetDr);
+      }
+    }
+  }
+
+  const retainedAccountId =
+    accounts.find((a) => a.code === "3100")?.id ??
+    accounts.find((a) => a.group.scheduleIIICode === "BS_EQ_RES")?.id ??
+    null;
 
   let grandDebit = d(0);
   let grandCredit = d(0);
 
   const rows: TrialBalanceRow[] = accounts.map((acc) => {
+    const isPnl = acc.group.nature === "INCOME" || acc.group.nature === "EXPENSE";
     const openAmt = d(acc.openingBalance.toString());
-    const openDr = acc.openingSide === "DR" ? openAmt : d(0);
-    const openCr = acc.openingSide === "CR" ? openAmt : d(0);
-    const period = byAccount.get(acc.id) ?? { dr: d(0), cr: d(0) };
+    const baseOpenSigned = acc.openingSide === "DR" ? openAmt : openAmt.negated();
+    const prior = priorByAccount.get(acc.id) ?? { dr: d(0), cr: d(0) };
+
+    let effectiveOpenSigned: ReturnType<typeof d>;
+    if (params.fromDate) {
+      if (isPnl) {
+        effectiveOpenSigned = d(0);
+      } else {
+        effectiveOpenSigned = baseOpenSigned.plus(prior.dr).minus(prior.cr);
+        if (retainedAccountId && acc.id === retainedAccountId && !priorPnlNetCredit.isZero()) {
+          effectiveOpenSigned = effectiveOpenSigned.minus(priorPnlNetCredit);
+        }
+      }
+    } else {
+      effectiveOpenSigned = baseOpenSigned;
+    }
+
+    const openDr = effectiveOpenSigned.gte(0) ? effectiveOpenSigned : d(0);
+    const openCr = effectiveOpenSigned.lt(0) ? effectiveOpenSigned.abs() : d(0);
+    const period = periodByAccount.get(acc.id) ?? { dr: d(0), cr: d(0) };
 
     const net = openDr.minus(openCr).plus(period.dr).minus(period.cr);
     const closeDr = net.gte(0) ? net : d(0);
@@ -421,6 +772,29 @@ export async function getTrialBalance(params: {
       openingSide: acc.openingSide,
     };
   });
+
+  // If fromDate was used and org has no Retained Earnings ledger yet, append synthetic Prior Period Surplus row
+  if (params.fromDate && !retainedAccountId && !priorPnlNetCredit.isZero()) {
+    const closeDr = priorPnlNetCredit.lt(0) ? priorPnlNetCredit.abs() : d(0);
+    const closeCr = priorPnlNetCredit.gte(0) ? priorPnlNetCredit : d(0);
+    grandDebit = grandDebit.plus(closeDr);
+    grandCredit = grandCredit.plus(closeCr);
+    rows.push({
+      accountId: "SYNTHETIC_PRIOR_SURPLUS",
+      code: "3100",
+      name: "Prior Period Retained Surplus / (Deficit)",
+      nature: "EQUITY",
+      groupName: "Reserves & Surplus",
+      scheduleIIICode: "BS_EQ_RES",
+      openingDebit: toMoneyString(closeDr),
+      openingCredit: toMoneyString(closeCr),
+      periodDebit: "0.00",
+      periodCredit: "0.00",
+      closingDebit: toMoneyString(closeDr),
+      closingCredit: toMoneyString(closeCr),
+      openingSide: "CR",
+    });
+  }
 
   return {
     rows,

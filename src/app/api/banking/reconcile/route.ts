@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { requireSession } from "@/lib/auth/session";
+import { handleApiError, TenantOwnershipError } from "@/lib/api/error-handler";
 import { importAndAutoReconcileStatement } from "@/lib/erp/banking-reconciliation";
 
 export async function GET() {
@@ -43,10 +44,7 @@ export async function GET() {
 
     return NextResponse.json({ bankAccounts, imports, rules, voucherLines });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to load banking data" }, { status: 500 });
+    return handleApiError(error, "Failed to load banking data", 500);
   }
 }
 
@@ -63,6 +61,13 @@ export async function POST(req: Request) {
         ifscOrRouting: z.string().optional(),
       });
       const input = schema.parse(body);
+      const ledger = await prisma.ledgerAccount.findFirst({
+        where: { id: input.ledgerAccountId, organizationId: session.organizationId },
+        select: { id: true },
+      });
+      if (!ledger) {
+        throw new TenantOwnershipError("Ledger account does not belong to the active organization.");
+      }
       const bankAccount = await prisma.bankAccount.create({
         data: {
           organizationId: session.organizationId,
@@ -82,6 +87,13 @@ export async function POST(req: Request) {
         csvText: z.string().min(5),
       });
       const input = schema.parse(body);
+      const bankAccount = await prisma.bankAccount.findFirst({
+        where: { id: input.bankAccountId, organizationId: session.organizationId },
+        select: { id: true },
+      });
+      if (!bankAccount) {
+        throw new TenantOwnershipError("Bank account does not belong to the active organization.");
+      }
       const result = await importAndAutoReconcileStatement({
         organizationId: session.organizationId,
         ...input,
@@ -96,6 +108,13 @@ export async function POST(req: Request) {
         targetAccountId: z.string().min(1),
       });
       const input = schema.parse(body);
+      const targetAccount = await prisma.ledgerAccount.findFirst({
+        where: { id: input.targetAccountId, organizationId: session.organizationId },
+        select: { id: true },
+      });
+      if (!targetAccount) {
+        throw new TenantOwnershipError("Target account does not belong to the active organization.");
+      }
       const rule = await prisma.bankMatchRule.create({
         data: {
           organizationId: session.organizationId,
@@ -115,46 +134,67 @@ export async function POST(req: Request) {
         unmatch: z.boolean().default(false),
       });
       const input = schema.parse(body);
-      if (input.unmatch) {
-        await prisma.bankReconciliation.deleteMany({
-          where: { statementLineId: input.statementLineId },
+
+      const matched = await prisma.$transaction(async (tx) => {
+        const statementLine = await tx.bankStatementLine.findFirst({
+          where: {
+            id: input.statementLineId,
+            statementImport: { organizationId: session.organizationId },
+          },
+          select: { id: true },
         });
-        await prisma.bankStatementLine.update({
-          where: { id: input.statementLineId },
-          data: { matchStatus: "UNMATCHED" },
+        if (!statementLine) {
+          throw new TenantOwnershipError("Bank statement line does not belong to the active organization.");
+        }
+
+        if (input.unmatch) {
+          await tx.bankReconciliation.deleteMany({
+            where: { statementLineId: statementLine.id },
+          });
+          await tx.bankStatementLine.update({
+            where: { id: statementLine.id },
+            data: { matchStatus: "UNMATCHED" },
+          });
+          return false;
+        }
+
+        if (input.voucherLineId) {
+          const voucherLine = await tx.voucherLine.findFirst({
+            where: {
+              id: input.voucherLineId,
+              voucher: { organizationId: session.organizationId },
+            },
+            select: { id: true },
+          });
+          if (!voucherLine) {
+            throw new TenantOwnershipError("Voucher line does not belong to the active organization.");
+          }
+        }
+
+        await tx.bankReconciliation.upsert({
+          where: { statementLineId: statementLine.id },
+          create: {
+            statementLineId: statementLine.id,
+            voucherLineId: input.voucherLineId ?? null,
+            matchedVoucherNo: input.matchedVoucherNo ?? "MANUAL",
+          },
+          update: {
+            voucherLineId: input.voucherLineId ?? null,
+            matchedVoucherNo: input.matchedVoucherNo ?? "MANUAL",
+          },
         });
-        return NextResponse.json({ matched: false });
-      }
-      await prisma.bankReconciliation.upsert({
-        where: { statementLineId: input.statementLineId },
-        create: {
-          statementLineId: input.statementLineId,
-          voucherLineId: input.voucherLineId ?? null,
-          matchedVoucherNo: input.matchedVoucherNo ?? "MANUAL",
-        },
-        update: {
-          voucherLineId: input.voucherLineId ?? null,
-          matchedVoucherNo: input.matchedVoucherNo ?? "MANUAL",
-        },
+        await tx.bankStatementLine.update({
+          where: { id: statementLine.id },
+          data: { matchStatus: "RECONCILED" },
+        });
+        return true;
       });
-      await prisma.bankStatementLine.update({
-        where: { id: input.statementLineId },
-        data: { matchStatus: "RECONCILED" },
-      });
-      return NextResponse.json({ matched: true });
+
+      return NextResponse.json({ matched });
     }
 
     return NextResponse.json({ error: "Unsupported banking operation" }, { status: 400 });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.errors[0]?.message }, { status: 400 });
-    }
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Banking operation failed" },
-      { status: 400 }
-    );
+    return handleApiError(error, "Banking operation failed", 400);
   }
 }

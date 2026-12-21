@@ -97,26 +97,69 @@ export async function PATCH(req: Request) {
     const input = patchPeriodSchema.parse(body);
 
     if (input.periodId && input.status) {
-      const period = await prisma.accountingPeriod.update({
-        where: { id: input.periodId },
-        data: { status: input.status },
+      const existingPeriod = await prisma.accountingPeriod.findFirst({
+        where: {
+          id: input.periodId,
+          fiscalYear: { organizationId: session.organizationId },
+        },
       });
-      await recordEditLog({
-        organizationId: session.organizationId,
-        entityType: "AccountingPeriod",
-        entityId: period.id,
-        action: "UPDATE",
-        nextJson: { status: period.status },
-        reason: `Updated period ${period.name} status to ${period.status}`,
-        actorId: session.userId,
+      if (!existingPeriod) {
+        return NextResponse.json({ error: "Accounting period not found" }, { status: 404 });
+      }
+
+      const period = await prisma.$transaction(async (tx) => {
+        const updated = await tx.accountingPeriod.update({
+          where: { id: existingPeriod.id },
+          data: { status: input.status },
+        });
+        await recordEditLog(
+          {
+            organizationId: session.organizationId,
+            entityType: "AccountingPeriod",
+            entityId: updated.id,
+            action: "UPDATE",
+            previousJson: { status: existingPeriod.status },
+            nextJson: { status: updated.status },
+            reason: `Updated period ${updated.name} status to ${updated.status}`,
+            actorId: session.userId,
+          },
+          tx
+        );
+        return updated;
       });
       return NextResponse.json({ period });
     }
 
     if (input.fiscalYearId && input.isClosed !== undefined) {
-      const fy = await prisma.fiscalYear.update({
-        where: { id: input.fiscalYearId },
-        data: { isClosed: input.isClosed },
+      const existingFy = await prisma.fiscalYear.findFirst({
+        where: {
+          id: input.fiscalYearId,
+          organizationId: session.organizationId,
+        },
+      });
+      if (!existingFy) {
+        return NextResponse.json({ error: "Fiscal year not found" }, { status: 404 });
+      }
+
+      const fy = await prisma.$transaction(async (tx) => {
+        const updated = await tx.fiscalYear.update({
+          where: { id: existingFy.id },
+          data: { isClosed: input.isClosed },
+        });
+        await recordEditLog(
+          {
+            organizationId: session.organizationId,
+            entityType: "FiscalYear",
+            entityId: updated.id,
+            action: input.isClosed ? "LOCK" : "UNLOCK",
+            previousJson: { isClosed: existingFy.isClosed },
+            nextJson: { isClosed: updated.isClosed },
+            reason: `${input.isClosed ? "Closed" : "Reopened"} fiscal year ${updated.code}`,
+            actorId: session.userId,
+          },
+          tx
+        );
+        return updated;
       });
       return NextResponse.json({ fiscalYear: fy });
     }

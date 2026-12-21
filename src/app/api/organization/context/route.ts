@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
-import { setSessionCookie } from "@/lib/auth/session";
+import { AuthError, requireSession, setSessionCookie } from "@/lib/auth/session";
+import { hasPermission } from "@/lib/auth/rbac";
 import { recordEditLog } from "@/lib/governance/edit-log";
 
 const patchContextSchema = z.object({
@@ -57,6 +57,9 @@ export async function PATCH(req: Request) {
     }
 
     if (input.activeTaxRegime) {
+      if (!hasPermission(session.role, "org:manage")) {
+        throw new AuthError("Forbidden: missing permission 'org:manage'", 403);
+      }
       const prev = await prisma.organization.findUnique({
         where: { id: session.organizationId },
         select: { activeTaxRegime: true },

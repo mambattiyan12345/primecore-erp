@@ -66,6 +66,8 @@ import { TAX_REGIMES, TAX_REGIME_LIST } from "@/lib/tax/regimes";
 import type { SupportedTaxRegime } from "@/types/tax";
 import { Button } from "@/components/ui/button";
 import { isNavItemActive } from "@/lib/ui/nav-utils";
+import { useEscapeStack } from "@/lib/ui/escape-stack";
+import { humanizeEnum } from "@/lib/ui/formatters";
 
 export { isNavItemActive };
 
@@ -458,10 +460,35 @@ export function TopBar() {
   );
 }
 
-function SidebarNavContent({ onNavigate }: { onNavigate?: () => void }) {
+function SidebarNavContent({
+  onNavigate,
+  isMobileDrawer = false,
+}: {
+  onNavigate?: () => void;
+  isMobileDrawer?: boolean;
+}) {
   const pathname = usePathname();
+  const {
+    user,
+    organization,
+    fiscalYears,
+    activeFiscalYearId,
+    setActiveFiscalYearId,
+    activeTaxRegime,
+    setActiveTaxRegime,
+    setCompanyModalOpen,
+  } = useErp();
   const [filter, setFilter] = useState("");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const initials =
+    user.fullName
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((p) => p[0])
+      .join("")
+      .slice(0, 2)
+      .toUpperCase() || "U";
 
   const sections = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -626,6 +653,96 @@ function SidebarNavContent({ onNavigate }: { onNavigate?: () => void }) {
           })
         )}
       </nav>
+
+      {/* Workspace Context Switcher for < lg viewports (Company / FY / Tax Regime / User) */}
+      <div
+        className={cn(
+          "shrink-0 space-y-2.5 border-t border-border/70 bg-card/60 p-3 text-xs",
+          isMobileDrawer ? "block" : "lg:hidden"
+        )}
+      >
+        <div className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+          Workspace Context
+        </div>
+
+        {/* Company Switcher (shown in mobile drawer when TopBar company button is hidden < md) */}
+        <button
+          type="button"
+          onClick={() => {
+            onNavigate?.();
+            setCompanyModalOpen(true);
+          }}
+          className={cn(
+            "flex w-full items-center justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-1.5 text-left text-xs font-medium text-foreground transition-colors hover:bg-accent",
+            !isMobileDrawer && "md:hidden"
+          )}
+        >
+          <span className="flex min-w-0 items-center gap-1.5">
+            <Building2 className="h-3.5 w-3.5 shrink-0 text-primary" />
+            <span className="truncate">{organization.name}</span>
+          </span>
+          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+            {organization.baseCurrencyCode}
+          </span>
+        </button>
+
+        <div className="grid grid-cols-1 gap-2">
+          {fiscalYears.length > 0 && (
+            <label className="block space-y-1">
+              <span className="text-[10px] font-medium text-muted-foreground">
+                Financial Year
+              </span>
+              <div className="relative">
+                <select
+                  aria-label="Financial Year"
+                  value={activeFiscalYearId}
+                  onChange={(e) => setActiveFiscalYearId(e.target.value)}
+                  className="h-8 w-full cursor-pointer appearance-none rounded-md border border-border bg-background pl-2.5 pr-7 text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {fiscalYears.map((fy) => (
+                    <option key={fy.id} value={fy.id}>
+                      {fy.code}
+                      {fy.isClosed ? " (Closed)" : ""}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              </div>
+            </label>
+          )}
+
+          <label className={cn("block space-y-1", !isMobileDrawer && "md:hidden")}>
+            <span className="text-[10px] font-medium text-muted-foreground">Tax Regime</span>
+            <div className="relative">
+              <select
+                aria-label="Tax Regime"
+                value={activeTaxRegime}
+                onChange={(e) => setActiveTaxRegime(e.target.value as SupportedTaxRegime)}
+                className="h-8 w-full cursor-pointer appearance-none rounded-md border border-border bg-background pl-2.5 pr-7 text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {TAX_REGIME_LIST.map((r) => (
+                  <option key={r.code} value={r.code}>
+                    {r.shortLabel}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+            </div>
+          </label>
+        </div>
+
+        <div className="flex items-center gap-2 border-t border-border/60 pt-2">
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary/15 text-[10px] font-semibold text-primary dark:bg-primary/20 dark:text-indigo-300">
+            {initials}
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-xs font-medium text-foreground">{user.fullName}</div>
+            <div className="truncate text-[10px] text-muted-foreground">
+              {humanizeEnum(user.role)}
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
@@ -633,17 +750,7 @@ function SidebarNavContent({ onNavigate }: { onNavigate?: () => void }) {
 export function ModernSidebar({ mobileOnly = false }: { mobileOnly?: boolean }) {
   const { mobileNavOpen, setMobileNavOpen, sidebarOpen } = useErp();
 
-  useEffect(() => {
-    if (!mobileNavOpen) return;
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && !e.defaultPrevented) {
-        e.preventDefault();
-        setMobileNavOpen(false);
-      }
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mobileNavOpen, setMobileNavOpen]);
+  useEscapeStack(mobileNavOpen, () => setMobileNavOpen(false), 45);
 
   return (
     <>
@@ -680,7 +787,10 @@ export function ModernSidebar({ mobileOnly = false }: { mobileOnly?: boolean }) 
                 <X className="h-4 w-4" />
               </Button>
             </div>
-            <SidebarNavContent onNavigate={() => setMobileNavOpen(false)} />
+            <SidebarNavContent
+              isMobileDrawer
+              onNavigate={() => setMobileNavOpen(false)}
+            />
           </aside>
         </div>
       )}

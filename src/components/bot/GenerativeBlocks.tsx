@@ -650,48 +650,50 @@ export function GenerativeBlockRenderer({
         {/* Double-Entry Dr/Cr Preview Table */}
         {block.preview.drCrLines && block.preview.drCrLines.length > 0 && (
           <div className="overflow-hidden rounded-md border border-border">
-            <table className="w-full text-xs">
-              <thead className="bg-muted/70">
-                <tr className="border-b border-border text-[11px] uppercase tracking-wider text-muted-foreground">
-                  <th className="px-2.5 py-1.5 text-left">Ledger Account</th>
-                  <th className="px-2.5 py-1.5 text-right">Debit</th>
-                  <th className="px-2.5 py-1.5 text-right">Credit</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/70">
-                {block.preview.drCrLines.map((line, i) => (
-                  <tr key={i}>
-                    <td className="px-2.5 py-1.5 text-foreground">
-                      {line.accountCode && (
-                        <span className="mr-1.5 font-mono text-[11px] text-muted-foreground">
-                          {line.accountCode}
-                        </span>
-                      )}
-                      {line.accountName}
-                    </td>
-                    <td className="px-2.5 py-1.5 text-right font-mono tabular-nums text-foreground">
-                      {line.debit}
-                    </td>
-                    <td className="px-2.5 py-1.5 text-right font-mono tabular-nums text-foreground">
-                      {line.credit}
-                    </td>
+            <div className="erp-scroll overflow-x-auto">
+              <table className="w-full min-w-[360px] text-xs">
+                <thead className="bg-muted/70">
+                  <tr className="border-b border-border text-[11px] uppercase tracking-wider text-muted-foreground">
+                    <th className="whitespace-nowrap px-2.5 py-1.5 text-left">Ledger Account</th>
+                    <th className="whitespace-nowrap px-2.5 py-1.5 text-right">Debit</th>
+                    <th className="whitespace-nowrap px-2.5 py-1.5 text-right">Credit</th>
                   </tr>
-                ))}
-                {block.preview.totals && (
-                  <tr className="bg-muted/40 font-semibold">
-                    <td className="px-2.5 py-1.5 text-foreground">
-                      Total ({block.preview.totals.balanced ? "Balanced Dr = Cr" : "UNBALANCED"})
-                    </td>
-                    <td className="px-2.5 py-1.5 text-right font-mono tabular-nums text-foreground">
-                      {block.preview.totals.debit}
-                    </td>
-                    <td className="px-2.5 py-1.5 text-right font-mono tabular-nums text-foreground">
-                      {block.preview.totals.credit}
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-border/70">
+                  {block.preview.drCrLines.map((line, i) => (
+                    <tr key={i}>
+                      <td className="px-2.5 py-1.5 text-foreground">
+                        {line.accountCode && (
+                          <span className="mr-1.5 font-mono text-[11px] text-muted-foreground">
+                            {line.accountCode}
+                          </span>
+                        )}
+                        {line.accountName}
+                      </td>
+                      <td className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono tabular-nums text-foreground">
+                        {line.debit}
+                      </td>
+                      <td className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono tabular-nums text-foreground">
+                        {line.credit}
+                      </td>
+                    </tr>
+                  ))}
+                  {block.preview.totals && (
+                    <tr className="bg-muted/40 font-semibold">
+                      <td className="px-2.5 py-1.5 text-foreground">
+                        Total ({block.preview.totals.balanced ? "Balanced Dr = Cr" : "UNBALANCED"})
+                      </td>
+                      <td className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono tabular-nums text-foreground">
+                        {block.preview.totals.debit}
+                      </td>
+                      <td className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono tabular-nums text-foreground">
+                        {block.preview.totals.credit}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
 

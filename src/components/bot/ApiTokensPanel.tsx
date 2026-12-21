@@ -229,55 +229,57 @@ export function ApiTokensPanel() {
               No MCP API tokens issued yet for this company.
             </div>
           ) : (
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-border bg-muted/60 text-[11px] uppercase tracking-wider text-muted-foreground">
-                <tr>
-                  <th className="px-3 py-2">Label</th>
-                  <th className="px-3 py-2">Prefix</th>
-                  <th className="px-3 py-2">Scopes</th>
-                  <th className="px-3 py-2">Status</th>
-                  <th className="px-3 py-2 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/70">
-                {tokens.map((t) => (
-                  <tr key={t.id}>
-                    <td className="px-3 py-2 font-medium text-foreground">{t.name}</td>
-                    <td className="px-3 py-2 font-mono text-[11px] text-muted-foreground">
-                      {t.tokenPrefix}••••
-                    </td>
-                    <td className="px-3 py-2">
-                      <div className="flex flex-wrap gap-1">
-                        {(Array.isArray(t.scopesJson) ? t.scopesJson : []).map((sc) => (
-                          <Badge key={sc} variant="outline" className="font-mono text-[10px]">
-                            {sc}
-                          </Badge>
-                        ))}
-                      </div>
-                    </td>
-                    <td className="px-3 py-2">
-                      <Badge variant={t.revokedAt ? "destructive" : "success"}>
-                        {t.revokedAt ? "REVOKED" : "ACTIVE"}
-                      </Badge>
-                    </td>
-                    <td className="px-3 py-2 text-right">
-                      {!t.revokedAt && (
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="ghost"
-                          className="text-destructive hover:text-destructive"
-                          onClick={() => handleRevoke(t.id)}
-                        >
-                          <Trash2 className="mr-1 h-3 w-3" />
-                          Revoke
-                        </Button>
-                      )}
-                    </td>
+            <div className="erp-scroll overflow-x-auto">
+              <table className="w-full min-w-[560px] text-left text-xs">
+                <thead className="border-b border-border bg-muted/60 text-[11px] uppercase tracking-wider text-muted-foreground">
+                  <tr>
+                    <th className="whitespace-nowrap px-3 py-2">Label</th>
+                    <th className="whitespace-nowrap px-3 py-2">Prefix</th>
+                    <th className="whitespace-nowrap px-3 py-2">Scopes</th>
+                    <th className="whitespace-nowrap px-3 py-2">Status</th>
+                    <th className="whitespace-nowrap px-3 py-2 text-right">Action</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-border/70">
+                  {tokens.map((t) => (
+                    <tr key={t.id}>
+                      <td className="whitespace-nowrap px-3 py-2 font-medium text-foreground">{t.name}</td>
+                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-muted-foreground">
+                        {t.tokenPrefix}••••
+                      </td>
+                      <td className="px-3 py-2">
+                        <div className="flex flex-wrap gap-1">
+                          {(Array.isArray(t.scopesJson) ? t.scopesJson : []).map((sc) => (
+                            <Badge key={sc} variant="outline" className="font-mono text-[10px]">
+                              {sc}
+                            </Badge>
+                          ))}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2">
+                        <Badge variant={t.revokedAt ? "destructive" : "success"} dot>
+                          {t.revokedAt ? "Revoked" : "Active"}
+                        </Badge>
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        {!t.revokedAt && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            className="text-destructive hover:text-destructive"
+                            onClick={() => handleRevoke(t.id)}
+                          >
+                            <Trash2 className="mr-1 h-3 w-3" />
+                            Revoke
+                          </Button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
 
@@ -293,7 +295,7 @@ export function ApiTokensPanel() {
               Copy Command
             </Button>
           </div>
-          <code className="block overflow-x-auto whitespace-nowrap rounded bg-background px-2.5 py-2 font-mono text-[11px] text-foreground">
+          <code className="erp-scroll block max-w-full overflow-x-auto whitespace-nowrap rounded bg-background px-2.5 py-2 font-mono text-[11px] text-foreground">
             {companionCmd}
           </code>
           <p className="text-[11px] text-muted-foreground">

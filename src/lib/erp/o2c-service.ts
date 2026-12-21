@@ -1,7 +1,8 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { d, divMoney, mulMoney, roundMoney, sumMoney, toDbDecimal } from "@/lib/decimal";
-import { buildTaxSnapshot } from "@/lib/tax/snapshot";
+import { buildTaxSnapshot, type ExtendedTaxSnapshot } from "@/lib/tax/snapshot";
+import type { IndiaGstSupplyType } from "@/lib/tax/india-gst";
 import { createAndPostVoucher } from "@/lib/accounting/voucher-engine";
 import { computeRealizedForexDiff } from "@/lib/accounting/realized-forex";
 import { generateDocumentNumber } from "@/lib/erp/numbering";
@@ -11,27 +12,34 @@ export interface CommercialLineInput {
   itemCode?: string | null;
   description: string;
   hsnSacCode?: string | null;
+  uqc?: string;
   quantity: string;
   unitPrice: string;
   taxRatePct: string;
+  cessRatePct?: string;
 }
 
-function computeDocumentTotals(lines: CommercialLineInput[]) {
+function computeDocumentTotals(lines: CommercialLineInput[], options?: { isZeroRatedWithoutTax?: boolean }) {
   const computed = lines.map((line, index) => {
     const qty = d(line.quantity);
     const price = d(line.unitPrice);
-    const rate = d(line.taxRatePct);
+    const rate = options?.isZeroRatedWithoutTax ? d(0) : d(line.taxRatePct);
+    const cessRate = options?.isZeroRatedWithoutTax ? d(0) : d(line.cessRatePct ?? "0");
     const lineSubtotal = roundMoney(mulMoney(qty, price, 4), 2);
-    const taxAmount = roundMoney(mulMoney(lineSubtotal, divMoney(rate, 100, 6), 4), 2);
+    const gstAmount = roundMoney(mulMoney(lineSubtotal, divMoney(rate, 100, 6), 4), 2);
+    const cessAmount = roundMoney(mulMoney(lineSubtotal, divMoney(cessRate, 100, 6), 4), 2);
+    const taxAmount = roundMoney(gstAmount.plus(cessAmount), 2);
     const lineTotal = roundMoney(lineSubtotal.plus(taxAmount), 2);
     return {
       lineOrder: index + 1,
       itemCode: line.itemCode ?? null,
       description: line.description,
       hsnSacCode: line.hsnSacCode ?? null,
+      uqc: line.uqc,
       quantity: toDbDecimal(qty),
       unitPrice: toDbDecimal(price),
       taxRatePct: toDbDecimal(rate, 4),
+      cessRatePct: toDbDecimal(cessRate, 4),
       lineSubtotal,
       taxAmount: toDbDecimal(taxAmount),
       lineTotal: toDbDecimal(lineTotal),
@@ -56,22 +64,48 @@ export async function createSalesQuote(params: {
   currencyCode: string;
   exchangeRate: string;
   isInterState?: boolean;
+  supplyType?: IndiaGstSupplyType;
   notes?: string;
   lines: CommercialLineInput[];
   actorId: string;
 }) {
   return prisma.$transaction(async (tx) => {
-    const org = await tx.organization.findUniqueOrThrow({
-      where: { id: params.organizationId },
-      select: { activeTaxRegime: true },
-    });
+    const [org, customer] = await Promise.all([
+      tx.organization.findUniqueOrThrow({
+        where: { id: params.organizationId },
+        select: { activeTaxRegime: true, gstin: true },
+      }),
+      tx.party.findFirstOrThrow({
+        where: { id: params.customerId, organizationId: params.organizationId },
+      }),
+    ]);
 
-    const totals = computeDocumentTotals(params.lines);
+    const isZeroRatedWithoutTax =
+      params.supplyType === "EXPWOP" ||
+      params.supplyType === "SEZWOP" ||
+      params.supplyType === "EXEMPT" ||
+      params.supplyType === "NIL_RATED" ||
+      params.supplyType === "NON_GST";
+
+    const totals = computeDocumentTotals(params.lines, { isZeroRatedWithoutTax });
     const snapshot = buildTaxSnapshot({
       regime: org.activeTaxRegime,
       taxableAmount: totals.subtotal.toFixed(2),
       taxRatePercent: totals.effectiveRate,
       isInterState: params.isInterState,
+      sellerGstin: org.gstin,
+      buyerGstin: customer.taxId,
+      placeOfSupply: customer.placeOfSupply ?? undefined,
+      supplyType: params.supplyType,
+      lines: totals.computed.map((l) => ({
+        description: l.description,
+        hsnSacCode: l.hsnSacCode,
+        uqc: l.uqc,
+        quantity: l.quantity,
+        taxableAmount: l.lineSubtotal.toFixed(2),
+        taxRatePercent: l.taxRatePct,
+        cessRatePercent: l.cessRatePct,
+      })),
     });
 
     const quoteNumber = await generateDocumentNumber(params.organizationId, "SALES_QUOTE", "SQ", tx);
@@ -79,14 +113,14 @@ export async function createSalesQuote(params: {
       data: {
         organizationId: params.organizationId,
         quoteNumber,
-        customerId: params.customerId,
+        customerId: customer.id,
         quoteDate: new Date(params.quoteDate),
         validUntil: params.validUntil ? new Date(params.validUntil) : null,
         currencyCode: params.currencyCode,
         exchangeRate: toDbDecimal(params.exchangeRate, 8),
-        subtotal: toDbDecimal(totals.subtotal),
-        taxTotal: toDbDecimal(totals.taxTotal),
-        grandTotal: toDbDecimal(totals.grandTotal),
+        subtotal: toDbDecimal(snapshot.taxableAmount),
+        taxTotal: toDbDecimal(snapshot.totalTaxAmount),
+        grandTotal: toDbDecimal(snapshot.grandTotal),
         status: "SENT",
         taxSnapshotJson: snapshot as unknown as Prisma.InputJsonValue,
         notes: params.notes ?? null,
@@ -131,20 +165,56 @@ export async function createSalesOrder(params: {
   currencyCode: string;
   exchangeRate: string;
   isInterState?: boolean;
+  supplyType?: IndiaGstSupplyType;
   lines: CommercialLineInput[];
   actorId: string;
 }) {
   return prisma.$transaction(async (tx) => {
-    const org = await tx.organization.findUniqueOrThrow({
-      where: { id: params.organizationId },
-      select: { activeTaxRegime: true },
-    });
-    const totals = computeDocumentTotals(params.lines);
+    const [org, customer] = await Promise.all([
+      tx.organization.findUniqueOrThrow({
+        where: { id: params.organizationId },
+        select: { activeTaxRegime: true, gstin: true },
+      }),
+      tx.party.findFirstOrThrow({
+        where: { id: params.customerId, organizationId: params.organizationId },
+      }),
+    ]);
+
+    let verifiedQuoteId: string | null = null;
+    if (params.quoteId) {
+      const quote = await tx.salesQuote.findFirstOrThrow({
+        where: { id: params.quoteId, organizationId: params.organizationId },
+        select: { id: true },
+      });
+      verifiedQuoteId = quote.id;
+    }
+
+    const isZeroRatedWithoutTax =
+      params.supplyType === "EXPWOP" ||
+      params.supplyType === "SEZWOP" ||
+      params.supplyType === "EXEMPT" ||
+      params.supplyType === "NIL_RATED" ||
+      params.supplyType === "NON_GST";
+
+    const totals = computeDocumentTotals(params.lines, { isZeroRatedWithoutTax });
     const snapshot = buildTaxSnapshot({
       regime: org.activeTaxRegime,
       taxableAmount: totals.subtotal.toFixed(2),
       taxRatePercent: totals.effectiveRate,
       isInterState: params.isInterState,
+      sellerGstin: org.gstin,
+      buyerGstin: customer.taxId,
+      placeOfSupply: customer.placeOfSupply ?? undefined,
+      supplyType: params.supplyType,
+      lines: totals.computed.map((l) => ({
+        description: l.description,
+        hsnSacCode: l.hsnSacCode,
+        uqc: l.uqc,
+        quantity: l.quantity,
+        taxableAmount: l.lineSubtotal.toFixed(2),
+        taxRatePercent: l.taxRatePct,
+        cessRatePercent: l.cessRatePct,
+      })),
     });
 
     const orderNumber = await generateDocumentNumber(params.organizationId, "SALES_ORDER", "SO", tx);
@@ -152,14 +222,14 @@ export async function createSalesOrder(params: {
       data: {
         organizationId: params.organizationId,
         orderNumber,
-        quoteId: params.quoteId ?? null,
-        customerId: params.customerId,
+        quoteId: verifiedQuoteId,
+        customerId: customer.id,
         orderDate: new Date(params.orderDate),
         currencyCode: params.currencyCode,
         exchangeRate: toDbDecimal(params.exchangeRate, 8),
-        subtotal: toDbDecimal(totals.subtotal),
-        taxTotal: toDbDecimal(totals.taxTotal),
-        grandTotal: toDbDecimal(totals.grandTotal),
+        subtotal: toDbDecimal(snapshot.taxableAmount),
+        taxTotal: toDbDecimal(snapshot.totalTaxAmount),
+        grandTotal: toDbDecimal(snapshot.grandTotal),
         status: "CONFIRMED",
         taxSnapshotJson: snapshot as unknown as Prisma.InputJsonValue,
         lines: {
@@ -178,9 +248,9 @@ export async function createSalesOrder(params: {
       include: { lines: true, customer: true },
     });
 
-    if (params.quoteId) {
+    if (verifiedQuoteId) {
       await tx.salesQuote.update({
-        where: { id: params.quoteId },
+        where: { id: verifiedQuoteId },
         data: { status: "FULFILLED" },
       });
     }
@@ -190,10 +260,12 @@ export async function createSalesOrder(params: {
 }
 
 /**
- * Creates & posts a Sales Invoice, freezes taxSnapshotJson, and posts a balanced SALES Voucher:
+ * Creates & posts a Sales Invoice, freezes multi-rate per-line taxSnapshotJson
+ * (with auto-resolved Place of Supply, UTGST, RCM, and HSN summary),
+ * and posts a balanced SALES Voucher:
  * Dr Accounts Receivable (Grand Total)
  *   Cr Sales Revenue (Subtotal)
- *   Cr Output Tax Payable (Tax Total, if > 0)
+ *   Cr Output Tax Payable (Tax Total, if > 0 and not RCM)
  */
 export async function createAndPostSalesInvoice(params: {
   organizationId: string;
@@ -205,6 +277,7 @@ export async function createAndPostSalesInvoice(params: {
   exchangeRate: string;
   isInterState?: boolean;
   isReverseCharge?: boolean;
+  supplyType?: IndiaGstSupplyType;
   costCentreId?: string | null;
   receivableAccountId: string;
   revenueAccountId: string;
@@ -213,24 +286,55 @@ export async function createAndPostSalesInvoice(params: {
   actorId: string;
 }) {
   return prisma.$transaction(async (tx) => {
-    const org = await tx.organization.findUniqueOrThrow({
-      where: { id: params.organizationId },
-      select: { activeTaxRegime: true },
-    });
-    const customer = await tx.party.findFirstOrThrow({
-      where: { id: params.customerId, organizationId: params.organizationId },
-    });
+    const [org, customer] = await Promise.all([
+      tx.organization.findUniqueOrThrow({
+        where: { id: params.organizationId },
+        select: { activeTaxRegime: true, gstin: true },
+      }),
+      tx.party.findFirstOrThrow({
+        where: { id: params.customerId, organizationId: params.organizationId },
+      }),
+    ]);
 
-    const totals = computeDocumentTotals(params.lines);
+    let verifiedSalesOrderId: string | null = null;
+    if (params.salesOrderId) {
+      const so = await tx.salesOrder.findFirstOrThrow({
+        where: { id: params.salesOrderId, organizationId: params.organizationId },
+        select: { id: true },
+      });
+      verifiedSalesOrderId = so.id;
+    }
+
+    const isZeroRatedWithoutTax =
+      params.supplyType === "EXPWOP" ||
+      params.supplyType === "SEZWOP" ||
+      params.supplyType === "EXEMPT" ||
+      params.supplyType === "NIL_RATED" ||
+      params.supplyType === "NON_GST";
+
+    const totals = computeDocumentTotals(params.lines, { isZeroRatedWithoutTax });
     const snapshot = buildTaxSnapshot({
       regime: org.activeTaxRegime,
       taxableAmount: totals.subtotal.toFixed(2),
       taxRatePercent: totals.effectiveRate,
       isInterState: params.isInterState,
       isReverseCharge: params.isReverseCharge,
+      sellerGstin: org.gstin,
+      buyerGstin: customer.taxId,
       placeOfSupply: customer.placeOfSupply ?? undefined,
+      supplyType: params.supplyType,
+      lines: totals.computed.map((l) => ({
+        description: l.description,
+        hsnSacCode: l.hsnSacCode,
+        uqc: l.uqc,
+        quantity: l.quantity,
+        taxableAmount: l.lineSubtotal.toFixed(2),
+        taxRatePercent: l.taxRatePct,
+        cessRatePercent: l.cessRatePct,
+      })),
     });
 
+    const invoiceSubtotal = d(snapshot.taxableAmount);
     const invoiceGrandTotal = d(snapshot.grandTotal);
     const invoiceTaxTotal = params.isReverseCharge ? d(0) : d(snapshot.totalTaxAmount);
     const invoiceNumber = await generateDocumentNumber(params.organizationId, "SALES_INVOICE", "INV", tx);
@@ -256,7 +360,7 @@ export async function createAndPostSalesInvoice(params: {
         costCentreId: params.costCentreId ?? null,
         partyRef: customer.id,
         debitAmount: "0.0000",
-        creditAmount: toDbDecimal(totals.subtotal),
+        creditAmount: toDbDecimal(invoiceSubtotal),
         narration: `Sales Revenue for ${invoiceNumber}`,
       },
     ];
@@ -268,7 +372,7 @@ export async function createAndPostSalesInvoice(params: {
         partyRef: customer.id,
         debitAmount: "0.0000",
         creditAmount: toDbDecimal(invoiceTaxTotal),
-        narration: `Output Tax (${org.activeTaxRegime}) for ${invoiceNumber}`,
+        narration: `Output Tax (${org.activeTaxRegime}${snapshot.isUtgst ? " CGST+UTGST" : snapshot.isInterState ? " IGST" : ""}) for ${invoiceNumber}`,
       });
     }
 
@@ -294,13 +398,13 @@ export async function createAndPostSalesInvoice(params: {
       data: {
         organizationId: params.organizationId,
         invoiceNumber,
-        salesOrderId: params.salesOrderId ?? null,
+        salesOrderId: verifiedSalesOrderId,
         customerId: customer.id,
         invoiceDate: new Date(params.invoiceDate),
         dueDate: new Date(params.dueDate),
         currencyCode: params.currencyCode,
         exchangeRate: toDbDecimal(params.exchangeRate, 8),
-        subtotal: toDbDecimal(totals.subtotal),
+        subtotal: toDbDecimal(invoiceSubtotal),
         taxTotal: toDbDecimal(invoiceTaxTotal),
         grandTotal: toDbDecimal(invoiceGrandTotal),
         balanceDue: toDbDecimal(invoiceGrandTotal),
@@ -318,17 +422,17 @@ export async function createAndPostSalesInvoice(params: {
             quantity: l.quantity,
             unitPrice: l.unitPrice,
             taxRatePct: l.taxRatePct,
-            taxAmount: l.taxAmount,
-            lineTotal: l.lineTotal,
+            taxAmount: params.isReverseCharge ? "0.0000" : l.taxAmount,
+            lineTotal: params.isReverseCharge ? toDbDecimal(l.lineSubtotal) : l.lineTotal,
           })),
         },
       },
       include: { lines: true, customer: true, voucher: true },
     });
 
-    if (params.salesOrderId) {
+    if (verifiedSalesOrderId) {
       await tx.salesOrder.update({
-        where: { id: params.salesOrderId },
+        where: { id: verifiedSalesOrderId },
         data: { status: "FULFILLED" },
       });
     }
@@ -351,7 +455,8 @@ export async function createAndPostSalesInvoice(params: {
 }
 
 /**
- * Records a CustomerPayment allocated to SalesInvoices and posts a balanced RECEIPT Voucher.
+ * Records a CustomerPayment allocated to SalesInvoices and posts a balanced RECEIPT Voucher
+ * with automatic Realized Forex Gain/Loss and strict multi-tenant invoice ownership enforcement.
  */
 export async function recordCustomerPayment(params: {
   organizationId: string;
@@ -395,8 +500,32 @@ export async function recordCustomerPayment(params: {
     let totalSettlementBase = d(0);
     let totalRealizedDiff = d(0);
 
+    const verifiedInvoices = new Map<
+      string,
+      {
+        id: string;
+        currencyCode: string;
+        exchangeRate: { toString(): string };
+        amountPaid: { toString(): string };
+        grandTotal: { toString(): string };
+      }
+    >();
+
     for (const alloc of params.allocations) {
-      const inv = await tx.salesInvoice.findUniqueOrThrow({ where: { id: alloc.invoiceId } });
+      const inv = await tx.salesInvoice.findFirstOrThrow({
+        where: {
+          id: alloc.invoiceId,
+          organizationId: params.organizationId,
+          customerId: customer.id,
+        },
+      });
+      if (inv.currencyCode !== params.currencyCode) {
+        throw new Error(
+          `Currency mismatch: payment is in ${params.currencyCode} but invoice ${inv.invoiceNumber} is in ${inv.currencyCode}`
+        );
+      }
+      verifiedInvoices.set(alloc.invoiceId, inv);
+
       const fx = computeRealizedForexDiff({
         side: "AR",
         foreignAmount: alloc.allocatedAmount,
@@ -447,7 +576,8 @@ export async function recordCustomerPayment(params: {
           })
         )?.id;
 
-      if (totalRealizedDiff.gt(0) && gainAcc) {
+      if (totalRealizedDiff.gt(0)) {
+        if (!gainAcc) throw new Error("Forex Gain ledger (4200) is required to post realized FX gain");
         voucherLines.push({
           accountId: gainAcc,
           partyRef: customer.id,
@@ -455,7 +585,8 @@ export async function recordCustomerPayment(params: {
           creditAmount: toDbDecimal(totalRealizedDiff),
           narration: `Realized Forex Gain on ${receiptNumber}`,
         });
-      } else if (totalRealizedDiff.lt(0) && lossAcc) {
+      } else if (totalRealizedDiff.lt(0)) {
+        if (!lossAcc) throw new Error("Forex Loss ledger (6300) is required to post realized FX loss");
         voucherLines.push({
           accountId: lossAcc,
           partyRef: customer.id,
@@ -506,7 +637,7 @@ export async function recordCustomerPayment(params: {
     });
 
     for (const alloc of params.allocations) {
-      const inv = await tx.salesInvoice.findUniqueOrThrow({ where: { id: alloc.invoiceId } });
+      const inv = verifiedInvoices.get(alloc.invoiceId)!;
       const newPaid = roundMoney(d(inv.amountPaid.toString()).plus(alloc.allocatedAmount), 2);
       const newBal = roundMoney(d(inv.grandTotal.toString()).minus(newPaid), 2);
       await tx.salesInvoice.update({
@@ -533,13 +664,27 @@ export async function createDeliveryChallan(params: {
   actorId: string;
 }) {
   return prisma.$transaction(async (tx) => {
+    const customer = await tx.party.findFirstOrThrow({
+      where: { id: params.customerId, organizationId: params.organizationId },
+      select: { id: true },
+    });
+
+    let verifiedSalesOrderId: string | null = null;
+    if (params.salesOrderId) {
+      const so = await tx.salesOrder.findFirstOrThrow({
+        where: { id: params.salesOrderId, organizationId: params.organizationId },
+        select: { id: true },
+      });
+      verifiedSalesOrderId = so.id;
+    }
+
     const challanNumber = await generateDocumentNumber(params.organizationId, "DELIVERY_CHALLAN", "DC", tx);
     const challan = await tx.deliveryChallan.create({
       data: {
         organizationId: params.organizationId,
         challanNumber,
-        salesOrderId: params.salesOrderId ?? null,
-        customerId: params.customerId,
+        salesOrderId: verifiedSalesOrderId,
+        customerId: customer.id,
         dispatchDate: new Date(params.dispatchDate),
         vehicleNumber: params.vehicleNumber ?? null,
         status: "CONFIRMED",
@@ -577,6 +722,9 @@ export async function createCreditNote(params: {
   noteDate: string;
   currencyCode: string;
   exchangeRate: string;
+  isInterState?: boolean;
+  isReverseCharge?: boolean;
+  supplyType?: IndiaGstSupplyType;
   reason?: string;
   receivableAccountId: string;
   revenueAccountId: string;
@@ -585,20 +733,55 @@ export async function createCreditNote(params: {
   actorId: string;
 }) {
   return prisma.$transaction(async (tx) => {
-    const org = await tx.organization.findUniqueOrThrow({
-      where: { id: params.organizationId },
-      select: { activeTaxRegime: true },
-    });
-    const customer = await tx.party.findFirstOrThrow({
-      where: { id: params.customerId, organizationId: params.organizationId },
-    });
+    const [org, customer] = await Promise.all([
+      tx.organization.findUniqueOrThrow({
+        where: { id: params.organizationId },
+        select: { activeTaxRegime: true, gstin: true },
+      }),
+      tx.party.findFirstOrThrow({
+        where: { id: params.customerId, organizationId: params.organizationId },
+      }),
+    ]);
+
+    const linkedInv = params.salesInvoiceId
+      ? await tx.salesInvoice.findFirstOrThrow({
+          where: {
+            id: params.salesInvoiceId,
+            organizationId: params.organizationId,
+          },
+        })
+      : null;
+
+    const linkedSnap = linkedInv?.taxSnapshotJson as unknown as ExtendedTaxSnapshot | undefined;
+    const resolvedInterState = params.isInterState ?? linkedSnap?.isInterState;
+    const resolvedRcm = params.isReverseCharge ?? linkedSnap?.isReverseCharge ?? false;
+    const resolvedSupplyType = params.supplyType ?? linkedSnap?.supplyType;
 
     const totals = computeDocumentTotals(params.lines);
     const snapshot = buildTaxSnapshot({
       regime: org.activeTaxRegime,
       taxableAmount: totals.subtotal.toFixed(2),
       taxRatePercent: totals.effectiveRate,
+      isInterState: resolvedInterState,
+      isReverseCharge: resolvedRcm,
+      sellerGstin: org.gstin,
+      buyerGstin: customer.taxId,
+      placeOfSupply: customer.placeOfSupply ?? undefined,
+      supplyType: resolvedSupplyType,
+      lines: totals.computed.map((l) => ({
+        description: l.description,
+        hsnSacCode: l.hsnSacCode,
+        uqc: l.uqc,
+        quantity: l.quantity,
+        taxableAmount: l.lineSubtotal.toFixed(2),
+        taxRatePercent: l.taxRatePct,
+        cessRatePercent: l.cessRatePct,
+      })),
     });
+
+    const cnSubtotal = d(snapshot.taxableAmount);
+    const cnTaxTotal = resolvedRcm ? d(0) : d(snapshot.totalTaxAmount);
+    const cnGrandTotal = d(snapshot.grandTotal);
 
     const creditNoteNumber = await generateDocumentNumber(params.organizationId, "CREDIT_NOTE", "CN", tx);
     const voucherLines: Array<{
@@ -611,7 +794,7 @@ export async function createCreditNote(params: {
       {
         accountId: params.revenueAccountId,
         partyRef: customer.id,
-        debitAmount: toDbDecimal(totals.subtotal),
+        debitAmount: toDbDecimal(cnSubtotal),
         creditAmount: "0.0000",
         narration: `Sales Return / Credit Note ${creditNoteNumber}`,
       },
@@ -619,15 +802,15 @@ export async function createCreditNote(params: {
         accountId: customer.receivableAccountId ?? params.receivableAccountId,
         partyRef: customer.id,
         debitAmount: "0.0000",
-        creditAmount: toDbDecimal(totals.grandTotal),
+        creditAmount: toDbDecimal(cnGrandTotal),
         narration: `Credit Note ${creditNoteNumber} - ${customer.name}`,
       },
     ];
-    if (totals.taxTotal.gt(0)) {
+    if (cnTaxTotal.gt(0)) {
       voucherLines.push({
         accountId: params.outputTaxAccountId,
         partyRef: customer.id,
-        debitAmount: toDbDecimal(totals.taxTotal),
+        debitAmount: toDbDecimal(cnTaxTotal),
         creditAmount: "0.0000",
         narration: `Reverse Output Tax on ${creditNoteNumber}`,
       });
@@ -655,12 +838,12 @@ export async function createCreditNote(params: {
       data: {
         organizationId: params.organizationId,
         creditNoteNumber,
-        salesInvoiceId: params.salesInvoiceId ?? null,
+        salesInvoiceId: linkedInv?.id ?? null,
         customerId: customer.id,
         noteDate: new Date(params.noteDate),
-        subtotal: toDbDecimal(totals.subtotal),
-        taxTotal: toDbDecimal(totals.taxTotal),
-        grandTotal: toDbDecimal(totals.grandTotal),
+        subtotal: toDbDecimal(cnSubtotal),
+        taxTotal: toDbDecimal(cnTaxTotal),
+        grandTotal: toDbDecimal(cnGrandTotal),
         reason: params.reason ?? null,
         status: "POSTED",
         taxSnapshotJson: snapshot as unknown as Prisma.InputJsonValue,
@@ -677,20 +860,15 @@ export async function createCreditNote(params: {
       include: { customer: true, lines: true, voucher: { select: { voucherNumber: true } } },
     });
 
-    if (params.salesInvoiceId) {
-      const inv = await tx.salesInvoice.findUnique({ where: { id: params.salesInvoiceId } });
-      if (inv) {
-        const nextPaid = roundMoney(d(inv.amountPaid.toString()).plus(totals.grandTotal), 2);
-        const nextBal = roundMoney(d(inv.grandTotal.toString()).minus(nextPaid), 2);
-        await tx.salesInvoice.update({
-          where: { id: inv.id },
-          data: {
-            amountPaid: toDbDecimal(nextPaid),
-            balanceDue: toDbDecimal(nextBal.lt(0) ? 0 : nextBal),
-            status: nextBal.lte(0) ? "PAID" : "PARTIAL",
-          },
-        });
-      }
+    if (linkedInv) {
+      const nextBal = roundMoney(d(linkedInv.balanceDue.toString()).minus(cnGrandTotal), 2);
+      await tx.salesInvoice.update({
+        where: { id: linkedInv.id },
+        data: {
+          balanceDue: toDbDecimal(nextBal.lt(0) ? 0 : nextBal),
+          status: nextBal.lte(0) ? "PAID" : "PARTIAL",
+        },
+      });
     }
 
     return creditNote;

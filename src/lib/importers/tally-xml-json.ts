@@ -1,8 +1,11 @@
+import crypto from "node:crypto";
 import { XMLParser } from "fast-xml-parser";
 import type { Prisma, VoucherType } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { d, toDbDecimal } from "@/lib/decimal";
 import { createAndPostVoucher } from "@/lib/accounting/voucher-engine";
+import { assertNotLocked } from "@/lib/governance/record-lock";
+import { recordEditLog } from "@/lib/governance/edit-log";
 
 export interface TallyVoucherDto {
   voucherType: VoucherType;
@@ -79,6 +82,7 @@ export function parseTallyBundle(rawContent: string): TallyParsedBundle {
     attributeNamePrefix: "@_",
     parseTagValue: false,
     trimValues: true,
+    processEntities: false,
   });
   const doc = parser.parse(trimmed);
   const messages = asArray(
@@ -198,17 +202,21 @@ export async function dryRunOrImportTally(params: {
     where: { organizationId: params.organizationId },
   });
 
+  const existingLedgers = await prisma.ledgerAccount.findMany({
+    where: { organizationId: params.organizationId },
+    select: { id: true, name: true },
+  });
+  const ledgerByNameLower = new Map(existingLedgers.map((l) => [l.name.toLowerCase(), l]));
+
   const createdLedgerIds: string[] = [];
   const createdVoucherIds: string[] = [];
   let importedRows = 0;
   const errors: Array<{ rowNumber: number; errorMessage: string }> = [];
 
   for (const l of bundle.ledgers) {
-    const existing = await prisma.ledgerAccount.findFirst({
-      where: { organizationId: params.organizationId, name: { equals: l.name, mode: "insensitive" } },
-    });
-    if (!existing) {
-      const code = `IMP-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+    const key = l.name.toLowerCase();
+    if (!ledgerByNameLower.has(key)) {
+      const code = `IMP-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
       const created = await prisma.ledgerAccount.create({
         data: {
           organizationId: params.organizationId,
@@ -217,7 +225,9 @@ export async function dryRunOrImportTally(params: {
           groupId: defaultGroup.id,
           currencyCode: org.baseCurrencyCode,
         },
+        select: { id: true, name: true },
       });
+      ledgerByNameLower.set(key, created);
       createdLedgerIds.push(created.id);
     }
   }
@@ -227,14 +237,10 @@ export async function dryRunOrImportTally(params: {
     try {
       const lineInputs = [];
       for (const entry of v.entries) {
-        let ledger = await prisma.ledgerAccount.findFirst({
-          where: {
-            organizationId: params.organizationId,
-            name: { equals: entry.ledgerName, mode: "insensitive" },
-          },
-        });
+        const key = entry.ledgerName.toLowerCase();
+        let ledger = ledgerByNameLower.get(key);
         if (!ledger) {
-          const code = `IMP-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+          const code = `IMP-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
           ledger = await prisma.ledgerAccount.create({
             data: {
               organizationId: params.organizationId,
@@ -243,7 +249,9 @@ export async function dryRunOrImportTally(params: {
               groupId: defaultGroup.id,
               currencyCode: org.baseCurrencyCode,
             },
+            select: { id: true, name: true },
           });
+          ledgerByNameLower.set(key, ledger);
           createdLedgerIds.push(ledger.id);
         }
         lineInputs.push({
@@ -316,7 +324,11 @@ export async function importTallyVouchers(params: {
   return res.job!;
 }
 
-export async function rollbackImportJob(organizationId: string, importJobId: string) {
+export async function rollbackImportJob(
+  organizationId: string,
+  importJobId: string,
+  actorId?: string
+) {
   return prisma.$transaction(async (tx) => {
     const job = await tx.importJob.findFirstOrThrow({
       where: { id: importJobId, organizationId },
@@ -331,15 +343,59 @@ export async function rollbackImportJob(organizationId: string, importJobId: str
     };
 
     if (summary.createdVoucherIds?.length) {
-      await tx.voucher.deleteMany({
+      const vouchers = await tx.voucher.findMany({
         where: { id: { in: summary.createdVoucherIds }, organizationId },
+        select: { id: true, voucherNumber: true, postingDate: true, status: true, isLocked: true },
       });
+
+      // Enforce period/document lock checks and preserve MCA audit trail:
+      // never hard-delete posted vouchers; mark them CANCELLED with immutable EditLog entries.
+      for (const v of vouchers) {
+        if (v.isLocked) {
+          throw new Error(`Cannot roll back locked voucher ${v.voucherNumber}`);
+        }
+        await assertNotLocked(
+          {
+            organizationId,
+            postingDate: v.postingDate,
+            entityType: "Voucher",
+            entityId: v.id,
+          },
+          tx
+        );
+        if (v.status !== "CANCELLED") {
+          await tx.voucher.update({
+            where: { id: v.id },
+            data: { status: "CANCELLED" },
+          });
+          await recordEditLog(
+            {
+              organizationId,
+              entityType: "Voucher",
+              entityId: v.id,
+              action: "CANCEL",
+              previousJson: { status: v.status, voucherNumber: v.voucherNumber },
+              nextJson: { status: "CANCELLED", importJobId },
+              reason: `Import job ${importJobId} rolled back`,
+              actorId: actorId ?? null,
+            },
+            tx
+          );
+        }
+      }
     }
+
     if (summary.createdPartyIds?.length) {
       await tx.party.deleteMany({
-        where: { id: { in: summary.createdPartyIds }, organizationId },
+        where: {
+          id: { in: summary.createdPartyIds },
+          organizationId,
+          salesInvoices: { none: {} },
+          vendorBills: { none: {} },
+        },
       });
     }
+
     if (summary.createdLedgerIds?.length) {
       await tx.ledgerAccount.deleteMany({
         where: {
@@ -350,9 +406,25 @@ export async function rollbackImportJob(organizationId: string, importJobId: str
       });
     }
 
-    return tx.importJob.update({
+    const updatedJob = await tx.importJob.update({
       where: { id: job.id },
       data: { status: "ROLLED_BACK" },
     });
+
+    await recordEditLog(
+      {
+        organizationId,
+        entityType: "ImportJob",
+        entityId: job.id,
+        action: "CANCEL",
+        previousJson: { status: job.status },
+        nextJson: { status: "ROLLED_BACK" },
+        reason: `Rolled back import job ${job.fileName}`,
+        actorId: actorId ?? null,
+      },
+      tx
+    );
+
+    return updatedJob;
   });
 }

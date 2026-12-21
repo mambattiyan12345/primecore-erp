@@ -63,6 +63,14 @@ export async function POST(req: Request) {
     const session = await requireSession("users:manage");
     const body = await req.json();
     const input = createUserSchema.parse(body);
+
+    if (input.role === "OWNER" && session.role !== "OWNER") {
+      return NextResponse.json(
+        { error: "Forbidden: only an Organization OWNER can create another OWNER account." },
+        { status: 403 }
+      );
+    }
+
     const normalizedEmail = input.email.toLowerCase().trim();
 
     const existing = await prisma.user.findUnique({ where: { email: normalizedEmail } });
@@ -71,43 +79,50 @@ export async function POST(req: Request) {
     }
 
     const passwordHash = await hashPassword(input.password);
-    const user = await prisma.user.create({
-      data: {
-        organizationId: session.organizationId,
-        email: normalizedEmail,
-        fullName: input.fullName,
-        passwordHash,
-        role: input.role,
-      },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        role: true,
-        isActive: true,
-        createdAt: true,
-      },
-    });
-
-    await prisma.organizationMembership
-      .create({
+    const user = await prisma.$transaction(async (tx) => {
+      const created = await tx.user.create({
         data: {
-          userId: user.id,
           organizationId: session.organizationId,
+          email: normalizedEmail,
+          fullName: input.fullName,
+          passwordHash,
           role: input.role,
-          isDefault: true,
         },
-      })
-      .catch(() => null);
+        select: {
+          id: true,
+          email: true,
+          fullName: true,
+          role: true,
+          isActive: true,
+          createdAt: true,
+        },
+      });
 
-    await recordEditLog({
-      organizationId: session.organizationId,
-      entityType: "User",
-      entityId: user.id,
-      action: "CREATE",
-      nextJson: { email: user.email, role: user.role },
-      reason: "Created team user via User & RBAC Manager",
-      actorId: session.userId,
+      await tx.organizationMembership
+        .create({
+          data: {
+            userId: created.id,
+            organizationId: session.organizationId,
+            role: input.role,
+            isDefault: true,
+          },
+        })
+        .catch(() => null);
+
+      await recordEditLog(
+        {
+          organizationId: session.organizationId,
+          entityType: "User",
+          entityId: created.id,
+          action: "CREATE",
+          nextJson: { email: created.email, role: created.role },
+          reason: "Created team user via User & RBAC Manager",
+          actorId: session.userId,
+        },
+        tx
+      );
+
+      return created;
     });
 
     return NextResponse.json({ user }, { status: 201 });
@@ -135,33 +150,103 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ error: "User not found" }, { status: 404 });
     }
 
+    if (existing.role === "OWNER" && session.role !== "OWNER") {
+      return NextResponse.json(
+        { error: "Forbidden: only an Organization OWNER can modify an OWNER account." },
+        { status: 403 }
+      );
+    }
+
+    if (input.role === "OWNER" && session.role !== "OWNER") {
+      return NextResponse.json(
+        { error: "Forbidden: only an Organization OWNER can assign the OWNER role." },
+        { status: 403 }
+      );
+    }
+
+    if (
+      existing.id === session.userId &&
+      input.isActive === false
+    ) {
+      return NextResponse.json(
+        { error: "Cannot deactivate your own active session account." },
+        { status: 400 }
+      );
+    }
+
+    if (
+      existing.role === "OWNER" &&
+      ((input.role !== undefined && input.role !== "OWNER") || input.isActive === false)
+    ) {
+      const activeOwnerCount = await prisma.user.count({
+        where: {
+          organizationId: session.organizationId,
+          role: "OWNER",
+          isActive: true,
+        },
+      });
+      if (activeOwnerCount <= 1) {
+        return NextResponse.json(
+          { error: "Organization must retain at least one active OWNER." },
+          { status: 400 }
+        );
+      }
+    }
+
     const updateData: Record<string, unknown> = {};
     if (input.role !== undefined) updateData.role = input.role;
     if (input.isActive !== undefined) updateData.isActive = input.isActive;
     if (input.fullName !== undefined) updateData.fullName = input.fullName;
     if (input.newPassword) updateData.passwordHash = await hashPassword(input.newPassword);
 
-    const updated = await prisma.user.update({
-      where: { id: existing.id },
-      data: updateData,
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        role: true,
-        isActive: true,
-      },
-    });
+    const updated = await prisma.$transaction(async (tx) => {
+      const nextUser = await tx.user.update({
+        where: { id: existing.id },
+        data: updateData,
+        select: {
+          id: true,
+          email: true,
+          fullName: true,
+          role: true,
+          isActive: true,
+        },
+      });
 
-    await recordEditLog({
-      organizationId: session.organizationId,
-      entityType: "User",
-      entityId: existing.id,
-      action: "UPDATE",
-      previousJson: { role: existing.role, isActive: existing.isActive },
-      nextJson: { role: updated.role, isActive: updated.isActive },
-      reason: "Updated user RBAC/status",
-      actorId: session.userId,
+      if (input.role !== undefined) {
+        await tx.organizationMembership
+          .upsert({
+            where: {
+              userId_organizationId: {
+                userId: existing.id,
+                organizationId: session.organizationId,
+              },
+            },
+            create: {
+              userId: existing.id,
+              organizationId: session.organizationId,
+              role: input.role,
+              isDefault: true,
+            },
+            update: { role: input.role },
+          })
+          .catch(() => null);
+      }
+
+      await recordEditLog(
+        {
+          organizationId: session.organizationId,
+          entityType: "User",
+          entityId: existing.id,
+          action: "UPDATE",
+          previousJson: { role: existing.role, isActive: existing.isActive },
+          nextJson: { role: nextUser.role, isActive: nextUser.isActive },
+          reason: "Updated user RBAC/status",
+          actorId: session.userId,
+        },
+        tx
+      );
+
+      return nextUser;
     });
 
     return NextResponse.json({ user: updated });

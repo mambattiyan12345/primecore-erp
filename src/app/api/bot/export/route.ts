@@ -79,6 +79,7 @@ export async function POST(req: Request) {
         headers: {
           "Content-Type": "text/csv; charset=utf-8",
           "Content-Disposition": `attachment; filename="${baseName}.csv"`,
+          "X-Content-Type-Options": "nosniff",
         },
       });
     }
@@ -91,6 +92,7 @@ export async function POST(req: Request) {
           "Content-Type":
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
           "Content-Disposition": `attachment; filename="${baseName}.xlsx"`,
+          "X-Content-Type-Options": "nosniff",
         },
       });
     }
@@ -102,6 +104,7 @@ export async function POST(req: Request) {
         headers: {
           "Content-Type": "application/json; charset=utf-8",
           "Content-Disposition": `attachment; filename="${baseName}.json"`,
+          "X-Content-Type-Options": "nosniff",
         },
       });
     }
@@ -113,6 +116,7 @@ export async function POST(req: Request) {
         headers: {
           "Content-Type": "text/markdown; charset=utf-8",
           "Content-Disposition": `attachment; filename="${baseName}.md"`,
+          "X-Content-Type-Options": "nosniff",
         },
       });
     }
@@ -123,6 +127,11 @@ export async function POST(req: Request) {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Content-Disposition": `inline; filename="${baseName}.html"`,
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy":
+          "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; script-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       },
     });
   } catch (error) {

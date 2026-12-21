@@ -1,11 +1,24 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import type { ColumnDef } from "@tanstack/react-table";
+import { Building2, Briefcase, Layers, Plus, TrendingUp, Users } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input, Select, Badge } from "@/components/ui/input";
+import { Field, Input, Select, Badge } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { SlideOver } from "@/components/ui/slide-over";
+import { Modal } from "@/components/ui/modal";
+import { Skeleton, KpiSkeletonGrid } from "@/components/ui/skeleton";
+import { PageHeader } from "@/components/shared/PageHeader";
 import { DataGrid } from "@/components/shared/DataGrid";
+import { useErp } from "@/components/layout/ErpContext";
+import { TAX_REGIMES } from "@/lib/tax/regimes";
+import {
+  formatCurrency,
+  formatDateShort,
+  humanizeEnum,
+  statusBadgeVariant,
+} from "@/lib/ui/formatters";
 
 interface PersonRow {
   id: string;
@@ -25,14 +38,43 @@ interface PersonRow {
   salaryStructure: { code: string; name: string } | null;
 }
 
+const WORKER_FILTERS = ["ALL", "EMPLOYEE", "CONTRACTOR", "SALESPERSON", "SHOPFLOOR_WORKER"] as const;
+
 export default function PeoplePage() {
+  const { organization, activeTaxRegime } = useErp();
+  const currency = organization.baseCurrencyCode;
+  const taxMeta = TAX_REGIMES[activeTaxRegime];
+  const isIndia = activeTaxRegime === "INDIA_GST";
+
   const [people, setPeople] = useState<PersonRow[]>([]);
   const [departments, setDepartments] = useState<Array<{ id: string; code: string; name: string }>>([]);
   const [designations, setDesignations] = useState<Array<{ id: string; code: string; name: string }>>([]);
-  const [salaryStructures, setSalaryStructures] = useState<Array<{ id: string; code: string; name: string; lines: Array<{ percentOfCtc: string; fixedAmount: string; component: { code: string } }> }>>([]);
+  const [salaryStructures, setSalaryStructures] = useState<
+    Array<{
+      id: string;
+      code: string;
+      name: string;
+      lines: Array<{ percentOfCtc: string; fixedAmount: string; component: { code: string } }>;
+    }>
+  >([]);
   const [costCentres, setCostCentres] = useState<Array<{ id: string; code: string; name: string }>>([]);
   const [components, setComponents] = useState<Array<{ id: string; code: string; name: string; kind: string }>>([]);
-  const [revisions, setRevisions] = useState<Array<{ id: string; effectiveDate: string; previousCtc: string; newCtc: string; reason: string | null; person: { employeeCode: string; fullName: string } }>>([]);
+  const [revisions, setRevisions] = useState<
+    Array<{
+      id: string;
+      effectiveDate: string;
+      previousCtc: string;
+      newCtc: string;
+      reason: string | null;
+      person: { employeeCode: string; fullName: string };
+    }>
+  >([]);
+
+  const [workerFilter, setWorkerFilter] = useState<(typeof WORKER_FILTERS)[number]>("ALL");
+  const [onboardOpen, setOnboardOpen] = useState(false);
+  const [orgModalOpen, setOrgModalOpen] = useState(false);
+  const [revisionOpen, setRevisionOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
 
   // Onboarding
   const [employeeCode, setEmployeeCode] = useState("");
@@ -105,19 +147,24 @@ export default function PeoplePage() {
   async function postPeople(payload: Record<string, unknown>, successText: string) {
     setError(null);
     setMessage(null);
-    const res = await fetch("/api/payroll/people", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error ?? "People operation failed");
-      return false;
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/payroll/people", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error ?? "People operation failed");
+        return false;
+      }
+      setMessage(successText);
+      await load();
+      return true;
+    } finally {
+      setSubmitting(false);
     }
-    setMessage(successText);
-    await load();
-    return true;
   }
 
   async function handleCreate(e: React.FormEvent) {
@@ -143,7 +190,7 @@ export default function PeoplePage() {
         bankAccountNumber: bankAccountNumber || undefined,
         ifscCode: ifscCode || undefined,
       },
-      "Person onboarded."
+      "Person onboarded successfully."
     );
     if (ok) {
       setEmployeeCode("");
@@ -153,85 +200,661 @@ export default function PeoplePage() {
       setUanNumber("");
       setBankAccountNumber("");
       setIfscCode("");
+      setOnboardOpen(false);
     }
   }
 
+  const filteredPeople = useMemo(() => {
+    if (workerFilter === "ALL") return people;
+    return people.filter((p) => p.workerType === workerFilter);
+  }, [people, workerFilter]);
+
+  const counts = useMemo(() => {
+    const map: Record<string, number> = { ALL: people.length };
+    for (const p of people) {
+      map[p.workerType] = (map[p.workerType] ?? 0) + 1;
+    }
+    return map;
+  }, [people]);
+
+  const totalMonthlyPayroll = useMemo(
+    () => people.reduce((sum, p) => sum + (Number(p.monthlyCtcOrFee) || 0), 0),
+    [people]
+  );
+
   const columns: ColumnDef<PersonRow>[] = [
-    { accessorKey: "employeeCode", header: "Code" },
-    { accessorKey: "fullName", header: "Name" },
-    { accessorKey: "workerType", header: "Category", cell: ({ row }) => <Badge variant="outline">{row.original.workerType}</Badge> },
     {
-      id: "orgRole",
-      header: "Dept / Role",
-      cell: ({ row }) => `${row.original.department?.name ?? "—"} / ${row.original.designation?.name ?? "—"}`,
+      accessorKey: "employeeCode",
+      header: "Code",
+      cell: ({ row }) => (
+        <span className="font-mono text-xs font-medium text-foreground">
+          {row.original.employeeCode}
+        </span>
+      ),
     },
-    { accessorKey: "monthlyCtcOrFee", header: "Monthly CTC / Fee" },
-    { accessorKey: "epfWageCeiling", header: "EPF Ceiling" },
+    {
+      accessorKey: "fullName",
+      header: "Name & Role",
+      cell: ({ row }) => (
+        <div className="min-w-0">
+          <div className="font-medium text-foreground">{row.original.fullName}</div>
+          <div className="text-[11px] text-muted-foreground">
+            {[row.original.department?.name, row.original.designation?.name]
+              .filter(Boolean)
+              .join(" · ") || "Unassigned"}
+          </div>
+        </div>
+      ),
+    },
+    {
+      accessorKey: "workerType",
+      header: "Category",
+      cell: ({ row }) => (
+        <Badge variant={statusBadgeVariant(row.original.workerType === "EMPLOYEE" ? "ACTIVE" : "PENDING")} dot>
+          {humanizeEnum(row.original.workerType)}
+        </Badge>
+      ),
+    },
+    {
+      id: "structure",
+      header: "Salary Structure",
+      cell: ({ row }) =>
+        row.original.salaryStructure ? (
+          <span className="text-xs text-foreground">{row.original.salaryStructure.name}</span>
+        ) : (
+          <span className="text-xs text-muted-foreground">—</span>
+        ),
+    },
+    {
+      accessorKey: "monthlyCtcOrFee",
+      header: "Monthly CTC / Fee",
+      meta: { align: "right" },
+      accessorFn: (row) => Number(row.monthlyCtcOrFee) || 0,
+      cell: ({ row }) => (
+        <span className="font-mono text-xs font-medium tabular-nums text-foreground">
+          {formatCurrency(row.original.monthlyCtcOrFee, currency)}
+        </span>
+      ),
+    },
+    {
+      accessorKey: "epfWageCeiling",
+      header: isIndia ? "EPF Ceiling" : "Wage Ceiling",
+      meta: { align: "right" },
+      accessorFn: (row) => Number(row.epfWageCeiling) || 0,
+      cell: ({ row }) => (
+        <span className="font-mono text-xs tabular-nums text-muted-foreground">
+          {row.original.epfApplicable
+            ? formatCurrency(row.original.epfWageCeiling, currency)
+            : "Exempt"}
+        </span>
+      ),
+    },
     {
       id: "statutory",
-      header: "PAN / UAN / Bank",
+      header: isIndia ? "PAN & UAN" : "Tax ID & Account",
+      enableSorting: false,
       cell: ({ row }) => (
-        <span className="font-mono text-[11px]">
-          {[row.original.pan, row.original.uanNumber, row.original.bankAccountNumber].filter(Boolean).join(" | ") || "—"}
-        </span>
+        <div className="font-mono text-[11px] leading-4 text-muted-foreground">
+          <div>{row.original.pan ?? "—"}</div>
+          <div>{row.original.uanNumber ?? row.original.bankAccountNumber ?? "—"}</div>
+        </div>
       ),
     },
   ];
 
+  const statutoryCaption = isIndia
+    ? `Employees, contractors, salespersons, and shopfloor staff with ${taxMeta.shortLabel} statutory wage ceilings.`
+    : `Unified workforce directory for ${taxMeta.shortLabel} payroll, org masters, and compensation structures.`;
+
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-bold">Unified Workforce, Org Masters & Salary Structures</h1>
-        <p className="text-xs text-muted-foreground">Employees, Contractors, Salespersons & Shopfloor Workers • Default India EPF ceiling ₹25,000</p>
+    <div className="space-y-5">
+      <PageHeader
+        title="Workforce Directory & Org Masters"
+        description={statutoryCaption}
+        badge={
+          !loading ? (
+            <Badge variant="secondary" className="tabular-nums">
+              {people.length} {people.length === 1 ? "person" : "people"}
+            </Badge>
+          ) : null
+        }
+        actions={
+          <>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setError(null);
+                setOrgModalOpen(true);
+              }}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              Org &amp; Structures
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={people.length === 0}
+              onClick={() => {
+                setError(null);
+                setRevisionOpen(true);
+              }}
+            >
+              <TrendingUp className="h-3.5 w-3.5" />
+              Revise CTC
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => {
+                setError(null);
+                setOnboardOpen(true);
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Onboard Person
+            </Button>
+          </>
+        }
+      />
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
+        >
+          {error}
+        </div>
+      )}
+      {message && (
+        <div
+          role="status"
+          className="rounded-md border border-emerald-600/25 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300"
+        >
+          {message}
+        </div>
+      )}
+
+      {loading ? (
+        <KpiSkeletonGrid count={4} />
+      ) : (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-xs font-medium text-muted-foreground">Total Workforce</CardTitle>
+              <Users className="h-4 w-4 text-muted-foreground" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+                {people.length}
+              </div>
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                {counts.EMPLOYEE ?? 0} employees · {counts.CONTRACTOR ?? 0} contractors
+              </p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-xs font-medium text-muted-foreground">Monthly Commitment</CardTitle>
+              <TrendingUp className="h-4 w-4 text-muted-foreground" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+                {formatCurrency(totalMonthlyPayroll, currency)}
+              </div>
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                Aggregate gross CTC &amp; retainer fees
+              </p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-xs font-medium text-muted-foreground">Departments</CardTitle>
+              <Building2 className="h-4 w-4 text-muted-foreground" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+                {departments.length}
+              </div>
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                {designations.length} designations configured
+              </p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-xs font-medium text-muted-foreground">Salary Structures</CardTitle>
+              <Briefcase className="h-4 w-4 text-muted-foreground" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+                {salaryStructures.length}
+              </div>
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                {revisions.length} effective-dated revisions
+              </p>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        {WORKER_FILTERS.map((wt) => {
+          const active = workerFilter === wt;
+          const count = counts[wt] ?? 0;
+          return (
+            <button
+              key={wt}
+              type="button"
+              onClick={() => setWorkerFilter(wt)}
+              className={
+                active
+                  ? "inline-flex items-center gap-1.5 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground shadow-sm transition-colors"
+                  : "inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              }
+            >
+              <span>{wt === "ALL" ? "All Workforce" : humanizeEnum(wt)}</span>
+              <span
+                className={
+                  active
+                    ? "rounded-full bg-white/20 px-1.5 py-0.5 text-[10px] leading-none tabular-nums"
+                    : "rounded-full bg-muted px-1.5 py-0.5 text-[10px] leading-none tabular-nums text-muted-foreground"
+                }
+              >
+                {count}
+              </span>
+            </button>
+          );
+        })}
       </div>
 
-      {error && <div className="rounded border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive">{error}</div>}
-      {message && <div className="rounded border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300">{message}</div>}
+      <DataGrid
+        columns={columns}
+        data={filteredPeople}
+        loading={loading}
+        searchPlaceholder="Search workforce by code, name, department, or tax ID..."
+        emptyTitle="No people in this view"
+        emptyDescription="Onboard an employee, contractor, salesperson, or shopfloor worker to begin running payroll."
+        emptyAction={
+          <Button size="sm" onClick={() => setOnboardOpen(true)}>
+            <Plus className="h-3.5 w-3.5" />
+            Onboard Person
+          </Button>
+        }
+      />
 
-      <div className="grid gap-4 lg:grid-cols-3">
-        <Card>
-          <CardHeader><CardTitle className="text-sm">Create Department</CardTitle></CardHeader>
-          <CardContent>
+      <Card>
+        <CardHeader>
+          <CardTitle>Recent Compensation Revisions</CardTitle>
+          <CardDescription>Effective-dated CTC and retainer fee adjustment history</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {loading ? (
+            <div className="space-y-2">
+              <Skeleton className="h-10 w-full" />
+              <Skeleton className="h-10 w-full" />
+            </div>
+          ) : revisions.length === 0 ? (
+            <p className="text-xs text-muted-foreground">No compensation revisions recorded yet.</p>
+          ) : (
+            <div className="divide-y divide-border rounded-lg border border-border">
+              {revisions.slice(0, 8).map((r) => (
+                <div
+                  key={r.id}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+                >
+                  <div>
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {r.person.employeeCode}
+                    </span>{" "}
+                    <span className="font-medium text-foreground">{r.person.fullName}</span>
+                    {r.reason && (
+                      <span className="ml-2 text-muted-foreground">{r.reason}</span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-3 tabular-nums">
+                    <span className="text-muted-foreground">
+                      {formatCurrency(r.previousCtc, currency)}
+                    </span>
+                    <span className="text-muted-foreground">→</span>
+                    <span className="font-mono font-semibold text-foreground">
+                      {formatCurrency(r.newCtc, currency)}
+                    </span>
+                    <Badge variant="outline">{formatDateShort(r.effectiveDate)}</Badge>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      <SlideOver
+        open={onboardOpen}
+        onClose={() => setOnboardOpen(false)}
+        title="Onboard Workforce Member"
+        description="Assign org hierarchy, salary structure, statutory coverage, and banking identifiers."
+        size="lg"
+        footer={
+          <>
+            <Button type="button" variant="outline" size="sm" onClick={() => setOnboardOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" form="onboard-person-form" size="sm" disabled={submitting}>
+              {submitting ? "Saving..." : "Add Person"}
+            </Button>
+          </>
+        }
+      >
+        <form id="onboard-person-form" onSubmit={handleCreate} className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="Employee / Worker Code" htmlFor="emp-code" required>
+              <Input
+                id="emp-code"
+                required
+                placeholder="e.g. EMP-002"
+                value={employeeCode}
+                onChange={(e) => setEmployeeCode(e.target.value)}
+                className="font-mono"
+              />
+            </Field>
+            <Field label="Full Name" htmlFor="emp-name" required>
+              <Input
+                id="emp-name"
+                required
+                placeholder="e.g. Asha Kulkarni"
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+              />
+            </Field>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="Work Email" htmlFor="emp-email">
+              <Input
+                id="emp-email"
+                type="email"
+                placeholder="name@company.com"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+            </Field>
+            <Field label="Worker Category" htmlFor="emp-type">
+              <Select
+                id="emp-type"
+                value={workerType}
+                onChange={(e) => setWorkerType(e.target.value)}
+              >
+                <option value="EMPLOYEE">Employee</option>
+                <option value="CONTRACTOR">Contractor</option>
+                <option value="SALESPERSON">Salesperson</option>
+                <option value="SHOPFLOOR_WORKER">Shopfloor Worker</option>
+              </Select>
+            </Field>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="Department" htmlFor="emp-dept">
+              <Select
+                id="emp-dept"
+                value={departmentId}
+                onChange={(e) => setDepartmentId(e.target.value)}
+              >
+                <option value="">Select department...</option>
+                {departments.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="Designation" htmlFor="emp-desig">
+              <Select
+                id="emp-desig"
+                value={designationId}
+                onChange={(e) => setDesignationId(e.target.value)}
+              >
+                <option value="">Select designation...</option>
+                {designations.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="Cost Centre" htmlFor="emp-cc">
+              <Select
+                id="emp-cc"
+                value={costCentreId}
+                onChange={(e) => setCostCentreId(e.target.value)}
+              >
+                <option value="">Select cost centre...</option>
+                {costCentres.map((cc) => (
+                  <option key={cc.id} value={cc.id}>
+                    {cc.code} — {cc.name}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="Salary Structure" htmlFor="emp-struct">
+              <Select
+                id="emp-struct"
+                value={salaryStructureId}
+                onChange={(e) => setSalaryStructureId(e.target.value)}
+              >
+                <option value="">Select structure...</option>
+                {salaryStructures.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.code} — {s.name}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label={`Monthly CTC / Fee (${currency})`} htmlFor="emp-ctc" required>
+              <Input
+                id="emp-ctc"
+                required
+                value={monthlyCtcOrFee}
+                onChange={(e) => setMonthlyCtcOrFee(e.target.value)}
+                className="text-right font-mono tabular-nums"
+              />
+            </Field>
+            <Field
+              label={isIndia ? `EPF Wage Ceiling (${currency})` : `Statutory Wage Ceiling (${currency})`}
+              htmlFor="emp-epf"
+            >
+              <Input
+                id="emp-epf"
+                value={epfWageCeiling}
+                onChange={(e) => setEpfWageCeiling(e.target.value)}
+                className="text-right font-mono tabular-nums"
+              />
+            </Field>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label={isIndia ? "PAN / Tax ID" : "Tax ID"} htmlFor="emp-pan">
+              <Input
+                id="emp-pan"
+                value={pan}
+                onChange={(e) => setPan(e.target.value)}
+                placeholder="Statutory identifier"
+                className="font-mono"
+              />
+            </Field>
+            <Field label={isIndia ? "UAN / Social Security" : "Social Security / NI No."} htmlFor="emp-uan">
+              <Input
+                id="emp-uan"
+                value={uanNumber}
+                onChange={(e) => setUanNumber(e.target.value)}
+                placeholder="Optional"
+                className="font-mono"
+              />
+            </Field>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="Bank Account Number" htmlFor="emp-bank">
+              <Input
+                id="emp-bank"
+                value={bankAccountNumber}
+                onChange={(e) => setBankAccountNumber(e.target.value)}
+                placeholder="Account number"
+                className="font-mono"
+              />
+            </Field>
+            <Field label="IFSC / Routing Code" htmlFor="emp-ifsc">
+              <Input
+                id="emp-ifsc"
+                value={ifscCode}
+                onChange={(e) => setIfscCode(e.target.value)}
+                placeholder="Bank routing code"
+                className="font-mono"
+              />
+            </Field>
+          </div>
+
+          <div className="flex flex-wrap gap-4 rounded-md border border-border bg-muted/30 p-3 text-xs">
+            <label className="flex cursor-pointer items-center gap-2 text-foreground">
+              <input
+                type="checkbox"
+                checked={epfApplicable}
+                onChange={(e) => setEpfApplicable(e.target.checked)}
+                className="rounded border-input accent-primary"
+              />
+              {isIndia ? "EPF Applicable" : "Provident / Pension Applicable"}
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 text-foreground">
+              <input
+                type="checkbox"
+                checked={esiApplicable}
+                onChange={(e) => setEsiApplicable(e.target.checked)}
+                className="rounded border-input accent-primary"
+              />
+              {isIndia ? "ESI Applicable" : "Health Insurance Applicable"}
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 text-foreground">
+              <input
+                type="checkbox"
+                checked={ptApplicable}
+                onChange={(e) => setPtApplicable(e.target.checked)}
+                className="rounded border-input accent-primary"
+              />
+              Professional Tax Applicable
+            </label>
+          </div>
+        </form>
+      </SlideOver>
+
+      <Modal
+        open={orgModalOpen}
+        onClose={() => setOrgModalOpen(false)}
+        title="Departments, Designations & Salary Structures"
+        description="Configure reusable org hierarchy masters and pay head allocation templates."
+        size="xl"
+      >
+        <div className="space-y-5">
+          <div className="rounded-lg border border-border bg-card p-4 space-y-3">
+            <div className="text-xs font-semibold text-foreground">Create Department</div>
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                if (await postPeople({ kind: "DEPARTMENT", code: deptCode, name: deptName }, "Department saved.")) {
+                if (
+                  await postPeople(
+                    { kind: "DEPARTMENT", code: deptCode, name: deptName },
+                    "Department saved."
+                  )
+                ) {
                   setDeptCode("");
                   setDeptName("");
                 }
               }}
-              className="flex gap-2"
+              className="grid grid-cols-1 gap-3 sm:grid-cols-2"
             >
-              <Input required placeholder="ENG" value={deptCode} onChange={(e) => setDeptCode(e.target.value)} className="w-24" />
-              <Input required placeholder="Engineering" value={deptName} onChange={(e) => setDeptName(e.target.value)} />
-              <Button type="submit" size="sm">Add</Button>
+              <Field label="Code" htmlFor="dept-code" required>
+                <Input
+                  id="dept-code"
+                  required
+                  placeholder="ENG"
+                  value={deptCode}
+                  onChange={(e) => setDeptCode(e.target.value)}
+                  className="font-mono"
+                />
+              </Field>
+              <Field label="Department Name" htmlFor="dept-name" required>
+                <div className="flex gap-2">
+                  <Input
+                    id="dept-name"
+                    required
+                    placeholder="Engineering"
+                    value={deptName}
+                    onChange={(e) => setDeptName(e.target.value)}
+                  />
+                  <Button type="submit" size="sm" disabled={submitting}>
+                    Add
+                  </Button>
+                </div>
+              </Field>
             </form>
-          </CardContent>
-        </Card>
+          </div>
 
-        <Card>
-          <CardHeader><CardTitle className="text-sm">Create Designation</CardTitle></CardHeader>
-          <CardContent>
+          <div className="rounded-lg border border-border bg-card p-4 space-y-3">
+            <div className="text-xs font-semibold text-foreground">Create Designation</div>
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                if (await postPeople({ kind: "DESIGNATION", code: desigCode, name: desigName }, "Designation saved.")) {
+                if (
+                  await postPeople(
+                    { kind: "DESIGNATION", code: desigCode, name: desigName },
+                    "Designation saved."
+                  )
+                ) {
                   setDesigCode("");
                   setDesigName("");
                 }
               }}
-              className="flex gap-2"
+              className="grid grid-cols-1 gap-3 sm:grid-cols-2"
             >
-              <Input required placeholder="SR_ENG" value={desigCode} onChange={(e) => setDesigCode(e.target.value)} className="w-28" />
-              <Input required placeholder="Senior Engineer" value={desigName} onChange={(e) => setDesigName(e.target.value)} />
-              <Button type="submit" size="sm">Add</Button>
+              <Field label="Code" htmlFor="desig-code" required>
+                <Input
+                  id="desig-code"
+                  required
+                  placeholder="SR_ENG"
+                  value={desigCode}
+                  onChange={(e) => setDesigCode(e.target.value)}
+                  className="font-mono"
+                />
+              </Field>
+              <Field label="Designation Name" htmlFor="desig-name" required>
+                <div className="flex gap-2">
+                  <Input
+                    id="desig-name"
+                    required
+                    placeholder="Senior Engineer"
+                    value={desigName}
+                    onChange={(e) => setDesigName(e.target.value)}
+                  />
+                  <Button type="submit" size="sm" disabled={submitting}>
+                    Add
+                  </Button>
+                </div>
+              </Field>
             </form>
-          </CardContent>
-        </Card>
+          </div>
 
-        <Card>
-          <CardHeader><CardTitle className="text-sm">Create Salary Structure</CardTitle></CardHeader>
-          <CardContent>
+          <div className="rounded-lg border border-border bg-card p-4 space-y-3">
+            <div className="text-xs font-semibold text-foreground">Create Salary Structure</div>
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
@@ -247,150 +870,144 @@ export default function PeoplePage() {
                       name: structName,
                       lines: [{ componentId: structCompId, percentOfCtc: structPct, fixedAmount: "0" }],
                     },
-                    "Salary Structure saved."
+                    "Salary structure saved."
                   )
                 ) {
                   setStructCode("");
                   setStructName("");
                 }
               }}
-              className="grid grid-cols-2 gap-2"
+              className="space-y-3"
             >
-              <Input required placeholder="STD-IND" value={structCode} onChange={(e) => setStructCode(e.target.value)} />
-              <Input required placeholder="Structure Name" value={structName} onChange={(e) => setStructName(e.target.value)} />
-              <Select value={structCompId} onChange={(e) => setStructCompId(e.target.value)}>
-                {components.map((c) => (
-                  <option key={c.id} value={c.id}>{c.code}</option>
-                ))}
-              </Select>
-              <div className="flex gap-1">
-                <Input value={structPct} onChange={(e) => setStructPct(e.target.value)} placeholder="% CTC" />
-                <Button type="submit" size="sm">Save</Button>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label="Structure Code" htmlFor="struct-code" required>
+                  <Input
+                    id="struct-code"
+                    required
+                    placeholder="STD-SAL"
+                    value={structCode}
+                    onChange={(e) => setStructCode(e.target.value)}
+                    className="font-mono"
+                  />
+                </Field>
+                <Field label="Structure Name" htmlFor="struct-name" required>
+                  <Input
+                    id="struct-name"
+                    required
+                    placeholder="Standard Salaried"
+                    value={structName}
+                    onChange={(e) => setStructName(e.target.value)}
+                  />
+                </Field>
               </div>
-            </form>
-          </CardContent>
-        </Card>
-      </div>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Onboard Person (Full Statutory & Bank Profile)</CardTitle>
-          <CardDescription>Assign Department, Designation, Salary Structure, PAN, UAN, Bank & Statutory Toggles</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form onSubmit={handleCreate} className="space-y-3">
-            <div className="grid gap-2 md:grid-cols-5">
-              <Input required placeholder="Code (EMP-002)" value={employeeCode} onChange={(e) => setEmployeeCode(e.target.value)} />
-              <Input required placeholder="Full Name" value={fullName} onChange={(e) => setFullName(e.target.value)} />
-              <Input type="email" placeholder="Email (optional)" value={email} onChange={(e) => setEmail(e.target.value)} />
-              <Select value={workerType} onChange={(e) => setWorkerType(e.target.value)}>
-                <option value="EMPLOYEE">Employee</option>
-                <option value="CONTRACTOR">Contractor</option>
-                <option value="SALESPERSON">Salesperson</option>
-                <option value="SHOPFLOOR_WORKER">Shopfloor Worker</option>
-              </Select>
-              <Input required placeholder="Monthly CTC / Fee" value={monthlyCtcOrFee} onChange={(e) => setMonthlyCtcOrFee(e.target.value)} />
-            </div>
-
-            <div className="grid gap-2 md:grid-cols-4">
-              <Select value={departmentId} onChange={(e) => setDepartmentId(e.target.value)}>
-                <option value="">Select Department...</option>
-                {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
-              </Select>
-              <Select value={designationId} onChange={(e) => setDesignationId(e.target.value)}>
-                <option value="">Select Designation...</option>
-                {designations.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
-              </Select>
-              <Select value={costCentreId} onChange={(e) => setCostCentreId(e.target.value)}>
-                <option value="">Cost Centre...</option>
-                {costCentres.map((cc) => <option key={cc.id} value={cc.id}>{cc.code} — {cc.name}</option>)}
-              </Select>
-              <Select value={salaryStructureId} onChange={(e) => setSalaryStructureId(e.target.value)}>
-                <option value="">Salary Structure...</option>
-                {salaryStructures.map((s) => <option key={s.id} value={s.id}>{s.code} — {s.name}</option>)}
-              </Select>
-            </div>
-
-            <div className="grid gap-2 md:grid-cols-6">
-              <Input placeholder="PAN / Tax ID" value={pan} onChange={(e) => setPan(e.target.value)} />
-              <Input placeholder="UAN / SSN" value={uanNumber} onChange={(e) => setUanNumber(e.target.value)} />
-              <Input placeholder="Bank Acct #" value={bankAccountNumber} onChange={(e) => setBankAccountNumber(e.target.value)} />
-              <Input placeholder="IFSC / Routing" value={ifscCode} onChange={(e) => setIfscCode(e.target.value)} />
-              <Input placeholder="EPF Ceiling (25000)" value={epfWageCeiling} onChange={(e) => setEpfWageCeiling(e.target.value)} />
-              <Button type="submit">Add Person</Button>
-            </div>
-
-            <div className="flex flex-wrap gap-4 text-xs">
-              <label className="flex items-center gap-1.5">
-                <input type="checkbox" checked={epfApplicable} onChange={(e) => setEpfApplicable(e.target.checked)} />
-                EPF Applicable
-              </label>
-              <label className="flex items-center gap-1.5">
-                <input type="checkbox" checked={esiApplicable} onChange={(e) => setEsiApplicable(e.target.checked)} />
-                ESI Applicable
-              </label>
-              <label className="flex items-center gap-1.5">
-                <input type="checkbox" checked={ptApplicable} onChange={(e) => setPtApplicable(e.target.checked)} />
-                Professional Tax Applicable
-              </label>
-            </div>
-          </form>
-        </CardContent>
-      </Card>
-
-      <div className="grid gap-4 lg:grid-cols-3">
-        <div className="lg:col-span-2">
-          <DataGrid columns={columns} data={people} loading={loading} searchPlaceholder="Search workforce..." />
-        </div>
-
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-sm">Revise Compensation</CardTitle>
-            <CardDescription>Logs effective-dated Salary Revision history</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                await postPeople(
-                  {
-                    kind: "REVISION",
-                    personId: revPersonId,
-                    effectiveDate: new Date().toISOString().slice(0, 10),
-                    newCtc: revCtc,
-                    reason: revReason,
-                  },
-                  "Salary Revision posted."
-                );
-              }}
-              className="space-y-2"
-            >
-              <Select value={revPersonId} onChange={(e) => setRevPersonId(e.target.value)}>
-                {people.map((p) => (
-                  <option key={p.id} value={p.id}>{p.employeeCode} — {p.fullName} ({p.monthlyCtcOrFee})</option>
-                ))}
-              </Select>
-              <div className="grid grid-cols-2 gap-2">
-                <Input required value={revCtc} onChange={(e) => setRevCtc(e.target.value)} placeholder="New CTC" />
-                <Input value={revReason} onChange={(e) => setRevReason(e.target.value)} placeholder="Reason" />
-              </div>
-              <Button type="submit" size="sm" className="w-full">Apply Revision</Button>
-            </form>
-
-            <div className="space-y-1.5 text-xs">
-              <div className="font-semibold">Recent Revisions</div>
-              {revisions.slice(0, 5).map((r) => (
-                <div key={r.id} className="rounded border p-2">
-                  <div className="font-medium">{r.person.employeeCode} — {r.person.fullName}</div>
-                  <div className="text-muted-foreground">
-                    {r.previousCtc} → <strong>{r.newCtc}</strong> ({r.effectiveDate.slice(0, 10)}) {r.reason ? `• ${r.reason}` : ""}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label="Pay Head Component" htmlFor="struct-comp">
+                  <Select
+                    id="struct-comp"
+                    value={structCompId}
+                    onChange={(e) => setStructCompId(e.target.value)}
+                  >
+                    {components.length === 0 && <option value="">No pay heads loaded</option>}
+                    {components.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.code} — {c.name}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+                <Field label="% of CTC" htmlFor="struct-pct">
+                  <div className="flex gap-2">
+                    <Input
+                      id="struct-pct"
+                      value={structPct}
+                      onChange={(e) => setStructPct(e.target.value)}
+                      className="text-right font-mono tabular-nums"
+                    />
+                    <Button type="submit" size="sm" disabled={submitting}>
+                      Save
+                    </Button>
                   </div>
-                </div>
+                </Field>
+              </div>
+            </form>
+          </div>
+        </div>
+      </Modal>
+
+      <SlideOver
+        open={revisionOpen}
+        onClose={() => setRevisionOpen(false)}
+        title="Revise Compensation"
+        description="Records an effective-dated salary or retainer revision."
+        size="sm"
+        footer={
+          <>
+            <Button type="button" variant="outline" size="sm" onClick={() => setRevisionOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form="revise-ctc-form"
+              size="sm"
+              disabled={submitting || !revPersonId}
+            >
+              {submitting ? "Applying..." : "Apply Revision"}
+            </Button>
+          </>
+        }
+      >
+        <form
+          id="revise-ctc-form"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            const ok = await postPeople(
+              {
+                kind: "REVISION",
+                personId: revPersonId,
+                effectiveDate: new Date().toISOString().slice(0, 10),
+                newCtc: revCtc,
+                reason: revReason,
+              },
+              "Salary revision posted."
+            );
+            if (ok) setRevisionOpen(false);
+          }}
+          className="space-y-4"
+        >
+          <Field label="Person" htmlFor="rev-person" required>
+            <Select
+              id="rev-person"
+              value={revPersonId}
+              onChange={(e) => setRevPersonId(e.target.value)}
+            >
+              {people.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.employeeCode} — {p.fullName} ({formatCurrency(p.monthlyCtcOrFee, currency)})
+                </option>
               ))}
-            </div>
-          </CardContent>
-        </Card>
-      </div>
+            </Select>
+          </Field>
+
+          <Field label={`New Monthly CTC (${currency})`} htmlFor="rev-ctc" required>
+            <Input
+              id="rev-ctc"
+              required
+              value={revCtc}
+              onChange={(e) => setRevCtc(e.target.value)}
+              className="text-right font-mono tabular-nums"
+            />
+          </Field>
+
+          <Field label="Reason" htmlFor="rev-reason">
+            <Input
+              id="rev-reason"
+              value={revReason}
+              onChange={(e) => setRevReason(e.target.value)}
+              placeholder="Annual Appraisal"
+            />
+          </Field>
+        </form>
+      </SlideOver>
     </div>
   );
 }

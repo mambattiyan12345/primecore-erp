@@ -965,6 +965,11 @@ describe("PrimeBot Hardening & Adversarial Regression Suite", () => {
       ein: null,
       vatNumber: null,
     } as never);
+    vi.spyOn(prisma.user, "findUnique").mockResolvedValue({
+      role: "OWNER",
+      organizationId: "org_in",
+      isActive: true,
+    } as never);
     vi.spyOn(prisma.organizationMembership, "findMany").mockResolvedValue([] as never);
     const orgUpdateSpy = vi.spyOn(prisma.organization, "update").mockResolvedValue({
       id: "org_in",

@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { requireSession } from "@/lib/auth/session";
+import { handleApiError, TenantOwnershipError } from "@/lib/api/error-handler";
 import { d, toDbDecimal } from "@/lib/decimal";
 import { revisePersonSalary } from "@/lib/erp/people-service";
 
@@ -55,10 +56,7 @@ export async function GET() {
       costCentres,
     });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to fetch people" }, { status: 500 });
+    return handleApiError(error, "Failed to fetch people", 500);
   }
 }
 
@@ -134,7 +132,11 @@ export async function POST(req: Request) {
         reason: z.string().optional(),
       });
       const input = schema.parse(body);
-      const revision = await revisePersonSalary(input);
+      const revision = await revisePersonSalary({
+        ...input,
+        organizationId: session.organizationId,
+        actorId: session.userId,
+      });
       return NextResponse.json({ revision }, { status: 201 });
     }
 
@@ -147,6 +149,13 @@ export async function POST(req: Request) {
         overtimeHrs: z.string().default("0"),
       });
       const input = schema.parse(body);
+      const person = await prisma.person.findFirst({
+        where: { id: input.personId, organizationId: session.organizationId },
+        select: { id: true },
+      });
+      if (!person) {
+        throw new TenantOwnershipError("Employee does not belong to the active organization.");
+      }
       const lopDays = d(input.totalDays).minus(d(input.payableDays));
       const record = await prisma.attendanceRecord.upsert({
         where: { personId_periodMonth: { personId: input.personId, periodMonth: input.periodMonth } },
@@ -225,13 +234,7 @@ export async function POST(req: Request) {
     });
     return NextResponse.json({ person }, { status: 201 });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.errors[0]?.message }, { status: 400 });
-    }
-    return NextResponse.json({ error: "People operation failed" }, { status: 400 });
+    return handleApiError(error, "People operation failed", 400);
   }
 }
 
@@ -277,9 +280,6 @@ export async function PATCH(req: Request) {
     });
     return NextResponse.json({ person });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to update person" }, { status: 400 });
+    return handleApiError(error, "Failed to update person", 400);
   }
 }

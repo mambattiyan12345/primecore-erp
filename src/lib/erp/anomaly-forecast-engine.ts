@@ -135,18 +135,20 @@ export async function runAnomalyScan(organizationId: string) {
     });
   }
 
-  await prisma.anomalyAlert.deleteMany({
-    where: { organizationId, isResolved: false },
-  });
-
-  if (detected.length > 0) {
-    await prisma.anomalyAlert.createMany({
-      data: detected.map((a) => ({
-        organizationId,
-        ...a,
-      })),
+  await prisma.$transaction(async (tx) => {
+    await tx.anomalyAlert.deleteMany({
+      where: { organizationId, isResolved: false },
     });
-  }
+
+    if (detected.length > 0) {
+      await tx.anomalyAlert.createMany({
+        data: detected.map((a) => ({
+          organizationId,
+          ...a,
+        })),
+      });
+    }
+  });
 
   return prisma.anomalyAlert.findMany({
     where: { organizationId },
@@ -245,26 +247,31 @@ export async function generateCashflowForecast(organizationId: string, horizonDa
 }
 
 /**
- * Pure statistical >2-sigma (2 standard deviations) spike detector using decimal.js-compatible numbers.
+ * Pure statistical >2-sigma (2 standard deviations) spike detector using strict decimal.js arithmetic.
  */
 export function detectTwoSigmaSpikes(
   entries: Array<{ id: string; label: string; amount: string }>
 ): Array<{ id: string; label: string; amount: string; mean: string; threshold: string }> {
   if (entries.length < 3) return [];
-  const nums = entries.map((e) => Number(e.amount));
-  const mean = nums.reduce((a, b) => a + b, 0) / nums.length;
-  const variance = nums.reduce((sum, x) => sum + (x - mean) ** 2, 0) / nums.length;
-  const stdDev = Math.sqrt(variance);
-  if (stdDev <= 0) return [];
-  const threshold = mean + 2 * stdDev;
+  const amounts = entries.map((e) => d(e.amount));
+  const count = d(amounts.length);
+  const sum = amounts.reduce((acc, x) => acc.plus(x), d(0));
+  const mean = sum.dividedBy(count);
+  const variance = amounts
+    .reduce((acc, x) => acc.plus(x.minus(mean).pow(2)), d(0))
+    .dividedBy(count);
+  const stdDev = variance.sqrt();
+  if (stdDev.lte(0)) return [];
+  const threshold = mean.plus(stdDev.times(2));
 
   return entries
-    .filter((e) => Number(e.amount) > threshold)
-    .map((e) => ({
-      id: e.id,
-      label: e.label,
-      amount: Number(e.amount).toFixed(2),
-      mean: mean.toFixed(2),
-      threshold: threshold.toFixed(2),
+    .map((e, idx) => ({ entry: e, amt: amounts[idx] }))
+    .filter(({ amt }) => amt.gt(threshold))
+    .map(({ entry, amt }) => ({
+      id: entry.id,
+      label: entry.label,
+      amount: roundMoney(amt, 2).toFixed(2),
+      mean: roundMoney(mean, 2).toFixed(2),
+      threshold: roundMoney(threshold, 2).toFixed(2),
     }));
 }

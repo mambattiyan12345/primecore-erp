@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { requireSession } from "@/lib/auth/session";
+import { handleApiError } from "@/lib/api/error-handler";
 import {
   exportOrganizationBackup,
   verifyAndRecordRestoreCheck,
@@ -17,10 +18,7 @@ export async function GET() {
     });
     return NextResponse.json({ jobs });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to load backup history" }, { status: 500 });
+    return handleApiError(error, "Failed to load backup history", 500);
   }
 }
 
@@ -38,6 +36,7 @@ export async function POST(req: Request) {
       const result = await verifyAndRecordRestoreCheck({
         organizationId: session.organizationId,
         applyRestore: body.kind === "RESTORE_APPLY",
+        actorId: session.userId,
         ...input,
       });
       return NextResponse.json(result, { status: 201 });
@@ -46,15 +45,6 @@ export async function POST(req: Request) {
     const exported = await exportOrganizationBackup(session.organizationId);
     return NextResponse.json(exported, { status: 201 });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.errors[0]?.message }, { status: 400 });
-    }
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Backup/Restore operation failed" },
-      { status: 400 }
-    );
+    return handleApiError(error, "Backup/Restore operation failed", 400);
   }
 }

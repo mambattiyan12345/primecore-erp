@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { requireSession } from "@/lib/auth/session";
+import { handleApiError, TenantOwnershipError } from "@/lib/api/error-handler";
 import { d, toDbDecimal } from "@/lib/decimal";
 
 export async function GET(req: Request) {
@@ -59,10 +60,7 @@ export async function GET(req: Request) {
       people,
     });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to load leave and attendance data" }, { status: 500 });
+    return handleApiError(error, "Failed to load leave and attendance data", 500);
   }
 }
 
@@ -107,6 +105,19 @@ export async function POST(req: Request) {
         available: z.string().refine((v) => d(v).gte(0)),
       });
       const input = schema.parse(body);
+      const [person, leaveType] = await Promise.all([
+        prisma.person.findFirst({
+          where: { id: input.personId, organizationId: session.organizationId },
+          select: { id: true },
+        }),
+        prisma.leaveType.findFirst({
+          where: { id: input.leaveTypeId, organizationId: session.organizationId },
+          select: { id: true },
+        }),
+      ]);
+      if (!person || !leaveType) {
+        throw new TenantOwnershipError("Employee or leave type does not belong to the active organization.");
+      }
       const balance = await prisma.leaveBalance.upsert({
         where: {
           personId_leaveTypeId_fiscalYear: {
@@ -142,6 +153,20 @@ export async function POST(req: Request) {
       const input = schema.parse(body);
 
       const leaveRequest = await prisma.$transaction(async (tx) => {
+        const [person, leaveType] = await Promise.all([
+          tx.person.findFirst({
+            where: { id: input.personId, organizationId: session.organizationId },
+            select: { id: true },
+          }),
+          tx.leaveType.findFirst({
+            where: { id: input.leaveTypeId, organizationId: session.organizationId },
+            select: { id: true },
+          }),
+        ]);
+        if (!person || !leaveType) {
+          throw new TenantOwnershipError("Employee or leave type does not belong to the active organization.");
+        }
+
         const reqRow = await tx.leaveRequest.create({
           data: {
             personId: input.personId,
@@ -185,7 +210,15 @@ export async function POST(req: Request) {
       });
       const input = schema.parse(body);
       const updated = await prisma.$transaction(async (tx) => {
-        const existing = await tx.leaveRequest.findUniqueOrThrow({ where: { id: input.leaveRequestId } });
+        const existing = await tx.leaveRequest.findFirst({
+          where: {
+            id: input.leaveRequestId,
+            person: { organizationId: session.organizationId },
+          },
+        });
+        if (!existing) {
+          throw new TenantOwnershipError("Leave request does not belong to the active organization.");
+        }
         const next = await tx.leaveRequest.update({
           where: { id: existing.id },
           data: { status: input.status },
@@ -222,6 +255,13 @@ export async function POST(req: Request) {
         overtimeHrs: z.string().default("0"),
       });
       const input = schema.parse(body);
+      const person = await prisma.person.findFirst({
+        where: { id: input.personId, organizationId: session.organizationId },
+        select: { id: true },
+      });
+      if (!person) {
+        throw new TenantOwnershipError("Employee does not belong to the active organization.");
+      }
       const lopDays = d(input.totalDays).minus(d(input.payableDays));
       const attendance = await prisma.attendanceRecord.upsert({
         where: { personId_periodMonth: { personId: input.personId, periodMonth: input.periodMonth } },
@@ -245,15 +285,6 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ error: "Unsupported Leave/Attendance operation" }, { status: 400 });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.errors[0]?.message }, { status: 400 });
-    }
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Leave/Attendance operation failed" },
-      { status: 400 }
-    );
+    return handleApiError(error, "Leave/Attendance operation failed", 400);
   }
 }

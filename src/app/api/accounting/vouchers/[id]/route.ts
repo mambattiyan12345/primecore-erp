@@ -69,18 +69,93 @@ export async function PATCH(
     const input = patchVoucherSchema.parse(body);
 
     const updated = await prisma.$transaction(async (tx) => {
-      const existing = await tx.voucher.findFirst({
-        where: { id, organizationId: session.organizationId },
-        include: { lines: true },
-      });
+      const [existing, org] = await Promise.all([
+        tx.voucher.findFirst({
+          where: { id, organizationId: session.organizationId },
+          include: { lines: { orderBy: { lineOrder: "asc" } } },
+        }),
+        tx.organization.findUnique({
+          where: { id: session.organizationId },
+          select: { enableEditLogLocked: true },
+        }),
+      ]);
       if (!existing) throw new Error("Voucher not found");
       if (existing.isLocked) throw new RecordLockError("Voucher is permanently locked");
+      if (existing.status === "CANCELLED") {
+        throw new RecordLockError("Cancelled vouchers are immutable and cannot be altered or posted.");
+      }
+
+      if (
+        input.action === "ALTER" &&
+        existing.status === "POSTED" &&
+        (org?.enableEditLogLocked ?? true)
+      ) {
+        throw new RecordLockError(
+          "MCA Rule 3(1) Edit Log Lock: POSTED vouchers cannot be directly altered. Post a reversal voucher or credit/debit note instead."
+        );
+      }
 
       const effectiveDate = input.postingDate ? new Date(input.postingDate) : existing.postingDate;
+      // Enforce locks on BOTH the original posting date AND the target posting date
       await assertNotLocked(
-        { organizationId: session.organizationId, postingDate: effectiveDate, entityType: "Voucher", entityId: id },
+        {
+          organizationId: session.organizationId,
+          postingDate: existing.postingDate,
+          entityType: "Voucher",
+          entityId: id,
+          moduleKey: "ACCOUNTING",
+        },
         tx
       );
+      if (effectiveDate.getTime() !== existing.postingDate.getTime()) {
+        await assertNotLocked(
+          {
+            organizationId: session.organizationId,
+            postingDate: effectiveDate,
+            entityType: "Voucher",
+            entityId: id,
+            moduleKey: "ACCOUNTING",
+          },
+          tx
+        );
+      }
+
+      const serializeLines = (
+        rows: Array<{
+          lineOrder: number;
+          accountId: string;
+          costCentreId: string | null;
+          partyRef: string | null;
+          debitAmount: { toString(): string };
+          creditAmount: { toString(): string };
+          baseDebit: { toString(): string };
+          baseCredit: { toString(): string };
+          taxComponent: string | null;
+          narration: string | null;
+        }>
+      ) =>
+        rows.map((l) => ({
+          lineOrder: l.lineOrder,
+          accountId: l.accountId,
+          costCentreId: l.costCentreId,
+          partyRef: l.partyRef,
+          debitAmount: l.debitAmount.toString(),
+          creditAmount: l.creditAmount.toString(),
+          baseDebit: l.baseDebit.toString(),
+          baseCredit: l.baseCredit.toString(),
+          taxComponent: l.taxComponent,
+          narration: l.narration,
+        }));
+
+      const previousSnapshot = {
+        postingDate: existing.postingDate.toISOString(),
+        status: existing.status,
+        entryMode: existing.entryMode,
+        narration: existing.narration,
+        totalBaseDebit: existing.totalBaseDebit.toString(),
+        totalBaseCredit: existing.totalBaseCredit.toString(),
+        lines: serializeLines(existing.lines),
+      };
 
       if (input.action === "CANCEL") {
         const cancelled = await tx.voucher.update({
@@ -93,8 +168,12 @@ export async function PATCH(
             entityType: "Voucher",
             entityId: id,
             action: "CANCEL",
-            previousJson: { status: existing.status, narration: existing.narration },
-            nextJson: { status: "CANCELLED" },
+            previousJson: previousSnapshot,
+            nextJson: {
+              ...previousSnapshot,
+              status: "CANCELLED",
+              narration: cancelled.narration,
+            },
             reason: input.reason ?? "Cancelled voucher (Alt+X)",
             actorId: session.userId,
           },
@@ -104,6 +183,27 @@ export async function PATCH(
       }
 
       if (input.lines) {
+        // Verify every referenced ledger account & cost centre belongs to this organization
+        const uniqueAccountIds = Array.from(new Set(input.lines.map((l) => l.accountId)));
+        const ownedAccountCount = await tx.ledgerAccount.count({
+          where: { organizationId: session.organizationId, id: { in: uniqueAccountIds } },
+        });
+        if (ownedAccountCount !== uniqueAccountIds.length) {
+          throw new Error("One or more Ledger Account IDs do not belong to the active organization.");
+        }
+
+        const uniqueCostCentreIds = Array.from(
+          new Set(input.lines.map((l) => l.costCentreId).filter((v): v is string => Boolean(v)))
+        );
+        if (uniqueCostCentreIds.length > 0) {
+          const ownedCcCount = await tx.costCentre.count({
+            where: { organizationId: session.organizationId, id: { in: uniqueCostCentreIds } },
+          });
+          if (ownedCcCount !== uniqueCostCentreIds.length) {
+            throw new Error("One or more Cost Centre IDs do not belong to the active organization.");
+          }
+        }
+
         const rate = roundRate(existing.exchangeRate.toString());
         const computedLines = input.lines.map((line, index) => {
           const debitAmount = round4(line.debitAmount);
@@ -165,17 +265,15 @@ export async function PATCH(
           entityType: "Voucher",
           entityId: id,
           action: input.action === "POST" ? "POST" : "UPDATE",
-          previousJson: {
-            postingDate: existing.postingDate,
-            status: existing.status,
-            entryMode: existing.entryMode,
-            totalBaseDebit: existing.totalBaseDebit.toString(),
-          },
+          previousJson: previousSnapshot,
           nextJson: {
-            postingDate: voucher.postingDate,
+            postingDate: voucher.postingDate.toISOString(),
             status: voucher.status,
             entryMode: voucher.entryMode,
+            narration: voucher.narration,
             totalBaseDebit: voucher.totalBaseDebit.toString(),
+            totalBaseCredit: voucher.totalBaseCredit.toString(),
+            lines: serializeLines(voucher.lines),
           },
           reason: input.reason ?? (input.action === "POST" ? "Posted draft/optional voucher" : "Altered voucher"),
           actorId: session.userId,

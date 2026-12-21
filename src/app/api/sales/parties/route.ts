@@ -76,9 +76,16 @@ export async function POST(req: Request) {
 
     if (body.kind === "ADDRESS") {
       const input = addressSchema.parse(body);
+      const ownedParty = await prisma.party.findFirst({
+        where: { id: input.partyId, organizationId: session.organizationId },
+        select: { id: true },
+      });
+      if (!ownedParty) {
+        return NextResponse.json({ error: "Party not found" }, { status: 404 });
+      }
       const address = await prisma.partyAddress.create({
         data: {
-          partyId: input.partyId,
+          partyId: ownedParty.id,
           label: input.label,
           addressLine1: input.addressLine1,
           city: input.city,
@@ -93,15 +100,53 @@ export async function POST(req: Request) {
 
     if (body.kind === "PORTAL_TOKEN") {
       const input = portalTokenSchema.parse(body);
-      const token = crypto.randomBytes(20).toString("hex");
-      const record = await prisma.portalAccessToken.create({
-        data: {
-          organizationId: session.organizationId,
-          partyId: input.partyId,
-          portalRole: input.portalRole,
-          token,
-          expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
-        },
+      const ownedParty = await prisma.party.findFirst({
+        where: { id: input.partyId, organizationId: session.organizationId },
+        select: { id: true, code: true, name: true, partyType: true },
+      });
+      if (!ownedParty) {
+        return NextResponse.json({ error: "Party not found" }, { status: 404 });
+      }
+      if (
+        (input.portalRole === "CUSTOMER" && ownedParty.partyType === "VENDOR") ||
+        (input.portalRole === "VENDOR" && ownedParty.partyType === "CUSTOMER")
+      ) {
+        return NextResponse.json(
+          { error: `Cannot issue a ${input.portalRole} portal token for party type ${ownedParty.partyType}.` },
+          { status: 400 }
+        );
+      }
+
+      const token = crypto.randomBytes(32).toString("base64url");
+      const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+      const record = await prisma.$transaction(async (tx) => {
+        const created = await tx.portalAccessToken.create({
+          data: {
+            organizationId: session.organizationId,
+            partyId: ownedParty.id,
+            portalRole: input.portalRole,
+            token,
+            expiresAt,
+          },
+        });
+        await recordEditLog(
+          {
+            organizationId: session.organizationId,
+            entityType: "PortalAccessToken",
+            entityId: created.id,
+            action: "CREATE",
+            nextJson: {
+              partyId: ownedParty.id,
+              partyCode: ownedParty.code,
+              portalRole: input.portalRole,
+              expiresAt: expiresAt.toISOString(),
+            },
+            reason: `Issued ${input.portalRole} portal token for ${ownedParty.code}`,
+            actorId: session.userId,
+          },
+          tx
+        );
+        return created;
       });
       return NextResponse.json({ portalToken: record }, { status: 201 });
     }

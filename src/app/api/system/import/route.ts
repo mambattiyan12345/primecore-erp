@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { requireSession } from "@/lib/auth/session";
+import { handleApiError } from "@/lib/api/error-handler";
 import {
   dryRunOrImportTally,
   rollbackImportJob,
@@ -19,10 +20,7 @@ export async function GET() {
     });
     return NextResponse.json({ jobs });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to load import jobs" }, { status: 500 });
+    return handleApiError(error, "Failed to load import jobs", 500);
   }
 }
 
@@ -33,7 +31,7 @@ export async function POST(req: Request) {
 
     if (body.kind === "ROLLBACK") {
       const { importJobId } = z.object({ importJobId: z.string().min(1) }).parse(body);
-      const job = await rollbackImportJob(session.organizationId, importJobId);
+      const job = await rollbackImportJob(session.organizationId, importJobId, session.userId);
       return NextResponse.json({ job });
     }
 
@@ -65,15 +63,6 @@ export async function POST(req: Request) {
     });
     return NextResponse.json(result, { status: input.dryRun ? 200 : 201 });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.errors[0]?.message }, { status: 400 });
-    }
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Migration import failed" },
-      { status: 400 }
-    );
+    return handleApiError(error, "Migration import failed", 400);
   }
 }

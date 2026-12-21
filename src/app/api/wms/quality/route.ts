@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { requireSession } from "@/lib/auth/session";
+import { handleApiError, TenantOwnershipError } from "@/lib/api/error-handler";
 import { d, toDbDecimal } from "@/lib/decimal";
 import { generateDocumentNumber } from "@/lib/erp/numbering";
 
@@ -26,10 +27,7 @@ export async function GET() {
     ]);
     return NextResponse.json({ templates, rules, inspections });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to fetch quality data" }, { status: 500 });
+    return handleApiError(error, "Failed to fetch quality data", 500);
   }
 }
 
@@ -88,34 +86,66 @@ export async function POST(req: Request) {
       remarks: z.string().optional(),
     });
     const input = schema.parse(body);
+    const inspected = d(input.inspectedQty);
+    const passed = d(input.passedQty);
     const failed = d(input.failedQty);
-    const status = failed.isZero() ? "PASSED" : d(input.passedQty).gt(0) ? "CONDITIONAL" : "FAILED";
-    const inspectionNumber = await prisma.$transaction((tx) =>
-      generateDocumentNumber(session.organizationId, "QUALITY_INSP", "QC", tx)
-    );
+    if (passed.plus(failed).gt(inspected)) {
+      return NextResponse.json(
+        { error: "Passed quantity plus failed quantity cannot exceed inspected quantity." },
+        { status: 400 }
+      );
+    }
 
-    const inspection = await prisma.qualityInspection.create({
-      data: {
-        organizationId: session.organizationId,
-        inspectionNumber,
-        templateId: input.templateId ?? null,
-        sourceType: input.sourceType,
-        sourceId: input.sourceId,
-        itemId: input.itemId ?? null,
-        inspectedQty: toDbDecimal(input.inspectedQty),
-        passedQty: toDbDecimal(input.passedQty),
-        failedQty: toDbDecimal(input.failedQty),
-        status,
-        inspectorName: input.inspectorName ?? session.fullName,
-        remarks: input.remarks ?? null,
-      },
-      include: { template: true },
+    const status = failed.isZero() ? "PASSED" : passed.gt(0) ? "CONDITIONAL" : "FAILED";
+
+    const inspection = await prisma.$transaction(async (tx) => {
+      if (input.templateId) {
+        const tpl = await tx.qualityTemplate.findFirst({
+          where: { id: input.templateId, organizationId: session.organizationId },
+          select: { id: true },
+        });
+        if (!tpl) {
+          throw new TenantOwnershipError("Quality template does not belong to the active organization.");
+        }
+      }
+      if (input.itemId) {
+        const item = await tx.item.findFirst({
+          where: { id: input.itemId, organizationId: session.organizationId },
+          select: { id: true },
+        });
+        if (!item) {
+          throw new TenantOwnershipError("Item does not belong to the active organization.");
+        }
+      }
+
+      const inspectionNumber = await generateDocumentNumber(
+        session.organizationId,
+        "QUALITY_INSP",
+        "QC",
+        tx
+      );
+
+      return tx.qualityInspection.create({
+        data: {
+          organizationId: session.organizationId,
+          inspectionNumber,
+          templateId: input.templateId ?? null,
+          sourceType: input.sourceType,
+          sourceId: input.sourceId,
+          itemId: input.itemId ?? null,
+          inspectedQty: toDbDecimal(inspected),
+          passedQty: toDbDecimal(passed),
+          failedQty: toDbDecimal(failed),
+          status,
+          inspectorName: input.inspectorName ?? session.fullName,
+          remarks: input.remarks ?? null,
+        },
+        include: { template: true },
+      });
     });
+
     return NextResponse.json({ inspection }, { status: 201 });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Quality operation failed" }, { status: 400 });
+    return handleApiError(error, "Quality operation failed", 400);
   }
 }

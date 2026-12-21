@@ -41,6 +41,12 @@
     --input: 240 5.9% 85%;
     --ring: 243 75% 59%;
     --radius: 0.5rem;
+
+    /* Standard Density Scale */
+    --density-card-p: 1.25rem;
+    --density-cell-px: 0.875rem;
+    --density-cell-py: 0.625rem;
+    --density-gap: 1rem;
   }
 
   .dark {
@@ -85,6 +91,10 @@
   /* Power Mode shares the exact cohesive neutral + indigo palette with tighter density */
   .power-mode {
     --radius: 0.375rem;
+    --density-card-p: 0.875rem;
+    --density-cell-px: 0.625rem;
+    --density-cell-py: 0.375rem;
+    --density-gap: 0.75rem;
   }
 }
 
@@ -144,8 +154,57 @@
   }
 }
 
+@page {
+  margin: 12mm;
+}
+
+@page landscape-sheet {
+  size: landscape;
+  margin: 10mm;
+}
+
 @media print {
+  :root,
+  .dark {
+    color-scheme: light !important;
+    --background: 0 0% 100%;
+    --foreground: 240 10% 3.9%;
+    --card: 0 0% 100%;
+    --card-foreground: 240 10% 3.9%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 240 10% 3.9%;
+    --muted: 240 4.8% 96%;
+    --muted-foreground: 240 3.8% 36%;
+    --border: 240 5.9% 86%;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #09090b !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
   .no-print {
     display: none !important;
+  }
+
+  thead {
+    display: table-header-group;
+  }
+
+  tfoot {
+    display: table-footer-group;
+  }
+
+  tr,
+  .print-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .print-landscape {
+    page: landscape-sheet;
   }
 }

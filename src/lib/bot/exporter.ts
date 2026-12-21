@@ -16,8 +16,8 @@ function escapeXml(value: string): string {
     .replace(/'/g, "&apos;");
 }
 
-function sanitizeCsvCell(value: string): string {
-  // Neutralize spreadsheet formula injection (=, +, @, leading tab/CR) while preserving normal negative numbers (-123.45)
+function sanitizeSpreadsheetCell(value: string): string {
+  // Neutralize spreadsheet formula injection (=, +, @, leading tab/CR) while preserving normal negative numbers (-123.45 / -12.5%)
   if (/^[=+@\t\r]/.test(value)) {
     return `'${value}`;
   }
@@ -25,6 +25,10 @@ function sanitizeCsvCell(value: string): string {
     return `'${value}`;
   }
   return value;
+}
+
+function sanitizeCsvCell(value: string): string {
+  return sanitizeSpreadsheetCell(value);
 }
 
 function escapeHtml(value: string): string {
@@ -77,7 +81,7 @@ export function exportToCsv(dataset: ExportDataset, sheetIndex = 0): string {
     columns: [],
     rows: [],
   };
-  const fields = sheet.columns.map((c) => c.label);
+  const fields = sheet.columns.map((c) => sanitizeCsvCell(c.label));
   const data = sheet.rows.map((row) =>
     sheet.columns.map((col) => {
       const raw = row[col.key];
@@ -215,7 +219,9 @@ export async function exportToXlsx(dataset: ExportDataset): Promise<Uint8Array> 
 
     // Metadata banner on sheet 1
     if (idx === 0) {
-      const metaTitle = `${dataset.companyName ? `${dataset.companyName} — ` : ""}${dataset.title}`;
+      const metaTitle = sanitizeSpreadsheetCell(
+        `${dataset.companyName ? `${dataset.companyName} — ` : ""}${dataset.title}`
+      );
       rowsXml.push(
         `<row r="${rowNum}"><c r="A${rowNum}" t="inlineStr" s="1"><is><t>${escapeXml(metaTitle)}</t></is></c></row>`
       );
@@ -229,7 +235,7 @@ export async function exportToXlsx(dataset: ExportDataset): Promise<Uint8Array> 
       ].filter(Boolean);
       if (subParts.length > 0) {
         rowsXml.push(
-          `<row r="${rowNum}"><c r="A${rowNum}" t="inlineStr"><is><t>${escapeXml(subParts.join(" | "))}</t></is></c></row>`
+          `<row r="${rowNum}"><c r="A${rowNum}" t="inlineStr"><is><t>${escapeXml(sanitizeSpreadsheetCell(subParts.join(" | ")))}</t></is></c></row>`
         );
         rowNum++;
       }
@@ -240,7 +246,7 @@ export async function exportToXlsx(dataset: ExportDataset): Promise<Uint8Array> 
     const headerCells = sheet.columns
       .map((col, cIdx) => {
         const ref = `${colIndexToLetter(cIdx)}${rowNum}`;
-        return `<c r="${ref}" t="inlineStr" s="2"><is><t>${escapeXml(col.label)}</t></is></c>`;
+        return `<c r="${ref}" t="inlineStr" s="2"><is><t>${escapeXml(sanitizeSpreadsheetCell(col.label))}</t></is></c>`;
       })
       .join("");
     rowsXml.push(`<row r="${rowNum}">${headerCells}</row>`);
@@ -259,8 +265,9 @@ export async function exportToXlsx(dataset: ExportDataset): Promise<Uint8Array> 
           if (numVal !== null) {
             return `<c r="${ref}" s="3"><v>${numVal}</v></c>`;
           }
-          const needsSpacePreserve = /^\s|\s$/.test(strVal);
-          return `<c r="${ref}" t="inlineStr" s="0"><is><t${needsSpacePreserve ? ' xml:space="preserve"' : ""}>${escapeXml(strVal)}</t></is></c>`;
+          const safeStrVal = sanitizeSpreadsheetCell(strVal);
+          const needsSpacePreserve = /^\s|\s$/.test(safeStrVal);
+          return `<c r="${ref}" t="inlineStr" s="0"><is><t${needsSpacePreserve ? ' xml:space="preserve"' : ""}>${escapeXml(safeStrVal)}</t></is></c>`;
         })
         .join("");
       rowsXml.push(`<row r="${rowNum}">${cells}</row>`);

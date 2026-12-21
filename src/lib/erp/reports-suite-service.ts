@@ -455,15 +455,16 @@ export async function buildSuiteReport(params: SuiteReportParams) {
       const [items, entries] = await Promise.all([
         prisma.item.findMany({ where: { organizationId }, include: { uom: true }, orderBy: { sku: "asc" } }),
         prisma.stockLedgerEntry.findMany({
-          where: { organizationId, qtyDelta: { gt: 0 } },
-          select: { itemId: true, postingDate: true, qtyDelta: true, remainingLayerQty: true, unitCost: true },
+          where: { organizationId, qtyDelta: { gt: 0 }, remainingLayerQty: { gt: 0 } },
+          select: { itemId: true, postingDate: true, remainingLayerQty: true, unitCost: true },
         }),
       ]);
       const now = Date.now();
       const map = new Map<string, { b0_30: ReturnType<typeof d>; b31_60: ReturnType<typeof d>; b61_90: ReturnType<typeof d>; b90plus: ReturnType<typeof d>; val: ReturnType<typeof d> }>();
       for (const e of entries) {
-        const rem = d(e.remainingLayerQty.toString());
-        const q = rem.gt(0) ? rem : d(e.qtyDelta.toString());
+        // Strictly age only unconsumed FIFO stock layers — never re-count depleted (0 remaining) layers
+        const q = d(e.remainingLayerQty.toString());
+        if (q.lte(0)) continue;
         const ageDays = Math.max(0, Math.floor((now - e.postingDate.getTime()) / (1000 * 60 * 60 * 24)));
         const cur = map.get(e.itemId) ?? { b0_30: d(0), b31_60: d(0), b61_90: d(0), b90plus: d(0), val: d(0) };
         if (ageDays <= 30) cur.b0_30 = cur.b0_30.plus(q);
@@ -959,13 +960,13 @@ export async function buildSuiteReport(params: SuiteReportParams) {
         }),
       ]);
 
-      // Relative Size Factor (RSF) per ledger account
-      const amtByAccount = new Map<string, { accountName: string; amounts: number[] }>();
+      // Relative Size Factor (RSF) per ledger account — strict decimal.js arithmetic
+      const amtByAccount = new Map<string, { accountName: string; amounts: ReturnType<typeof d>[] }>();
       const repeatedMap = new Map<string, { key: string; count: number; amount: string; type: string; date: string }>();
       const holidayTransactions: Array<Record<string, string>> = [];
 
       for (const v of vouchers) {
-        const amt = v.lines.reduce((s, l) => s + Number(l.baseDebit.toString()), 0);
+        const amt = v.lines.reduce((s, l) => s.plus(d(l.baseDebit.toString())), d(0));
         const amtStr = amt.toFixed(2);
         const dStr = v.postingDate.toISOString().slice(0, 10);
         if (v.postingDate.getUTCDay() === 0) {
@@ -989,8 +990,10 @@ export async function buildSuiteReport(params: SuiteReportParams) {
         repeatedMap.set(repKey, curRep);
 
         for (const l of v.lines) {
-          const lineAmt = Math.max(Number(l.baseDebit.toString()), Number(l.baseCredit.toString()));
-          if (lineAmt <= 0) continue;
+          const dr = d(l.baseDebit.toString());
+          const cr = d(l.baseCredit.toString());
+          const lineAmt = dr.gte(cr) ? dr : cr;
+          if (lineAmt.lte(0)) continue;
           const bucket = amtByAccount.get(l.accountId) ?? {
             accountName: `${l.account.code} — ${l.account.name}`,
             amounts: [],
@@ -1003,20 +1006,22 @@ export async function buildSuiteReport(params: SuiteReportParams) {
       const rsfOutliers = Array.from(amtByAccount.values())
         .filter((b) => b.amounts.length >= 2)
         .map((b) => {
-          const sorted = [...b.amounts].sort((x, y) => y - x);
-          const maxAmt = sorted[0] ?? 0;
-          const secondAmt = sorted[1] ?? 1;
-          const rsf = secondAmt > 0 ? maxAmt / secondAmt : 1;
+          const sorted = [...b.amounts].sort((x, y) => y.comparedTo(x));
+          const maxAmt = sorted[0] ?? d(0);
+          const secondAmt = sorted[1] ?? d(1);
+          const rsf = secondAmt.gt(0) ? maxAmt.dividedBy(secondAmt) : d(1);
           return {
             account: b.accountName,
-            maxAmount: toMoneyString(String(maxAmt)),
-            secondHighest: toMoneyString(String(secondAmt)),
+            maxAmount: toMoneyString(maxAmt),
+            secondHighest: toMoneyString(secondAmt),
             rsfRatio: rsf.toFixed(2),
+            _rsfDec: rsf,
             txCount: b.amounts.length,
           };
         })
-        .filter((r) => Number(r.rsfRatio) >= 2)
-        .sort((a, b) => Number(b.rsfRatio) - Number(a.rsfRatio));
+        .filter((r) => r._rsfDec.gte(2))
+        .sort((a, b) => b._rsfDec.comparedTo(a._rsfDec))
+        .map(({ _rsfDec: _ignored, ...rest }) => rest);
 
       const repeatedTransactions = Array.from(repeatedMap.values())
         .filter((r) => r.count >= 2)
@@ -1035,15 +1040,15 @@ export async function buildSuiteReport(params: SuiteReportParams) {
       const highestVouchers = [...vouchers]
         .map((v) => ({
           v,
-          amt: v.lines.reduce((s, l) => s + Number(l.baseDebit.toString()), 0),
+          amt: v.lines.reduce((s, l) => s.plus(d(l.baseDebit.toString())), d(0)),
         }))
-        .sort((a, b) => b.amt - a.amt)
+        .sort((a, b) => b.amt.comparedTo(a.amt))
         .slice(0, 10)
         .map(({ v, amt }) => ({
           voucherNumber: v.voucherNumber,
           type: v.voucherType,
           date: v.postingDate.toISOString().slice(0, 10),
-          amount: toMoneyString(amt.toFixed(2)),
+          amount: toMoneyString(amt),
           href: `/accounting/vouchers/new?editId=${v.id}`,
         }));
 
@@ -1085,15 +1090,20 @@ export async function buildSuiteReport(params: SuiteReportParams) {
           const st = agg.get(it.id);
           const qty = st?.qty ?? d(0);
           const val = st?.value.gte(0) ? st.value : d(0);
-          return { sku: it.sku, name: it.name, qty: toDbDecimal(qty), valueNum: Number(val.toFixed(2)), value: toMoneyString(val.toFixed(2)) };
+          return { sku: it.sku, name: it.name, qty: toDbDecimal(qty), valueDec: val, value: toMoneyString(val) };
         })
-        .sort((a, b) => b.valueNum - a.valueNum);
-      const totalVal = valued.reduce((s, x) => s + x.valueNum, 0) || 1;
-      let running = 0;
+        .sort((a, b) => b.valueDec.comparedTo(a.valueDec));
+      const sumVal = valued.reduce((s, x) => s.plus(x.valueDec), d(0));
+      const totalValDenom = sumVal.gt(0) ? sumVal : d(1);
+      let running = d(0);
       const abcItems = valued.map((v) => {
-        running += v.valueNum;
-        const cumPct = (running / totalVal) * 100;
-        const category = cumPct <= 80 ? "A (Top 80% Value)" : cumPct <= 95 ? "B (Next 15%)" : "C (Bottom 5%)";
+        running = running.plus(v.valueDec);
+        const cumPct = running.dividedBy(totalValDenom).times(100);
+        const category = cumPct.lte(80)
+          ? "A (Top 80% Value)"
+          : cumPct.lte(95)
+          ? "B (Next 15%)"
+          : "C (Bottom 5%)";
         return { sku: v.sku, name: v.name, qty: v.qty, value: v.value, cumulativePct: `${cumPct.toFixed(1)}%`, abcClass: category };
       });
       return {
@@ -1101,7 +1111,7 @@ export async function buildSuiteReport(params: SuiteReportParams) {
         title: "Inventory ABC Pareto Classification",
         summary: {
           totalItems: abcItems.length,
-          totalInventoryValue: toMoneyString(totalVal.toFixed(2)),
+          totalInventoryValue: toMoneyString(sumVal),
           classACount: abcItems.filter((i) => i.abcClass.startsWith("A")).length,
         },
         abcItems,
