@@ -248,7 +248,10 @@ function FollowUpFormBlock({
         {block.fields.map((field) => {
           const inputId = `${block.formId}_${field.name}`;
           return (
-            <div key={field.name} className="space-y-1">
+            <div
+              key={field.name}
+              className={cn("space-y-1", field.type === "textarea" && "sm:col-span-2")}
+            >
               <Label htmlFor={inputId}>
                 {field.label}
                 {field.required && <span className="ml-0.5 text-destructive">*</span>}
@@ -267,6 +270,17 @@ function FollowUpFormBlock({
                     </option>
                   ))}
                 </Select>
+              ) : field.type === "textarea" ? (
+                <textarea
+                  id={inputId}
+                  rows={3}
+                  required={field.required}
+                  disabled={submitted}
+                  placeholder={field.placeholder}
+                  value={values[field.name] ?? ""}
+                  onChange={(e) => setValues((prev) => ({ ...prev, [field.name]: e.target.value }))}
+                  className="erp-scroll w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs text-foreground shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                />
               ) : (
                 <Input
                   id={inputId}

@@ -183,11 +183,18 @@ export class DeterministicToolConnection implements ConnectionStrategy {
       };
     }
 
-    // 2) Pasted CSV / Tally XML / Invoice text block
+    // 2) Pasted CSV / Tally XML / Multi-line Invoice, Bill, POS Receipt, or Dr/Cr Voucher block
+    const lineCount = q.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+    const looksLikePastedDocument =
+      lineCount >= 3 &&
+      (/\b(?:Invoice\s*No|Bill\s*No|POS\s*Receipt|POS\s*Sale|Grand\s*Total|Subtotal|Taxable\s*Value)\b/i.test(q) ||
+        (/^(?:Dr\.?|Debit)\b/im.test(q) && /^(?:Cr\.?|Credit)\b/im.test(q)));
+
     if (
       q.includes("<TALLYMESSAGE") ||
       q.includes("<ENVELOPE") ||
-      (q.includes(",") && q.split(/\r?\n/).length >= 3 && /name|code|date|amount|debit|credit/i.test(q.split(/\r?\n/)[0]))
+      (q.includes(",") && q.split(/\r?\n/).length >= 3 && /name|code|date|amount|debit|credit/i.test(q.split(/\r?\n/)[0])) ||
+      looksLikePastedDocument
     ) {
       return {
         mode: "DETERMINISTIC",
@@ -370,11 +377,8 @@ export class DeterministicToolConnection implements ConnectionStrategy {
       };
     }
 
-    // 8) Post Voucher (Write -> stages Dry-Run preview or renders inline follow-up form)
+    // 8) Post Voucher (Write -> single-pair OR multi-line compound Dr/Cr)
     if (/\b(post|create|record|enter)\b.*\b(voucher|journal|payment\s*voucher|receipt\s*voucher|contra)\b/i.test(lower)) {
-      const amount = extractAmount(q);
-      const dr = extractQuotedOrAfter(q, /\b(?:dr|debit)\s+([A-Za-z0-9 &_-]{2,40}?)(?=\s+(?:cr|credit|for|₹|\$|£|€|\d)|$)/i);
-      const cr = extractQuotedOrAfter(q, /\b(?:cr|credit)\s+([A-Za-z0-9 &_-]{2,40}?)(?=\s+(?:for|narration|memo|₹|\$|£|€|\d)|$)/i);
       const vType = /contra/i.test(lower)
         ? "CONTRA"
         : /payment/i.test(lower)
@@ -382,6 +386,37 @@ export class DeterministicToolConnection implements ConnectionStrategy {
           : /receipt/i.test(lower)
             ? "RECEIPT"
             : "JOURNAL";
+
+      // Check for compound multi-line Dr/Cr mentions in prompt (e.g. "Dr Rent 5000, Dr Electricity 2000, Cr Bank 7000")
+      const compoundMatches = Array.from(
+        q.matchAll(/\b(dr\.?|debit|cr\.?|credit)\s+([A-Za-z0-9 &_-]{2,40}?)\s+(?:for\s+)?(?:INR|USD|GBP|EUR|AED|₹|\$|£|€|Rs\.?)?\s*([\d,]+(?:\.\d{1,2})?)/gi)
+      );
+      if (compoundMatches.length >= 2) {
+        const lines = compoundMatches.map((m) => ({
+          side: /^c/i.test(m[1]) ? "CREDIT" : "DEBIT",
+          account: m[2].trim(),
+          amount: Number(m[3].replace(/,/g, "")),
+        }));
+        return {
+          mode: "DETERMINISTIC",
+          toolCalls: [
+            {
+              toolName: "post_voucher",
+              args: {
+                voucher_type: vType,
+                lines,
+                narration: q.slice(0, 140),
+              },
+            },
+          ],
+          estimatedInputTokens: inputTokens,
+          estimatedOutputTokens: 80,
+        };
+      }
+
+      const amount = extractAmount(q);
+      const dr = extractQuotedOrAfter(q, /\b(?:dr|debit)\s+([A-Za-z0-9 &_-]{2,40}?)(?=\s+(?:cr|credit|for|₹|\$|£|€|\d)|$)/i);
+      const cr = extractQuotedOrAfter(q, /\b(?:cr|credit)\s+([A-Za-z0-9 &_-]{2,40}?)(?=\s+(?:for|narration|memo|₹|\$|£|€|\d)|$)/i);
 
       if (amount && dr && cr) {
         return {
@@ -405,7 +440,7 @@ export class DeterministicToolConnection implements ConnectionStrategy {
 
       return {
         mode: "DETERMINISTIC",
-        replyText: "Complete the balanced double-entry voucher details below. PrimeBot will run a live Dr/Cr & period-lock preview before posting:",
+        replyText: "Complete the balanced double-entry voucher below (supports 2-line or compound multi-line Dr/Cr entries). PrimeBot validates Dr === Cr and period locks before posting:",
         toolCalls: [],
         followUpBlocks: [
           {
@@ -430,11 +465,19 @@ export class DeterministicToolConnection implements ConnectionStrategy {
                   { value: "CREDIT_NOTE", label: "Credit Note" },
                 ],
               },
-              { name: "debit_account", label: "Debit Ledger (Name or Code)", type: "text", required: true, defaultValue: dr ?? "", placeholder: "e.g. Office Expenses or Cash" },
-              { name: "credit_account", label: "Credit Ledger (Name or Code)", type: "text", required: true, defaultValue: cr ?? "", placeholder: "e.g. Bank Account" },
-              { name: "amount", label: `Amount (${ctx.organization.baseCurrencyCode})`, type: "number", required: true, defaultValue: amount ? String(amount) : "" },
               { name: "posting_date", label: "Posting Date", type: "date", defaultValue: new Date().toISOString().slice(0, 10) },
               { name: "narration", label: "Narration / Memo", type: "text", placeholder: "Monthly rent / settlement" },
+              { name: "reference_number", label: "Reference # (Optional)", type: "text", placeholder: "REF-001" },
+              {
+                name: "lines_text",
+                label: "Double-Entry Lines (DR/CR | Ledger | Amount — 2 or more lines)",
+                type: "textarea",
+                required: true,
+                defaultValue: dr && cr && amount
+                  ? `DR | ${dr} | ${amount}\nCR | ${cr} | ${amount}`
+                  : "DR | Office Expenses | 10000\nCR | Bank Account | 10000",
+                placeholder: "DR | Office Rent | 8000\nDR | Input GST | 1440\nCR | Bank Account | 9440",
+              },
             ],
           },
         ],
@@ -443,10 +486,165 @@ export class DeterministicToolConnection implements ConnectionStrategy {
       };
     }
 
+    // 8b) Retail POS Shift Open / Close & POS Checkout Sale
+    if (/\b(open|start)\b.*\bpos\s*shift\b|\bopen\s*shift\b/i.test(lower)) {
+      const floatMatch = q.match(
+        /\b(?:float|opening\s*float|cash|with|of)\s*(?:INR|USD|GBP|EUR|AED|₹|\$|£|€|Rs\.?)?\s*([\d,]+(?:\.\d{1,2})?)\b/i
+      );
+      const openingFloat = floatMatch ? Number(floatMatch[1].replace(/,/g, "")) : extractAmount(q.replace(/\b[A-Z]+-[A-Z0-9-]+\b/g, ""));
+      const terminal = extractQuotedOrAfter(q, /\b(?:on|terminal)\s+["']?([A-Za-z0-9 _-]{2,40}?)["']?(?=\s+(?:with|float|₹|\$|£|€|\d)|$)/i);
+      if (openingFloat !== null && Number.isFinite(openingFloat)) {
+        return {
+          mode: "DETERMINISTIC",
+          toolCalls: [
+            {
+              toolName: "open_pos_shift",
+              args: {
+                ...(terminal ? { terminal } : {}),
+                opening_float: openingFloat,
+              },
+            },
+          ],
+          estimatedInputTokens: inputTokens,
+          estimatedOutputTokens: 60,
+        };
+      }
+      return {
+        mode: "DETERMINISTIC",
+        replyText: "Enter the POS terminal and opening cash drawer float to open a cashier shift:",
+        toolCalls: [],
+        followUpBlocks: [
+          {
+            type: "follow_up_form",
+            formId: `open_pos_shift_${Date.now()}`,
+            title: "Open Retail POS Shift",
+            description: `Target company: ${ctx.organization.name} (${ctx.organization.baseCurrencyCode})`,
+            toolName: "open_pos_shift",
+            fields: [
+              { name: "terminal", label: "POS Terminal (Optional — auto-selects primary)", type: "text", defaultValue: terminal ?? "", placeholder: "e.g. POS-MAIN-01" },
+              { name: "opening_float", label: `Opening Cash Float (${ctx.organization.baseCurrencyCode})`, type: "number", required: true, defaultValue: "5000" },
+            ],
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 70,
+      };
+    }
+
+    if (/\b(close|end|reconcile)\b.*\bpos\s*shift\b|\bclose\s*shift\b/i.test(lower)) {
+      const closeMatch = q.match(
+        /\b(?:float|closing\s*float|cash|with|of|counted)\s*(?:INR|USD|GBP|EUR|AED|₹|\$|£|€|Rs\.?)?\s*([\d,]+(?:\.\d{1,2})?)\b/i
+      );
+      const closingFloat = closeMatch ? Number(closeMatch[1].replace(/,/g, "")) : extractAmount(q.replace(/\b[A-Z]+-[A-Z0-9-]+\b/g, ""));
+      if (closingFloat !== null && Number.isFinite(closingFloat)) {
+        return {
+          mode: "DETERMINISTIC",
+          toolCalls: [{ toolName: "close_pos_shift", args: { closing_float: closingFloat } }],
+          estimatedInputTokens: inputTokens,
+          estimatedOutputTokens: 60,
+        };
+      }
+      return {
+        mode: "DETERMINISTIC",
+        replyText: "Enter the counted cash in the drawer to reconcile expected cash and close the active POS shift:",
+        toolCalls: [],
+        followUpBlocks: [
+          {
+            type: "follow_up_form",
+            formId: `close_pos_shift_${Date.now()}`,
+            title: "Close & Reconcile POS Shift",
+            description: `Computes Opening Float + Cash Sales vs Counted Cash variance in ${ctx.organization.baseCurrencyCode}.`,
+            toolName: "close_pos_shift",
+            fields: [
+              { name: "closing_float", label: `Counted Closing Cash (${ctx.organization.baseCurrencyCode})`, type: "number", required: true, placeholder: "e.g. 12500" },
+            ],
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 70,
+      };
+    }
+
+    if (/\b(create|post|record|enter|ring\s*up|checkout|bill)\b.*\b(pos\s*(sale|entry|entries|invoice|receipt|checkout|order)|retail\s*sale)\b|\bpos\s*(checkout|sale)\b/i.test(lower)) {
+      const amount = extractAmount(q);
+      const skuMatch = q.match(/\b(?:sku|item|code)\s*[:#-]?\s*([A-Z0-9_-]{3,24})\b/i);
+      const tender =
+        /\bupi\b/i.test(lower)
+          ? "UPI"
+          : /\bcard\b/i.test(lower)
+            ? "CARD"
+            : /\bwallet\b/i.test(lower)
+              ? "WALLET"
+              : /\bbank\b/i.test(lower)
+                ? "BANK_TRANSFER"
+                : "CASH";
+      const defaultTax = ctx.organization.activeTaxRegime === "INDIA_GST" ? "18" : "0";
+
+      return {
+        mode: "DETERMINISTIC",
+        replyText: "Complete the Retail POS cart and tender splits below. PrimeBot will preview the balanced POS voucher, multi-rate tax snapshot, and Store godown stock deduction before posting:",
+        toolCalls: [],
+        followUpBlocks: [
+          {
+            type: "follow_up_form",
+            formId: `create_pos_sale_${Date.now()}`,
+            title: "Stage Retail POS Checkout",
+            description: `Posts PosInvoice + balanced POS Voucher + thermal receipt + Store stock OUT in ${ctx.organization.name}.`,
+            toolName: "create_pos_sale",
+            fields: [
+              { name: "customer", label: "Customer (Optional — blank for Walk-In)", type: "text", placeholder: "Walk-In Customer" },
+              {
+                name: "tender_method",
+                label: "Primary Tender (if not splitting)",
+                type: "select",
+                defaultValue: tender,
+                options: [
+                  { value: "CASH", label: "Cash" },
+                  { value: "UPI", label: "UPI" },
+                  { value: "CARD", label: "Card" },
+                  { value: "WALLET", label: "Wallet" },
+                  { value: "BANK_TRANSFER", label: "Bank Transfer" },
+                ],
+              },
+              {
+                name: "payments_text",
+                label: "Split Tenders (Optional — e.g. CASH: 500, UPI: 680)",
+                type: "text",
+                placeholder: "Leave blank to pay full total via Primary Tender",
+              },
+              {
+                name: "deduct_stock",
+                label: "Store Inventory Deduction",
+                type: "select",
+                defaultValue: "true",
+                options: [
+                  { value: "true", label: "Yes — Deduct matched SKUs from Store" },
+                  { value: "false", label: "No — Accounting & Receipt only" },
+                ],
+              },
+              {
+                name: "lines_text",
+                label: "POS Cart Items (SKU? | Description | Qty | UnitPrice | Tax%)",
+                type: "textarea",
+                required: true,
+                defaultValue: skuMatch
+                  ? `${skuMatch[1]} | Retail Item | 1 | ${amount ?? 1000} | ${defaultTax}`
+                  : `Retail Counter Item | 1 | ${amount ?? 1000} | ${defaultTax}`,
+                placeholder: "FG-ENCL-01 | Steel Enclosure | 2 | 1500 | 18",
+              },
+            ],
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 90,
+      };
+    }
+
     // 9) Create Sales Invoice
     if (/\b(create|post|raise|generate|issue)\b.*\b(sales\s*)?invoice\b/i.test(lower)) {
       const customer = extractQuotedOrAfter(q, /(?:for|to)\s+["']?([A-Za-z0-9 &.,'-]{2,50}?)["']?(?=\s+(?:for|amount|of|₹|\$|£|€|\d)|$)/i);
       const amount = extractAmount(q);
+      const defaultTax = ctx.organization.activeTaxRegime === "INDIA_GST" ? "18" : "0";
       if (customer && amount) {
         return {
           mode: "DETERMINISTIC",
@@ -458,7 +656,7 @@ export class DeterministicToolConnection implements ConnectionStrategy {
                 description: "Services / Goods",
                 quantity: 1,
                 unit_price: amount,
-                tax_rate_pct: ctx.organization.activeTaxRegime === "INDIA_GST" ? 18 : 0,
+                tax_rate_pct: Number(defaultTax),
               },
             },
           ],
@@ -468,7 +666,7 @@ export class DeterministicToolConnection implements ConnectionStrategy {
       }
       return {
         mode: "DETERMINISTIC",
-        replyText: "Fill in the sales invoice details below to preview the exact tax split and AR/Revenue Dr/Cr posting:",
+        replyText: "Fill in the sales invoice details below (supports single or multi-line items and optional auto-creation of new customers) to preview the exact tax split and AR/Revenue Dr/Cr posting:",
         toolCalls: [],
         followUpBlocks: [
           {
@@ -479,10 +677,26 @@ export class DeterministicToolConnection implements ConnectionStrategy {
             toolName: "create_sales_invoice",
             fields: [
               { name: "customer", label: "Customer (Name or Code)", type: "text", required: true, defaultValue: customer ?? "", placeholder: "e.g. Acme Corp" },
-              { name: "description", label: "Line Description", type: "text", required: true, defaultValue: "Consulting & Software Services" },
-              { name: "quantity", label: "Quantity", type: "number", required: true, defaultValue: "1" },
-              { name: "unit_price", label: `Unit Price (${ctx.organization.baseCurrencyCode})`, type: "number", required: true, defaultValue: amount ? String(amount) : "" },
-              { name: "tax_rate_pct", label: "Tax Rate (%)", type: "number", defaultValue: ctx.organization.activeTaxRegime === "INDIA_GST" ? "18" : "0" },
+              { name: "invoice_date", label: "Invoice Date", type: "date", defaultValue: new Date().toISOString().slice(0, 10) },
+              {
+                name: "auto_create_party",
+                label: "If Customer Missing",
+                type: "select",
+                defaultValue: "false",
+                options: [
+                  { value: "false", label: "Match existing Customer" },
+                  { value: "true", label: "Auto-create new Customer on approval" },
+                ],
+              },
+              { name: "party_tax_id", label: "Customer Tax ID (Optional)", type: "text", placeholder: "GSTIN / VAT / EIN" },
+              {
+                name: "lines_text",
+                label: "Invoice Lines (Description | Qty | UnitPrice | Tax% | HSN?)",
+                type: "textarea",
+                required: true,
+                defaultValue: `Consulting & Software Services | 1 | ${amount ?? 10000} | ${defaultTax}`,
+                placeholder: "Implementation | 1 | 25000 | 18 | 998314\nAnnual Support | 1 | 10000 | 18 | 998314",
+              },
             ],
           },
         ],
@@ -495,6 +709,7 @@ export class DeterministicToolConnection implements ConnectionStrategy {
     if (/\b(create|post|record|enter)\b.*\b(vendor\s*)?bill\b/i.test(lower)) {
       const vendor = extractQuotedOrAfter(q, /(?:from|for)\s+["']?([A-Za-z0-9 &.,'-]{2,50}?)["']?(?=\s+(?:for|amount|of|₹|\$|£|€|\d)|$)/i);
       const amount = extractAmount(q);
+      const defaultTax = ctx.organization.activeTaxRegime === "INDIA_GST" ? "18" : "0";
       if (vendor && amount) {
         return {
           mode: "DETERMINISTIC",
@@ -506,7 +721,7 @@ export class DeterministicToolConnection implements ConnectionStrategy {
                 description: "Vendor Supplies / Services",
                 quantity: 1,
                 unit_price: amount,
-                tax_rate_pct: ctx.organization.activeTaxRegime === "INDIA_GST" ? 18 : 0,
+                tax_rate_pct: Number(defaultTax),
               },
             },
           ],
@@ -516,7 +731,7 @@ export class DeterministicToolConnection implements ConnectionStrategy {
       }
       return {
         mode: "DETERMINISTIC",
-        replyText: "Provide the vendor bill details below for dry-run Expense / Input Tax / AP verification:",
+        replyText: "Provide the vendor bill details below (supports multi-line items & auto-creating new vendors) for dry-run Expense / Input Tax / AP verification:",
         toolCalls: [],
         followUpBlocks: [
           {
@@ -527,10 +742,26 @@ export class DeterministicToolConnection implements ConnectionStrategy {
             toolName: "create_vendor_bill",
             fields: [
               { name: "vendor", label: "Vendor (Name or Code)", type: "text", required: true, defaultValue: vendor ?? "" },
-              { name: "description", label: "Expense / Item Description", type: "text", required: true, defaultValue: "Operating Supplies" },
-              { name: "unit_price", label: `Amount (${ctx.organization.baseCurrencyCode})`, type: "number", required: true, defaultValue: amount ? String(amount) : "" },
-              { name: "tax_rate_pct", label: "Tax Rate (%)", type: "number", defaultValue: ctx.organization.activeTaxRegime === "INDIA_GST" ? "18" : "0" },
               { name: "vendor_invoice_ref", label: "Vendor Invoice Ref #", type: "text", placeholder: "INV-2026-009" },
+              { name: "bill_date", label: "Bill Date", type: "date", defaultValue: new Date().toISOString().slice(0, 10) },
+              {
+                name: "auto_create_party",
+                label: "If Vendor Missing",
+                type: "select",
+                defaultValue: "false",
+                options: [
+                  { value: "false", label: "Match existing Vendor" },
+                  { value: "true", label: "Auto-create new Vendor on approval" },
+                ],
+              },
+              {
+                name: "lines_text",
+                label: "Bill Lines (Description | Qty | UnitPrice | Tax% | HSN?)",
+                type: "textarea",
+                required: true,
+                defaultValue: `Operating Supplies | 1 | ${amount ?? 5000} | ${defaultTax}`,
+                placeholder: "Raw Steel Sheets | 10 | 1200 | 18 | 7208\nFreight Charges | 1 | 800 | 5 | 9965",
+              },
             ],
           },
         ],
@@ -755,8 +986,8 @@ export class DeterministicToolConnection implements ConnectionStrategy {
           "",
           "Here is what I can do right now — **100% free with zero API keys** (or enhanced with optional BYOK Gemini):",
           "- **Executive CFO Analytics**: Ask for a *CFO Health Brief*, *P&L & Indirect Cash Flow*, *DSO/DPO & Runway*, or *Scan Anomalies*.",
-          "- **All 14 ERP Modules**: Query or stage actions across Accounting, Banking, Sales/O2C, Purchases/P2P, Spend, Inventory/WMS, Manufacturing/MRP, Projects, Payroll, Contributions, and Statutory Compliance.",
-          "- **Universal Data Ingestion**: Drag & drop CSV, JSON, Tally XML, Zoho Contacts, Bank CSV, or Invoice/Receipt images & PDFs (up to 2.5 MB) — I verify the target company first.",
+          "- **All 14 ERP Modules + Full POS**: Query or stage multi-line Vouchers, Sales Invoices, Vendor Bills, Retail POS Shifts & Split-Tender Checkouts (with Store stock deduction), Banking, WMS, MRP, Projects, Payroll, and Compliance.",
+          "- **Universal Data Ingestion**: Drag & drop or paste CSV, JSON, Tally XML, Zoho Contacts, Bank CSV, or Invoice/Bill/POS Receipt/Voucher images & PDFs (up to 2.5 MB) — I verify the target company, extract multi-line items, and offer auto-creation of new parties.",
           "- **1-Click Formatted Exports**: Download any table or analytics report as **CSV**, multi-sheet **Excel (.xlsx)**, **JSON**, **Markdown**, or branded **Print/PDF**.",
           "- **Strict Safety Guardrails**: Every write action previews balanced Dr/Cr, RBAC, and period locks first and requires your 1-click **Approve & Post**.",
         ].join("\n"),

@@ -1960,7 +1960,7 @@ export const READ_TOOLS: ErpToolDefinition[] = [
         })
       );
 
-      // Attach a prefilled staging form so users can immediately push parsed files/invoices into the ERP
+      // Attach a prefilled staging form so users can immediately push parsed files/invoices/POS/vouchers into the ERP
       if (preview.kind === "DOCUMENT_DRAFT" && preview.documentDraft) {
         const draft = preview.documentDraft;
         const unitPrice = Number(draft.subtotal) > 0 ? draft.subtotal : draft.grandTotal;
@@ -1969,20 +1969,144 @@ export const READ_TOOLS: ErpToolDefinition[] = [
             ? d(draft.taxTotal).dividedBy(d(draft.subtotal)).times(100).toFixed(2)
             : "0";
 
-        if (draft.documentType === "SALES_INVOICE") {
+        const extractedLinesText =
+          draft.lineItems && draft.lineItems.length > 0
+            ? draft.lineItems
+                .map((l) =>
+                  [
+                    ...(l.itemCode ? [l.itemCode] : []),
+                    l.description,
+                    l.quantity,
+                    l.unitPrice,
+                    l.taxRatePct,
+                    ...(l.hsnSacCode ? [l.hsnSacCode] : []),
+                  ].join(" | ")
+                )
+                .join("\n")
+            : `${draft.lineItems?.[0]?.description ?? `Parsed from ${preview.fileName}`} | 1 | ${unitPrice} | ${taxRatePct}`;
+
+        // Check if extracted party already exists in active org so we can offer seamless auto-creation
+        const extractedPartyName = draft.vendorOrPartyName?.trim() ?? "";
+        const existingParty = extractedPartyName
+          ? await prisma.party.findFirst({
+              where: {
+                organizationId: ctx.organization.organizationId,
+                OR: [
+                  { code: { equals: extractedPartyName, mode: "insensitive" } },
+                  { name: { equals: extractedPartyName, mode: "insensitive" } },
+                  { name: { contains: extractedPartyName, mode: "insensitive" } },
+                ],
+              },
+              select: { id: true, name: true, code: true },
+            })
+          : null;
+
+        if (draft.documentType === "VOUCHER") {
+          const voucherLinesText =
+            draft.voucherLines && draft.voucherLines.length > 0
+              ? draft.voucherLines
+                  .map((v) => `${v.side === "CREDIT" ? "CR" : "DR"} | ${v.account} | ${v.amount}${v.narration ? ` | ${v.narration}` : ""}`)
+                  .join("\n")
+              : `DR | Office Expenses | ${draft.grandTotal}\nCR | Bank Account | ${draft.grandTotal}`;
+
+          blocks.push({
+            type: "follow_up_form",
+            formId: `ingest_voucher_${Date.now()}`,
+            title: `Stage Extracted ${draft.voucherType ?? "JOURNAL"} Voucher (${draft.voucherLines?.length ?? 2} lines)`,
+            description: `Review the extracted double-entry lines from "${preview.fileName}". PrimeBot validates Dr === Cr and period locks before posting.`,
+            toolName: "post_voucher",
+            fields: [
+              {
+                name: "voucher_type",
+                label: "Voucher Type",
+                type: "select",
+                required: true,
+                defaultValue: draft.voucherType ?? "JOURNAL",
+                options: [
+                  { value: "JOURNAL", label: "Journal (JV)" },
+                  { value: "PAYMENT", label: "Payment (PV)" },
+                  { value: "RECEIPT", label: "Receipt (RV)" },
+                  { value: "CONTRA", label: "Contra (CV)" },
+                  { value: "DEBIT_NOTE", label: "Debit Note" },
+                  { value: "CREDIT_NOTE", label: "Credit Note" },
+                ],
+              },
+              { name: "posting_date", label: "Posting Date", type: "date", defaultValue: draft.documentDate ?? new Date().toISOString().slice(0, 10) },
+              { name: "reference_number", label: "Ref #", type: "text", defaultValue: draft.documentNumber ?? "" },
+              { name: "narration", label: "Narration", type: "text", defaultValue: `Extracted from ${preview.fileName}` },
+              {
+                name: "lines_text",
+                label: "Double-Entry Lines (DR/CR | Ledger | Amount | Narration?)",
+                type: "textarea",
+                required: true,
+                defaultValue: voucherLinesText,
+              },
+            ],
+          });
+        } else if (draft.documentType === "POS_RECEIPT") {
+          const paymentsText =
+            draft.tenderSplits && draft.tenderSplits.length > 0
+              ? draft.tenderSplits.map((t) => `${t.method}: ${t.amount}`).join(", ")
+              : `CASH: ${draft.grandTotal}`;
+
+          blocks.push({
+            type: "follow_up_form",
+            formId: `ingest_pos_${Date.now()}`,
+            title: `Stage Extracted Retail POS Sale (${draft.lineItems?.length ?? 1} item${(draft.lineItems?.length ?? 1) > 1 ? "s" : ""})`,
+            description: `Review POS cart lines and tender splits from "${preview.fileName}". Posts PosInvoice, balanced POS Voucher, and deducts matched SKUs.`,
+            toolName: "create_pos_sale",
+            fields: [
+              { name: "customer", label: "Customer (Optional — leave blank for Walk-In)", type: "text", defaultValue: existingParty?.name ?? "" },
+              { name: "payments_text", label: "Tender Splits (e.g. CASH: 500, UPI: 680)", type: "text", required: true, defaultValue: paymentsText },
+              {
+                name: "lines_text",
+                label: "POS Cart Lines (SKU? | Description | Qty | UnitPrice | Tax%)",
+                type: "textarea",
+                required: true,
+                defaultValue: extractedLinesText,
+              },
+              {
+                name: "deduct_stock",
+                label: "Deduct Store Inventory",
+                type: "select",
+                defaultValue: "true",
+                options: [
+                  { value: "true", label: "Yes — Deduct matched SKUs from Store Godown" },
+                  { value: "false", label: "No — Accounting & Receipt Only" },
+                ],
+              },
+            ],
+          });
+        } else if (draft.documentType === "SALES_INVOICE") {
           blocks.push({
             type: "follow_up_form",
             formId: `ingest_sales_inv_${Date.now()}`,
-            title: "Stage Extracted Sales Invoice for Approval",
-            description: `Review extracted fields from "${preview.fileName}" and generate a balanced AR/Revenue dry-run preview.`,
+            title: `Stage Extracted Sales Invoice (${draft.lineItems?.length ?? 1} line${(draft.lineItems?.length ?? 1) > 1 ? "s" : ""})`,
+            description: existingParty
+              ? `Matched existing Customer **${existingParty.name}** (${existingParty.code}). Review lines from "${preview.fileName}" for AR/Revenue/Tax preview.`
+              : `Customer "${extractedPartyName || "New Customer"}" is not yet in your directory — enable Auto-Create to register and post in one approval.`,
             toolName: "create_sales_invoice",
             fields: [
-              { name: "customer", label: "Customer (Name or Code)", type: "text", required: true, defaultValue: draft.vendorOrPartyName ?? "" },
-              { name: "description", label: "Description", type: "text", required: true, defaultValue: draft.lineItems?.[0]?.description ?? `Parsed from ${preview.fileName}` },
-              { name: "quantity", label: "Quantity", type: "number", required: true, defaultValue: draft.lineItems?.[0]?.quantity ?? "1" },
-              { name: "unit_price", label: `Subtotal (${draft.currencyCode})`, type: "number", required: true, defaultValue: unitPrice },
-              { name: "tax_rate_pct", label: "Tax Rate (%)", type: "number", defaultValue: taxRatePct },
+              { name: "customer", label: "Customer (Name or Code)", type: "text", required: true, defaultValue: existingParty?.name ?? extractedPartyName },
               { name: "invoice_date", label: "Invoice Date", type: "date", defaultValue: draft.documentDate ?? new Date().toISOString().slice(0, 10) },
+              { name: "party_tax_id", label: "Customer Tax ID (GSTIN/PAN/VAT/EIN)", type: "text", defaultValue: draft.taxId ?? "" },
+              {
+                name: "auto_create_party",
+                label: "If Customer Missing",
+                type: "select",
+                defaultValue: existingParty ? "false" : "true",
+                options: [
+                  { value: "true", label: "Auto-create new Customer on approval" },
+                  { value: "false", label: "Require existing Customer only" },
+                ],
+              },
+              {
+                name: "lines_text",
+                label: "Invoice Lines (Description | Qty | UnitPrice | Tax% | HSN?)",
+                type: "textarea",
+                required: true,
+                defaultValue: extractedLinesText,
+              },
             ],
           });
         } else if (draft.documentType === "EXPENSE_RECEIPT") {
@@ -2003,16 +2127,33 @@ export const READ_TOOLS: ErpToolDefinition[] = [
           blocks.push({
             type: "follow_up_form",
             formId: `ingest_vendor_bill_${Date.now()}`,
-            title: "Stage Extracted Vendor Bill for Approval",
-            description: `Review extracted vendor bill fields from "${preview.fileName}" and generate an Expense/AP dry-run preview.`,
+            title: `Stage Extracted Vendor Bill (${draft.lineItems?.length ?? 1} line${(draft.lineItems?.length ?? 1) > 1 ? "s" : ""})`,
+            description: existingParty
+              ? `Matched existing Vendor **${existingParty.name}** (${existingParty.code}). Review lines from "${preview.fileName}" for Expense/Input-Tax/AP preview.`
+              : `Vendor "${extractedPartyName || "New Vendor"}" is not yet in your directory — enable Auto-Create to register and post in one approval.`,
             toolName: "create_vendor_bill",
             fields: [
-              { name: "vendor", label: "Vendor (Name or Code)", type: "text", required: true, defaultValue: draft.vendorOrPartyName ?? "" },
-              { name: "description", label: "Description", type: "text", required: true, defaultValue: draft.lineItems?.[0]?.description ?? `Parsed from ${preview.fileName}` },
-              { name: "unit_price", label: `Taxable Amount (${draft.currencyCode})`, type: "number", required: true, defaultValue: unitPrice },
-              { name: "tax_rate_pct", label: "Tax Rate (%)", type: "number", defaultValue: taxRatePct },
+              { name: "vendor", label: "Vendor (Name or Code)", type: "text", required: true, defaultValue: existingParty?.name ?? extractedPartyName },
               { name: "vendor_invoice_ref", label: "Vendor Ref #", type: "text", defaultValue: draft.documentNumber ?? "" },
               { name: "bill_date", label: "Bill Date", type: "date", defaultValue: draft.documentDate ?? new Date().toISOString().slice(0, 10) },
+              { name: "party_tax_id", label: "Vendor Tax ID (GSTIN/PAN/VAT/EIN)", type: "text", defaultValue: draft.taxId ?? "" },
+              {
+                name: "auto_create_party",
+                label: "If Vendor Missing",
+                type: "select",
+                defaultValue: existingParty ? "false" : "true",
+                options: [
+                  { value: "true", label: "Auto-create new Vendor on approval" },
+                  { value: "false", label: "Require existing Vendor only" },
+                ],
+              },
+              {
+                name: "lines_text",
+                label: "Bill Lines (Description | Qty | UnitPrice | Tax% | HSN?)",
+                type: "textarea",
+                required: true,
+                defaultValue: extractedLinesText,
+              },
             ],
           });
         }

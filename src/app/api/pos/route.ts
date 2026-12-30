@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { requireSession } from "@/lib/auth/session";
+import { handleApiError } from "@/lib/api/error-handler";
+import { assertTenantOwnership } from "@/lib/bot/company-guard";
 import { checkoutPosSale, closePosShift, openPosShift } from "@/lib/erp/pos-service";
 
 export async function GET() {
@@ -33,10 +35,7 @@ export async function GET() {
 
     return NextResponse.json({ terminals, shifts, invoices });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to load POS data" }, { status: 500 });
+    return handleApiError(error, "Failed to load POS data");
   }
 }
 
@@ -56,6 +55,14 @@ export async function POST(req: Request) {
         taxAccountId: z.string().min(1),
       });
       const input = schema.parse(body);
+      await assertTenantOwnership(session.organizationId, {
+        accountIds: [
+          input.cashAccountId,
+          input.bankAccountId,
+          input.salesAccountId,
+          input.taxAccountId,
+        ],
+      });
       const terminal = await prisma.posTerminal.create({
         data: {
           organizationId: session.organizationId,
@@ -96,6 +103,7 @@ export async function POST(req: Request) {
         organizationId: session.organizationId,
         shiftId: input.shiftId,
         closingFloat: input.closingFloat,
+        actorId: session.userId,
       });
       return NextResponse.json({ shift });
     }
@@ -105,10 +113,13 @@ export async function POST(req: Request) {
         terminalId: z.string().min(1),
         shiftId: z.string().min(1),
         customerId: z.string().nullable().optional(),
+        godownId: z.string().nullable().optional(),
+        deductStock: z.boolean().optional(),
         lines: z
           .array(
             z.object({
               itemCode: z.string().nullable().optional(),
+              hsnSacCode: z.string().nullable().optional(),
               description: z.string().min(1),
               quantity: z.string().min(1),
               unitPrice: z.string().min(1),
@@ -137,15 +148,6 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ error: "Unsupported POS action" }, { status: 400 });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.errors[0]?.message }, { status: 400 });
-    }
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "POS operation failed" },
-      { status: 400 }
-    );
+    return handleApiError(error, "POS operation failed");
   }
 }

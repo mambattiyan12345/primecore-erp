@@ -36,6 +36,11 @@ import { parseInlineMarkdown } from "@/lib/bot/inline-markdown";
 import { generateRawApiToken, hashApiToken, hasTokenScope } from "@/lib/bot/api-token";
 import { inspectUploadedData, validateAttachmentSize } from "@/lib/bot/ingestion";
 import { getErpTool } from "@/lib/bot/tool-registry";
+import {
+  parseCommercialLinesArg,
+  parsePosPaymentsArg,
+  parseVoucherLinesArg,
+} from "@/lib/bot/tools-write";
 import { MAX_ATTACHMENT_BYTES, type BotExecutionContext, type CompanyCandidate, type ExportDataset } from "@/lib/bot/types";
 import type { TrialBalanceRow } from "@/types/accounting";
 
@@ -1302,5 +1307,281 @@ describe("PrimeBot Live-Browser Polish: Inline Markdown & Zero-Key Entity Pre-fi
       taxId: null,
       email: null,
     });
+  });
+});
+
+describe("PrimeBot POS Write Tools, Multi-Line Extraction & Auto-Create Party", () => {
+  it("registers open_pos_shift, close_pos_shift, and create_pos_sale with ASK_USER policy and snake_case IDs", () => {
+    const writes = getWriteToolNames();
+    expect(writes).toContain("open_pos_shift");
+    expect(writes).toContain("close_pos_shift");
+    expect(writes).toContain("create_pos_sale");
+
+    const engine = createErpSafetyPolicyEngine();
+    for (const toolName of ["open_pos_shift", "close_pos_shift", "create_pos_sale"]) {
+      const decision = engine.evaluate(toolName, {}, { domain: "pos" });
+      expect(decision.decision).toBe("ASK_USER");
+    }
+    expect(validateToolCatalogIdentifiers().valid).toBe(true);
+  });
+
+  it("parses multi-line compound vouchers, multi-SKU commercial lines, and split POS tenders via decimal.js", () => {
+    const voucherLines = parseVoucherLinesArg({
+      lines_text: "DR | Office Rent | 8000\nDR | Input GST | 1440\nCR | Bank Account | 9440",
+    });
+    expect(voucherLines).toHaveLength(3);
+    expect(voucherLines[0]).toMatchObject({ account: "Office Rent", debit: "8000.00", credit: "0.00" });
+    expect(voucherLines[2]).toMatchObject({ account: "Bank Account", debit: "0.00", credit: "9440.00" });
+
+    const cartLines = parseCommercialLinesArg(
+      {
+        lines_text:
+          "FG-ENCL-01 | Steel Enclosure | 2 | 1500 | 18 | 8538\nPackaging Tape | 5 | 40 | 5 | 3919",
+      },
+      "18"
+    );
+    expect(cartLines).toHaveLength(2);
+    expect(cartLines[0]).toMatchObject({
+      itemCode: "FG-ENCL-01",
+      description: "Steel Enclosure",
+      quantity: "2.00",
+      unitPrice: "1500.00",
+      taxRatePct: "18.00",
+      hsnSacCode: "8538",
+    });
+    expect(cartLines[1]).toMatchObject({
+      itemCode: null,
+      description: "Packaging Tape",
+      quantity: "5.00",
+      unitPrice: "40.00",
+      taxRatePct: "5.00",
+      hsnSacCode: "3919",
+    });
+
+    const splits = parsePosPaymentsArg({ payments_text: "CASH: 1500, UPI: 2250" }, "3750.00");
+    expect(splits).toEqual([
+      { method: "CASH", amount: "1500.00", reference: undefined },
+      { method: "UPI", amount: "2250.00", reference: undefined },
+    ]);
+  });
+
+  it("extracts multi-line POS receipts, compound Dr/Cr vouchers, and multi-line sales invoices deterministically", () => {
+    const posDraft = deterministicParseDocumentText(
+      [
+        "Retail POS Receipt #POS-0042",
+        "Date: 2026-12-20",
+        "FG-ENCL-01 | Steel Enclosure | 2 | 1000 | 18",
+        "ACC-BOLT | Mounting Kit | 1 | 200 | 5",
+        "Cash: 1000",
+        "UPI: 1570",
+      ].join("\n"),
+      "INR"
+    );
+    expect(posDraft.documentType).toBe("POS_RECEIPT");
+    expect(posDraft.lineItems).toHaveLength(2);
+    expect(posDraft.subtotal).toBe("2200.00");
+    expect(posDraft.taxTotal).toBe("370.00");
+    expect(posDraft.grandTotal).toBe("2570.00");
+    expect(posDraft.tenderSplits).toEqual([
+      { method: "CASH", amount: "1000.00" },
+      { method: "UPI", amount: "1570.00" },
+    ]);
+
+    const voucherDraft = deterministicParseDocumentText(
+      [
+        "Journal Voucher #JV-99",
+        "Date: 2026-12-20",
+        "Dr Office Rent 8000",
+        "Dr Input GST 1440",
+        "Cr Bank Account 9440",
+      ].join("\n"),
+      "INR"
+    );
+    expect(voucherDraft.documentType).toBe("VOUCHER");
+    expect(voucherDraft.voucherType).toBe("JOURNAL");
+    expect(voucherDraft.voucherLines).toHaveLength(3);
+    expect(voucherDraft.grandTotal).toBe("9440.00");
+  });
+
+  it("routes POS shifts, POS checkout, compound vouchers, and pasted documents cleanly in DeterministicToolConnection", async () => {
+    const conn = new DeterministicToolConnection();
+    const ctx = makeMockCtx();
+
+    const openPlan = await conn.planTurn({
+      prompt: "Open POS shift on POS-MAIN-01 with float 5000",
+      history: [],
+      ctx,
+    });
+    expect(openPlan.toolCalls[0]).toMatchObject({
+      toolName: "open_pos_shift",
+      args: { opening_float: 5000 },
+    });
+
+    const closePlan = await conn.planTurn({
+      prompt: "Close POS shift with 12450",
+      history: [],
+      ctx,
+    });
+    expect(closePlan.toolCalls[0]).toMatchObject({
+      toolName: "close_pos_shift",
+      args: { closing_float: 12450 },
+    });
+
+    const posSalePlan = await conn.planTurn({
+      prompt: "Record POS sale for ₹1500 via UPI",
+      history: [],
+      ctx,
+    });
+    expect(posSalePlan.followUpBlocks?.[0]).toMatchObject({
+      type: "follow_up_form",
+      toolName: "create_pos_sale",
+    });
+
+    const compoundVoucherPlan = await conn.planTurn({
+      prompt: "Post journal voucher Dr Office Rent 8000, Dr Input GST 1440, Cr Bank Account 9440",
+      history: [],
+      ctx,
+    });
+    expect(compoundVoucherPlan.toolCalls[0]?.toolName).toBe("post_voucher");
+    expect(Array.isArray(compoundVoucherPlan.toolCalls[0]?.args.lines)).toBe(true);
+    expect((compoundVoucherPlan.toolCalls[0]?.args.lines as unknown[]).length).toBe(3);
+
+    const pastedPosPlan = await conn.planTurn({
+      prompt: "POS Receipt #POS-9\nFG-ENCL-01 | Enclosure | 1 | 1000 | 18\nCash: 500\nUPI: 680",
+      history: [],
+      ctx,
+    });
+    expect(pastedPosPlan.toolCalls[0]?.toolName).toBe("parse_uploaded_document");
+  });
+
+  it("validates balanced vs unbalanced compound vouchers in post_voucher.dryRun", async () => {
+    const tool = getErpTool("post_voucher")!;
+    const ctx = makeMockCtx();
+
+    vi.spyOn(prisma.ledgerAccount, "findFirst").mockImplementation((async (args: { where?: { OR?: Array<{ code?: { equals?: string }; name?: { equals?: string } }> } }) => {
+      const ref = String(args?.where?.OR?.[1]?.code?.equals ?? "").toLowerCase();
+      if (ref.includes("rent")) return { id: "acc_rent", code: "5100", name: "Office Rent", group: { nature: "EXPENSE" } };
+      if (ref.includes("gst")) return { id: "acc_gst", code: "1200", name: "Input GST", group: { nature: "ASSET" } };
+      return { id: "acc_bank", code: "1010", name: "HDFC Bank", group: { nature: "ASSET" } };
+    }) as never);
+    vi.spyOn(prisma.ledgerAccount, "count").mockResolvedValue(3);
+    vi.spyOn(prisma.accountingPeriod, "findFirst").mockResolvedValue(null);
+    vi.spyOn(prisma.recordLock, "findFirst").mockResolvedValue(null);
+
+    const preview = await tool.dryRun!(
+      {
+        voucher_type: "JOURNAL",
+        posting_date: "2026-12-20",
+        lines_text: "DR | Office Rent | 8000\nDR | Input GST | 1440\nCR | Bank | 9440",
+      },
+      ctx
+    );
+    expect(preview.totals).toEqual({ debit: "9440.00", credit: "9440.00", balanced: true });
+    expect(preview.checks.periodLockOk).toBe(true);
+    expect(preview.drCrLines).toHaveLength(3);
+
+    await expect(
+      tool.dryRun!(
+        {
+          voucher_type: "JOURNAL",
+          posting_date: "2026-12-20",
+          lines_text: "DR | Office Rent | 8000\nDR | Input GST | 1440\nCR | Bank | 9000",
+        },
+        ctx
+      )
+    ).rejects.toThrow(/unbalanced/i);
+  });
+
+  it("validates multi-line create_pos_sale balanced Dr/Cr preview and rejects tender mismatch", async () => {
+    const tool = getErpTool("create_pos_sale")!;
+    const ctx = makeMockCtx();
+
+    vi.spyOn(prisma.posShift, "findFirst").mockResolvedValue({
+      id: "shift_1",
+      organizationId: "org_in",
+      terminalId: "term_1",
+      status: "OPEN",
+      terminal: {
+        id: "term_1",
+        organizationId: "org_in",
+        code: "POS-MAIN-01",
+        name: "Factory Outlet Counter",
+        cashAccountId: "acc_cash",
+        bankAccountId: "acc_bank",
+        salesAccountId: "acc_sales",
+        taxAccountId: "acc_tax",
+      },
+    } as never);
+    vi.spyOn(prisma.posTerminal, "findFirst").mockResolvedValue({ id: "term_1" } as never);
+    vi.spyOn(prisma.accountingPeriod, "findFirst").mockResolvedValue(null);
+    vi.spyOn(prisma.recordLock, "findFirst").mockResolvedValue(null);
+    vi.spyOn(prisma.ledgerAccount, "findMany").mockResolvedValue([
+      { id: "acc_cash", code: "1001", name: "Cash in Hand" },
+      { id: "acc_bank", code: "1010", name: "HDFC Bank" },
+      { id: "acc_sales", code: "4001", name: "POS Retail Sales" },
+      { id: "acc_tax", code: "2100", name: "Output GST" },
+    ] as never);
+
+    // 2 * 1000 @ 18% = 2360; 1 * 200 @ 5% = 210 => Subtotal 2200, Tax 370, Grand Total 2570
+    const preview = await tool.dryRun!(
+      {
+        lines_text: "FG-ENCL-01 | Steel Enclosure | 2 | 1000 | 18\nACC-BOLT | Bolt Kit | 1 | 200 | 5",
+        payments_text: "CASH: 1000, UPI: 1570",
+      },
+      ctx
+    );
+    expect(preview.totals).toEqual({ debit: "2570.00", credit: "2570.00", balanced: true });
+    expect(preview.drCrLines).toHaveLength(4); // Dr Cash 1000, Dr Bank(UPI) 1570, Cr Sales 2200, Cr Tax 370
+    expect(preview.checks.rbacOk).toBe(true);
+
+    // Mismatched split tender (2500 !== 2570) must be rejected cleanly
+    await expect(
+      tool.dryRun!(
+        {
+          lines_text: "FG-ENCL-01 | Steel Enclosure | 2 | 1000 | 18\nACC-BOLT | Bolt Kit | 1 | 200 | 5",
+          payments_text: "CASH: 1000, UPI: 1500",
+        },
+        ctx
+      )
+    ).rejects.toThrow(/tender mismatch/i);
+  });
+
+  it("supports multi-rate multi-line sales invoices and auto_create_party preview", async () => {
+    const tool = getErpTool("create_sales_invoice")!;
+    const ctx = makeMockCtx();
+
+    vi.spyOn(prisma.party, "findFirst").mockResolvedValue(null);
+    vi.spyOn(prisma.accountingPeriod, "findFirst").mockResolvedValue(null);
+    vi.spyOn(prisma.recordLock, "findFirst").mockResolvedValue(null);
+    vi.spyOn(prisma.ledgerAccount, "findMany").mockResolvedValue([
+      { id: "acc_ar", code: "1100", name: "Accounts Receivable", isBankOrCash: false, group: { name: "Sundry Debtors", nature: "ASSET" } },
+      { id: "acc_rev", code: "4000", name: "Sales Revenue", isBankOrCash: false, group: { name: "Sales Accounts", nature: "INCOME" } },
+      { id: "acc_tax", code: "2100", name: "Output GST Payable", isBankOrCash: false, group: { name: "Duties & Taxes", nature: "LIABILITY" } },
+    ] as never);
+
+    // Without auto_create_party -> throws helpful error
+    await expect(
+      tool.dryRun!(
+        {
+          customer: "Brand New Retail Ltd",
+          lines_text: "Consulting | 1 | 10000 | 18\nTraining Kit | 2 | 500 | 5",
+        },
+        ctx
+      )
+    ).rejects.toThrow(/not found/i);
+
+    // With auto_create_party -> stages preview with multi-rate totals (10000+1800 + 1000+50 = 12850)
+    const preview = await tool.dryRun!(
+      {
+        customer: "Brand New Retail Ltd",
+        auto_create_party: true,
+        party_tax_id: "27AABCB9999K1Z2",
+        lines_text: "Consulting | 1 | 10000 | 18 | 998314\nTraining Kit | 2 | 500 | 5 | 4901",
+      },
+      ctx
+    );
+    expect(preview.totals).toEqual({ debit: "12850.00", credit: "12850.00", balanced: true });
+    expect(preview.warnings?.some((w) => /auto-created/i.test(w))).toBe(true);
+    expect(preview.resolvedArgs.new_customer_name).toBe("Brand New Retail Ltd");
   });
 });

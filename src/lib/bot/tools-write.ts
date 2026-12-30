@@ -9,6 +9,7 @@ import { seedDefaultCoa } from "@/lib/accounting/chart-of-accounts";
 import { runForexRevaluation } from "@/lib/accounting/forex-engine";
 import { createSalesQuote, createAndPostSalesInvoice, recordCustomerPayment } from "@/lib/erp/o2c-service";
 import { createPurchaseOrder, createAndPostVendorBill, recordVendorPayment } from "@/lib/erp/p2p-service";
+import { checkoutPosSale, closePosShift, openPosShift } from "@/lib/erp/pos-service";
 import { submitExpenseClaim } from "@/lib/erp/spend-service";
 import { executeStockTransfer } from "@/lib/erp/wms-service";
 import { runMrpExplosion } from "@/lib/erp/mrp-engine";
@@ -18,10 +19,11 @@ import { exportOrganizationBackup } from "@/lib/erp/backup-restore";
 import { runAnomalyScan } from "@/lib/erp/anomaly-forecast-engine";
 import { dryRunOrImportTally } from "@/lib/importers/tally-xml-json";
 import { importZohoCsvParties } from "@/lib/importers/zoho-csv";
+import { extractTaxIdentifiers } from "@/lib/importers/ai-doc-parser";
 import { assertTenantOwnership } from "@/lib/bot/company-guard";
-import { d, isEqualMoney, mulMoney, roundMoney, sumMoney, toDbDecimal, toMoneyString } from "@/lib/decimal";
+import { d, divMoney, isEqualMoney, mulMoney, roundMoney, sumMoney, toDbDecimal, toMoneyString } from "@/lib/decimal";
 import type { BotExecutionContext, ErpToolDefinition, ToolDryRunPreview } from "@/lib/bot/types";
-import type { ComplianceReturnType, TaxRegime, VoucherType } from "@prisma/client";
+import type { ComplianceReturnType, TaxRegime, TenderMethod, VoucherType } from "@prisma/client";
 
 function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
@@ -102,6 +104,7 @@ async function resolveAccountByIdOrName(organizationId: string, ref: string) {
 
 async function resolvePartyByIdOrName(organizationId: string, ref: string) {
   const trimmed = ref.trim();
+  if (!trimmed) return null;
   return prisma.party.findFirst({
     where: {
       organizationId,
@@ -113,6 +116,409 @@ async function resolvePartyByIdOrName(organizationId: string, ref: string) {
       ],
     },
   });
+}
+
+async function resolveCostCentreByIdOrName(organizationId: string, ref: string) {
+  const trimmed = ref.trim();
+  if (!trimmed) return null;
+  return prisma.costCentre.findFirst({
+    where: {
+      organizationId,
+      OR: [
+        { id: trimmed },
+        { code: { equals: trimmed, mode: "insensitive" } },
+        { name: { equals: trimmed, mode: "insensitive" } },
+        { name: { contains: trimmed, mode: "insensitive" } },
+      ],
+    },
+  });
+}
+
+async function resolvePosTerminal(organizationId: string, ref?: string) {
+  const trimmed = (ref ?? "").trim();
+  if (trimmed) {
+    return prisma.posTerminal.findFirst({
+      where: {
+        organizationId,
+        isActive: true,
+        OR: [
+          { id: trimmed },
+          { code: { equals: trimmed, mode: "insensitive" } },
+          { name: { equals: trimmed, mode: "insensitive" } },
+          { name: { contains: trimmed, mode: "insensitive" } },
+        ],
+      },
+    });
+  }
+  const active = await prisma.posTerminal.findMany({
+    where: { organizationId, isActive: true },
+    orderBy: { code: "asc" },
+    take: 2,
+  });
+  return active[0] ?? null;
+}
+
+function isTruthyFlag(val: unknown): boolean {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") return ["true", "1", "yes", "on"].includes(val.trim().toLowerCase());
+  return false;
+}
+
+function buildGeneratedPartyCode(prefix: "CUST" | "VEND", name: string): string {
+  const slug = name
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "")
+    .slice(0, 6) || "PARTY";
+  const suffix = Math.floor(1000 + Math.random() * 9000);
+  return `${prefix}-${slug}-${suffix}`;
+}
+
+async function createQuickPartyForBot(params: {
+  organizationId: string;
+  name: string;
+  partyType: "CUSTOMER" | "VENDOR";
+  currencyCode: string;
+  taxId?: string | null;
+  actorId: string;
+}) {
+  const cleanName = params.name.trim();
+  const code = buildGeneratedPartyCode(params.partyType === "CUSTOMER" ? "CUST" : "VEND", cleanName);
+  const taxIds = params.taxId ? extractTaxIdentifiers(params.taxId) : { gstin: null, pan: null, ein: null, vatNumber: null };
+  const resolvedTaxId = taxIds.gstin ?? taxIds.vatNumber ?? taxIds.ein ?? taxIds.pan ?? (params.taxId?.trim() || null);
+  const party = await prisma.party.create({
+    data: {
+      organizationId: params.organizationId,
+      partyType: params.partyType,
+      code,
+      name: cleanName,
+      currencyCode: params.currencyCode,
+      taxId: resolvedTaxId,
+    },
+  });
+  await recordEditLog({
+    organizationId: params.organizationId,
+    entityType: "Party",
+    entityId: party.id,
+    action: "CREATE",
+    nextJson: party,
+    reason: `[PrimeBot] Auto-created ${params.partyType} "${cleanName}" (${code}) during document staging`,
+    actorId: params.actorId,
+  });
+  return party;
+}
+
+export interface ParsedBotVoucherLineInput {
+  account: string;
+  debit: string;
+  credit: string;
+  narration?: string;
+  costCentre?: string;
+}
+
+export function parseVoucherLinesArg(args: Record<string, unknown>): ParsedBotVoucherLineInput[] {
+  const parsed: ParsedBotVoucherLineInput[] = [];
+
+  if (Array.isArray(args.lines) && args.lines.length > 0) {
+    for (const raw of args.lines) {
+      if (!raw || typeof raw !== "object") continue;
+      const obj = raw as Record<string, unknown>;
+      const account = String(obj.account ?? obj.ledger ?? obj.account_name ?? "").trim();
+      if (!account) continue;
+      let debit = "0.00";
+      let credit = "0.00";
+      if (obj.debit !== undefined || obj.credit !== undefined) {
+        debit = roundMoney(String(obj.debit ?? 0), 2).toFixed(2);
+        credit = roundMoney(String(obj.credit ?? 0), 2).toFixed(2);
+      } else if (obj.amount !== undefined) {
+        const side = String(obj.side ?? obj.type ?? "DEBIT").toUpperCase();
+        const amt = roundMoney(String(obj.amount), 2).toFixed(2);
+        if (side.startsWith("C")) credit = amt;
+        else debit = amt;
+      }
+      parsed.push({
+        account,
+        debit,
+        credit,
+        narration: obj.narration ? String(obj.narration) : undefined,
+        costCentre: obj.cost_centre ? String(obj.cost_centre) : obj.costCentre ? String(obj.costCentre) : undefined,
+      });
+    }
+    return parsed;
+  }
+
+  const linesText = typeof args.lines_text === "string" ? args.lines_text.trim() : "";
+  if (linesText) {
+    if (linesText.startsWith("[")) {
+      try {
+        const arr = JSON.parse(linesText);
+        if (Array.isArray(arr)) return parseVoucherLinesArg({ lines: arr });
+      } catch {
+        // fall through to line parser
+      }
+    }
+    for (const rawLine of linesText.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line.includes("|")) {
+        const parts = line.split("|").map((p) => p.trim());
+        // Format A: "DR | Account | Amount | Narration? | CostCentre?"
+        if (/^(DR|DEBIT|CR|CREDIT)$/i.test(parts[0]) && parts.length >= 3) {
+          const isCr = /^C/i.test(parts[0]);
+          const amt = roundMoney(parts[2].replace(/[^\d.]/g, "") || "0", 2).toFixed(2);
+          parsed.push({
+            account: parts[1],
+            debit: isCr ? "0.00" : amt,
+            credit: isCr ? amt : "0.00",
+            narration: parts[3] || undefined,
+            costCentre: parts[4] || undefined,
+          });
+          continue;
+        }
+        // Format B: "Account | Debit | Credit | Narration?"
+        if (parts.length >= 3) {
+          const drAmt = roundMoney(parts[1].replace(/[^\d.]/g, "") || "0", 2).toFixed(2);
+          const crAmt = roundMoney(parts[2].replace(/[^\d.]/g, "") || "0", 2).toFixed(2);
+          parsed.push({
+            account: parts[0],
+            debit: drAmt,
+            credit: crAmt,
+            narration: parts[3] || undefined,
+          });
+          continue;
+        }
+      }
+      // Format C: "Dr Office Rent 10000" or "Cr Bank Account 10000"
+      const m = line.match(
+        /^(Dr\.?|Debit|Cr\.?|Credit)\s*[:\-]?\s*(.+?)\s+(?:INR|USD|GBP|EUR|AED|₹|\$|£|€|Rs\.?)?\s*([\d,]+(?:\.\d{1,4})?)$/i
+      );
+      if (m) {
+        const isCr = /^c/i.test(m[1]);
+        const amt = roundMoney(m[3].replace(/,/g, ""), 2).toFixed(2);
+        parsed.push({
+          account: m[2].trim(),
+          debit: isCr ? "0.00" : amt,
+          credit: isCr ? amt : "0.00",
+        });
+      }
+    }
+    return parsed;
+  }
+
+  // Legacy 2-line single-pair fallback
+  const drAcc = String(args.debit_account ?? "").trim();
+  const crAcc = String(args.credit_account ?? "").trim();
+  const amount = roundMoney(String(args.amount ?? 0), 2);
+  if (drAcc && crAcc && amount.gt(0)) {
+    const amtStr = amount.toFixed(2);
+    parsed.push(
+      { account: drAcc, debit: amtStr, credit: "0.00" },
+      { account: crAcc, debit: "0.00", credit: amtStr }
+    );
+  }
+  return parsed;
+}
+
+export interface ParsedBotCommercialLineInput {
+  itemCode?: string | null;
+  hsnSacCode?: string | null;
+  description: string;
+  quantity: string;
+  unitPrice: string;
+  taxRatePct: string;
+}
+
+export function parseCommercialLinesArg(
+  args: Record<string, unknown>,
+  defaultTaxRatePct: string
+): ParsedBotCommercialLineInput[] {
+  const result: ParsedBotCommercialLineInput[] = [];
+
+  if (Array.isArray(args.lines) && args.lines.length > 0) {
+    for (const raw of args.lines) {
+      if (!raw || typeof raw !== "object") continue;
+      const obj = raw as Record<string, unknown>;
+      const description = String(obj.description ?? obj.name ?? "").trim();
+      if (!description) continue;
+      const qty = d(String(obj.quantity ?? 1));
+      const price = roundMoney(String(obj.unit_price ?? obj.unitPrice ?? obj.price ?? 0), 2);
+      const tax = roundMoney(String(obj.tax_rate_pct ?? obj.taxRatePct ?? defaultTaxRatePct), 2);
+      result.push({
+        itemCode: obj.item_code ? String(obj.item_code).trim() : obj.itemCode ? String(obj.itemCode).trim() : null,
+        hsnSacCode: obj.hsn_sac_code ? String(obj.hsn_sac_code).trim() : obj.hsnSacCode ? String(obj.hsnSacCode).trim() : null,
+        description,
+        quantity: qty.toFixed(2),
+        unitPrice: price.toFixed(2),
+        taxRatePct: tax.toFixed(2),
+      });
+    }
+    return result;
+  }
+
+  const linesText = typeof args.lines_text === "string" ? args.lines_text.trim() : "";
+  if (linesText) {
+    if (linesText.startsWith("[")) {
+      try {
+        const arr = JSON.parse(linesText);
+        if (Array.isArray(arr)) return parseCommercialLinesArg({ lines: arr }, defaultTaxRatePct);
+      } catch {
+        // fall through to pipe/inline parser
+      }
+    }
+    for (const rawLine of linesText.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line.includes("|")) {
+        const parts = line.split("|").map((p) => p.trim());
+        const cleanNum = (s: string) => s.replace(/[^\d.]/g, "");
+        // Detect optional leading SKU: "SKU | Desc | Qty | Price | Tax% | HSN?"
+        const looksLikeSku =
+          parts.length >= 4 &&
+          /^[A-Z0-9][A-Z0-9_-]{2,24}$/.test(parts[0]) &&
+          !/^\d+(\.\d+)?$/.test(parts[0]) &&
+          Boolean(cleanNum(parts[2])) &&
+          Boolean(cleanNum(parts[3]));
+        const itemCode = looksLikeSku ? parts[0] : null;
+        const off = looksLikeSku ? 1 : 0;
+        const description = parts[off] ?? "";
+        const qtyStr = cleanNum(parts[off + 1] ?? "1") || "1";
+        const priceStr = cleanNum(parts[off + 2] ?? "0") || "0";
+        const taxStr = parts[off + 3] !== undefined && parts[off + 3] !== "" ? cleanNum(parts[off + 3]) : defaultTaxRatePct;
+        const hsnStr = parts[off + 4] && /^\d{4,8}$/.test(parts[off + 4]) ? parts[off + 4] : null;
+        if (description) {
+          result.push({
+            itemCode,
+            hsnSacCode: hsnStr,
+            description,
+            quantity: d(qtyStr).toFixed(2),
+            unitPrice: roundMoney(priceStr, 2).toFixed(2),
+            taxRatePct: roundMoney(taxStr || defaultTaxRatePct, 2).toFixed(2),
+          });
+          continue;
+        }
+      }
+      // Inline: "Description x 2 @ 500 (18%)"
+      const m = line.match(
+        /^(?:\d+[\.\)]\s*)?(.+?)\s*[x×*]\s*([\d.]+)\s*@\s*(?:INR|USD|GBP|EUR|AED|₹|\$|£|€|Rs\.?)?\s*([\d,]+(?:\.\d{1,2})?)(?:.*?(\d+(?:\.\d{1,2})?)\s*%)?/i
+      );
+      if (m) {
+        result.push({
+          itemCode: null,
+          hsnSacCode: null,
+          description: m[1].trim(),
+          quantity: d(m[2]).toFixed(2),
+          unitPrice: roundMoney(m[3].replace(/,/g, ""), 2).toFixed(2),
+          taxRatePct: roundMoney(m[4] ?? defaultTaxRatePct, 2).toFixed(2),
+        });
+      }
+    }
+    return result;
+  }
+
+  // Legacy single-line fallback
+  const description = String(args.description ?? "").trim();
+  const qty = d(String(args.quantity ?? 1));
+  const price = roundMoney(String(args.unit_price ?? 0), 2);
+  const tax = roundMoney(String(args.tax_rate_pct ?? defaultTaxRatePct), 2);
+  if (description && price.gt(0)) {
+    result.push({
+      itemCode: args.item_code ? String(args.item_code).trim() : null,
+      hsnSacCode: args.hsn_sac_code ? String(args.hsn_sac_code).trim() : null,
+      description,
+      quantity: qty.toFixed(2),
+      unitPrice: price.toFixed(2),
+      taxRatePct: tax.toFixed(2),
+    });
+  }
+  return result;
+}
+
+const VALID_TENDERS: ReadonlySet<TenderMethod> = new Set([
+  "CASH",
+  "CARD",
+  "UPI",
+  "WALLET",
+  "BANK_TRANSFER",
+]);
+
+function normalizeTenderMethod(raw: string): TenderMethod {
+  const upper = raw.trim().toUpperCase().replace(/[\s-]+/g, "_");
+  if (VALID_TENDERS.has(upper as TenderMethod)) return upper as TenderMethod;
+  if (upper.includes("UPI")) return "UPI";
+  if (upper.includes("CARD")) return "CARD";
+  if (upper.includes("WALLET")) return "WALLET";
+  if (upper.includes("BANK") || upper.includes("NEFT") || upper.includes("IMPS")) return "BANK_TRANSFER";
+  return "CASH";
+}
+
+export function parsePosPaymentsArg(
+  args: Record<string, unknown>,
+  grandTotalStr: string
+): Array<{ method: TenderMethod; amount: string; reference?: string }> {
+  const parsed: Array<{ method: TenderMethod; amount: string; reference?: string }> = [];
+
+  if (Array.isArray(args.payments) && args.payments.length > 0) {
+    for (const raw of args.payments) {
+      if (!raw || typeof raw !== "object") continue;
+      const obj = raw as Record<string, unknown>;
+      const amt = roundMoney(String(obj.amount ?? 0), 2);
+      if (amt.gt(0)) {
+        parsed.push({
+          method: normalizeTenderMethod(String(obj.method ?? "CASH")),
+          amount: amt.toFixed(2),
+          reference: obj.reference ? String(obj.reference).trim() : undefined,
+        });
+      }
+    }
+    return parsed;
+  }
+
+  const payText = typeof args.payments_text === "string" ? args.payments_text.trim() : "";
+  if (payText) {
+    if (payText.startsWith("[")) {
+      try {
+        const arr = JSON.parse(payText);
+        if (Array.isArray(arr)) return parsePosPaymentsArg({ payments: arr }, grandTotalStr);
+      } catch {
+        // fall through to text parser
+      }
+    }
+    const tokens = payText.split(/[\r\n,;]+/).map((t) => t.trim()).filter(Boolean);
+    for (const token of tokens) {
+      if (token.includes("|")) {
+        const parts = token.split("|").map((p) => p.trim());
+        const amt = roundMoney((parts[1] ?? "0").replace(/[^\d.]/g, "") || "0", 2);
+        if (amt.gt(0)) {
+          parsed.push({
+            method: normalizeTenderMethod(parts[0]),
+            amount: amt.toFixed(2),
+            reference: parts[2] || undefined,
+          });
+        }
+        continue;
+      }
+      const m = token.match(/^([A-Za-z_\s]+?)\s*[:=\-]\s*(?:INR|USD|GBP|EUR|AED|₹|\$|£|€|Rs\.?)?\s*([\d,]+(?:\.\d{1,2})?)(?:\s*\(([^)]+)\))?$/i);
+      if (m) {
+        const amt = roundMoney(m[2].replace(/,/g, ""), 2);
+        if (amt.gt(0)) {
+          parsed.push({
+            method: normalizeTenderMethod(m[1]),
+            amount: amt.toFixed(2),
+            reference: m[3]?.trim() || undefined,
+          });
+        }
+      }
+    }
+    if (parsed.length > 0) return parsed;
+  }
+
+  const method = normalizeTenderMethod(String(args.tender_method ?? "CASH"));
+  return [
+    {
+      method,
+      amount: roundMoney(grandTotalStr, 2).toFixed(2),
+      reference: args.payment_reference ? String(args.payment_reference).trim() : undefined,
+    },
+  ];
 }
 
 export const WRITE_TOOLS: ErpToolDefinition[] = [
@@ -610,15 +1016,18 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
   {
     name: "post_voucher",
     domain: "accounting",
-    description: "Stage and post a balanced double-entry accounting voucher across any of the 14 VoucherTypes (JOURNAL, PAYMENT, RECEIPT, CONTRA, SALES, PURCHASE, DEBIT_NOTE, CREDIT_NOTE, etc.).",
+    description:
+      "Stage and post a balanced double-entry accounting voucher (single-pair OR multi-line compound entries) across any of the 14 VoucherTypes (JOURNAL, PAYMENT, RECEIPT, CONTRA, SALES, PURCHASE, DEBIT_NOTE, CREDIT_NOTE, POS, etc.).",
     kind: "WRITE",
     requiredPermission: "accounting:post",
     parameters: {
-      voucher_type: { type: "string", description: "JOURNAL, PAYMENT, RECEIPT, CONTRA, SALES, PURCHASE, etc.", required: true },
+      voucher_type: { type: "string", description: "JOURNAL, PAYMENT, RECEIPT, CONTRA, SALES, PURCHASE, DEBIT_NOTE, CREDIT_NOTE, etc.", required: true },
       posting_date: { type: "string", description: "YYYY-MM-DD posting date" },
-      debit_account: { type: "string", description: "Debit ledger ID, code, or name", required: true },
-      credit_account: { type: "string", description: "Credit ledger ID, code, or name", required: true },
-      amount: { type: "number", description: "Voucher amount (> 0)", required: true },
+      debit_account: { type: "string", description: "Debit ledger ID, code, or name (for 2-line vouchers)" },
+      credit_account: { type: "string", description: "Credit ledger ID, code, or name (for 2-line vouchers)" },
+      amount: { type: "number", description: "Voucher amount (> 0, for 2-line vouchers)" },
+      lines: { type: "array", description: "Optional multi-line entries: [{ side: 'DEBIT'|'CREDIT', account, amount, narration?, cost_centre? }]" },
+      lines_text: { type: "string", description: "Optional newline-separated lines: 'DR | Ledger | Amount | Narration?' or 'CR | Ledger | Amount'" },
       narration: { type: "string", description: "Voucher narration / memo" },
       reference_number: { type: "string", description: "Optional external ref #" },
     },
@@ -627,49 +1036,119 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
       const orgId = ctx.organization.organizationId;
       const voucherType = String(args.voucher_type ?? "JOURNAL").toUpperCase();
       const postingDate = String(args.posting_date ?? todayIso());
-      const amount = roundMoney(String(args.amount ?? 0), 2);
-      if (amount.lte(0)) throw new Error("Voucher amount must be greater than zero.");
 
-      const drAcc = await resolveAccountByIdOrName(orgId, String(args.debit_account ?? ""));
-      const crAcc = await resolveAccountByIdOrName(orgId, String(args.credit_account ?? ""));
-      if (!drAcc) throw new Error(`Could not find debit ledger matching "${String(args.debit_account)}".`);
-      if (!crAcc) throw new Error(`Could not find credit ledger matching "${String(args.credit_account)}".`);
-      if (drAcc.id === crAcc.id) throw new Error("Debit and credit ledger accounts must be different.");
+      const rawLines = parseVoucherLinesArg(args);
+      if (rawLines.length < 2) {
+        throw new Error(
+          "Provide either debit_account + credit_account + amount, or at least 2 multi-line voucher entries in 'lines' / 'lines_text'."
+        );
+      }
 
-      await assertTenantOwnership(orgId, { accountIds: [drAcc.id, crAcc.id] });
+      const resolvedLines: Array<{
+        accountId: string;
+        accountCode: string;
+        accountName: string;
+        costCentreId: string | null;
+        debit: string;
+        credit: string;
+        narration?: string;
+      }> = [];
+
+      for (const line of rawLines) {
+        const dr = roundMoney(line.debit, 2);
+        const cr = roundMoney(line.credit, 2);
+        if (dr.lt(0) || cr.lt(0) || (dr.eq(0) && cr.eq(0)) || (dr.gt(0) && cr.gt(0))) {
+          throw new Error(`Voucher line for "${line.account}" must have a positive debit OR positive credit (not both).`);
+        }
+        const acc = await resolveAccountByIdOrName(orgId, line.account);
+        if (!acc) {
+          throw new Error(`Could not find ledger matching "${line.account}" in ${ctx.organization.name}.`);
+        }
+        let costCentreId: string | null = null;
+        if (line.costCentre) {
+          const cc = await resolveCostCentreByIdOrName(orgId, line.costCentre);
+          if (!cc) {
+            throw new Error(`Could not find cost centre matching "${line.costCentre}" in ${ctx.organization.name}.`);
+          }
+          costCentreId = cc.id;
+        }
+        resolvedLines.push({
+          accountId: acc.id,
+          accountCode: acc.code,
+          accountName: acc.name,
+          costCentreId,
+          debit: dr.toFixed(2),
+          credit: cr.toFixed(2),
+          narration: line.narration,
+        });
+      }
+
+      const totalDebit = roundMoney(sumMoney(resolvedLines.map((l) => l.debit)), 2);
+      const totalCredit = roundMoney(sumMoney(resolvedLines.map((l) => l.credit)), 2);
+      if (totalDebit.lte(0)) {
+        throw new Error("Voucher total must be greater than zero.");
+      }
+      if (!isEqualMoney(totalDebit, totalCredit, 2)) {
+        throw new Error(
+          `Voucher is unbalanced: Total Debits (${totalDebit.toFixed(2)}) !== Total Credits (${totalCredit.toFixed(2)}). Difference: ${totalDebit.minus(totalCredit).abs().toFixed(2)}.`
+        );
+      }
+      const uniqueAccountIds = Array.from(new Set(resolvedLines.map((l) => l.accountId)));
+      if (uniqueAccountIds.length < 2) {
+        throw new Error("Debit and credit ledger accounts must be different.");
+      }
+      const uniqueCostCentreIds = Array.from(
+        new Set(resolvedLines.map((l) => l.costCentreId).filter((id): id is string => Boolean(id)))
+      );
+
+      await assertTenantOwnership(orgId, {
+        accountIds: uniqueAccountIds,
+        ...(uniqueCostCentreIds.length > 0 ? { costCentreIds: uniqueCostCentreIds } : {}),
+      });
 
       let periodLockOk = true;
       const warnings: string[] = [];
       try {
-        await assertNotLocked({ organizationId: orgId, postingDate: new Date(postingDate) });
+        await assertNotLocked({ organizationId: orgId, postingDate: new Date(postingDate), moduleKey: "ACCOUNTING" });
       } catch (e) {
         periodLockOk = false;
         warnings.push(e instanceof Error ? e.message : "Target accounting period is locked.");
       }
 
-      const amtStr = amount.toFixed(2);
-      const balanced = isEqualMoney(amtStr, amtStr);
+      const firstDr = resolvedLines.find((l) => d(l.debit).gt(0));
+      const firstCr = resolvedLines.find((l) => d(l.credit).gt(0));
+      const summaryDesc =
+        resolvedLines.length === 2 && firstDr && firstCr
+          ? `Dr ${firstDr.accountName} / Cr ${firstCr.accountName}`
+          : `${resolvedLines.length} compound ledger lines`;
 
       return {
-        actionSummary: `Post ${voucherType} voucher for ${ctx.organization.baseCurrencyCode} ${amtStr}: Dr ${drAcc.name} / Cr ${crAcc.name}`,
-        headline: `Double-Entry ${voucherType} Voucher Preview`,
+        actionSummary: `Post ${voucherType} voucher for ${ctx.organization.baseCurrencyCode} ${totalDebit.toFixed(2)}: ${summaryDesc}`,
+        headline: `Double-Entry ${voucherType} Voucher Preview (${resolvedLines.length} lines)`,
         warnings,
-        drCrLines: [
-          { accountCode: drAcc.code, accountName: drAcc.name, debit: amtStr, credit: "0.00" },
-          { accountCode: crAcc.code, accountName: crAcc.name, debit: "0.00", credit: amtStr },
-        ],
-        totals: { debit: amtStr, credit: amtStr, balanced },
+        drCrLines: resolvedLines.map((l) => ({
+          accountCode: l.accountCode,
+          accountName: l.accountName,
+          debit: l.debit,
+          credit: l.credit,
+        })),
+        totals: { debit: totalDebit.toFixed(2), credit: totalCredit.toFixed(2), balanced: true },
         details: [
           { label: "Posting Date", value: postingDate },
           { label: "Currency", value: ctx.organization.baseCurrencyCode },
+          { label: "Lines", value: String(resolvedLines.length) },
           { label: "Narration", value: String(args.narration ?? "Posted via PrimeBot") },
         ],
         resolvedArgs: {
           voucher_type: voucherType,
           posting_date: postingDate,
-          debit_account_id: drAcc.id,
-          credit_account_id: crAcc.id,
-          amount: amtStr,
+          resolved_lines: resolvedLines.map((l) => ({
+            account_id: l.accountId,
+            cost_centre_id: l.costCentreId,
+            debit_amount: toDbDecimal(l.debit),
+            credit_amount: toDbDecimal(l.credit),
+            narration: l.narration ?? null,
+          })),
           narration: String(args.narration ?? "Posted via PrimeBot"),
           reference_number: args.reference_number ? String(args.reference_number) : null,
         },
@@ -687,10 +1166,43 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
         throw new Error("Forbidden: missing permission 'accounting:post'.");
       }
       const orgId = ctx.organization.organizationId;
-      const drId = String(args.debit_account_id);
-      const crId = String(args.credit_account_id);
-      await assertTenantOwnership(orgId, { accountIds: [drId, crId] });
-      const amt = toDbDecimal(String(args.amount));
+
+      let linesToPost: Array<{
+        accountId: string;
+        costCentreId?: string | null;
+        debitAmount: string;
+        creditAmount: string;
+        narration?: string | null;
+      }> = [];
+
+      if (Array.isArray(args.resolved_lines) && args.resolved_lines.length >= 2) {
+        linesToPost = (args.resolved_lines as Array<Record<string, unknown>>).map((l) => ({
+          accountId: String(l.account_id),
+          costCentreId: l.cost_centre_id ? String(l.cost_centre_id) : null,
+          debitAmount: toDbDecimal(String(l.debit_amount ?? "0")),
+          creditAmount: toDbDecimal(String(l.credit_amount ?? "0")),
+          narration: l.narration ? String(l.narration) : null,
+        }));
+      } else {
+        // Backward compatibility for pending actions staged before multi-line upgrade
+        const drId = String(args.debit_account_id);
+        const crId = String(args.credit_account_id);
+        const amt = toDbDecimal(String(args.amount));
+        linesToPost = [
+          { accountId: drId, debitAmount: amt, creditAmount: "0.0000" },
+          { accountId: crId, debitAmount: "0.0000", creditAmount: amt },
+        ];
+      }
+
+      const accountIds = Array.from(new Set(linesToPost.map((l) => l.accountId)));
+      const costCentreIds = Array.from(
+        new Set(linesToPost.map((l) => l.costCentreId).filter((id): id is string => Boolean(id)))
+      );
+      await assertTenantOwnership(orgId, {
+        accountIds,
+        ...(costCentreIds.length > 0 ? { costCentreIds } : {}),
+      });
+
       const { voucher } = await createAndPostVoucher(
         {
           organizationId: orgId,
@@ -702,15 +1214,12 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
           narration: `[PrimeBot] ${String(args.narration ?? "Voucher Entry")}`,
           postImmediately: true,
           sourceEntityType: "PrimeBot",
-          lines: [
-            { accountId: drId, debitAmount: amt, creditAmount: "0.0000" },
-            { accountId: crId, debitAmount: "0.0000", creditAmount: amt },
-          ],
+          lines: linesToPost,
         },
         ctx.session.userId
       );
       return {
-        summary: `Posted ${voucher.voucherType} voucher ${voucher.voucherNumber} (${voucher.status}) for ${ctx.organization.baseCurrencyCode} ${toMoneyString(voucher.totalBaseDebit)}.`,
+        summary: `Posted ${voucher.voucherType} voucher ${voucher.voucherNumber} (${voucher.status}, ${linesToPost.length} lines) for ${ctx.organization.baseCurrencyCode} ${toMoneyString(voucher.totalBaseDebit)}.`,
         data: { voucher },
         resultHref: "/accounting/vouchers",
       };
@@ -927,33 +1436,76 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
   {
     name: "create_sales_invoice",
     domain: "sales",
-    description: "Stage and post a tax-compliant Sales Invoice with automatic balanced AR/Revenue/Output-Tax double-entry voucher.",
+    description:
+      "Stage and post a single-line or multi-line tax-compliant Sales Invoice with automatic multi-rate GST/VAT/Sales-Tax split, balanced AR/Revenue/Output-Tax double-entry voucher, and optional auto-creation of a new Customer.",
     kind: "WRITE",
     requiredPermission: "sales:write",
     parameters: {
       customer: { type: "string", description: "Customer ID, code, or name", required: true },
-      description: { type: "string", description: "Line item description", required: true },
+      description: { type: "string", description: "Line item description (for single-line invoice)" },
       quantity: { type: "number", description: "Quantity (default 1)" },
-      unit_price: { type: "number", description: "Unit price", required: true },
+      unit_price: { type: "number", description: "Unit price (for single-line invoice)" },
       tax_rate_pct: { type: "number", description: "Tax rate % (e.g. 18, 0)" },
+      lines: { type: "array", description: "Optional multi-line items: [{ item_code?, hsn_sac_code?, description, quantity, unit_price, tax_rate_pct }]" },
+      lines_text: { type: "string", description: "Optional newline-separated items: 'Description | Qty | UnitPrice | Tax% | HSN?'" },
       invoice_date: { type: "string", description: "YYYY-MM-DD (default today)" },
       due_days: { type: "number", description: "Payment terms in days (default 30)" },
+      auto_create_party: { type: "boolean", description: "If true and customer does not exist, automatically create the Customer record on approval" },
+      party_tax_id: { type: "string", description: "Optional Customer GSTIN/PAN/EIN/VAT when auto-creating a new Customer" },
+      is_inter_state: { type: "boolean", description: "Optional IGST inter-state supply flag (India GST)" },
     },
     async dryRun(args, ctx): Promise<ToolDryRunPreview> {
       const rbac = checkRbac(ctx, "sales:write");
       const orgId = ctx.organization.organizationId;
-      const customer = await resolvePartyByIdOrName(orgId, String(args.customer ?? ""));
-      if (!customer) throw new Error(`Customer "${String(args.customer)}" not found in ${ctx.organization.name}.`);
+      const customerRef = String(args.customer ?? "").trim();
+      if (!customerRef) throw new Error("Customer name or code is required.");
+
+      const customer = await resolvePartyByIdOrName(orgId, customerRef);
+      const allowAutoCreate = isTruthyFlag(args.auto_create_party);
+      if (!customer && !allowAutoCreate) {
+        throw new Error(
+          `Customer "${customerRef}" not found in ${ctx.organization.name}. Pass auto_create_party: true or create the customer first.`
+        );
+      }
+
       const defaults = await resolveDefaultAccounts(orgId);
       if (!defaults.receivable || !defaults.revenue || !defaults.outputTax) {
         throw new Error("Default Receivable, Revenue, or Output Tax ledgers are missing in COA.");
       }
 
-      const qty = d(String(args.quantity ?? 1));
-      const price = d(String(args.unit_price ?? 0));
-      const taxPct = d(String(args.tax_rate_pct ?? 18));
-      const subtotal = roundMoney(mulMoney(qty, price, 4), 2);
-      const taxTotal = roundMoney(subtotal.times(taxPct).dividedBy(100), 2);
+      const defaultTax = ctx.organization.activeTaxRegime === "INDIA_GST" ? "18" : "0";
+      const parsedLines = parseCommercialLinesArg(args, defaultTax);
+      if (parsedLines.length === 0) {
+        throw new Error("Provide at least one invoice line item (unit_price > 0 or 'lines' / 'lines_text').");
+      }
+
+      let subtotal = d(0);
+      let taxTotal = d(0);
+      const normalizedLines = parsedLines.map((l) => {
+        const qty = d(l.quantity);
+        const price = d(l.unitPrice);
+        const rate = d(l.taxRatePct);
+        if (qty.lte(0) || price.lt(0) || rate.lt(0)) {
+          throw new Error(`Invalid quantity, price, or tax rate on line "${l.description}".`);
+        }
+        const lineSub = roundMoney(mulMoney(qty, price, 4), 2);
+        const lineTax = roundMoney(mulMoney(lineSub, divMoney(rate, 100, 6), 4), 2);
+        subtotal = subtotal.plus(lineSub);
+        taxTotal = taxTotal.plus(lineTax);
+        return {
+          itemCode: l.itemCode ?? null,
+          hsnSacCode: l.hsnSacCode ?? null,
+          description: l.description,
+          quantity: qty.toFixed(2),
+          unitPrice: price.toFixed(2),
+          taxRatePct: rate.toFixed(2),
+          lineSubtotal: lineSub.toFixed(2),
+          lineTax: lineTax.toFixed(2),
+        };
+      });
+
+      subtotal = roundMoney(subtotal, 2);
+      taxTotal = roundMoney(taxTotal, 2);
       const grandTotal = roundMoney(subtotal.plus(taxTotal), 2);
       if (grandTotal.lte(0)) throw new Error("Invoice total must be greater than zero.");
 
@@ -962,17 +1514,21 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
 
       let periodLockOk = true;
       const warnings: string[] = [];
+      if (!customer && allowAutoCreate) {
+        warnings.push(`New Customer "${customerRef}" will be auto-created upon approval.`);
+      }
       try {
-        await assertNotLocked({ organizationId: orgId, postingDate: new Date(invoiceDate) });
+        await assertNotLocked({ organizationId: orgId, postingDate: new Date(invoiceDate), moduleKey: "SALES" });
       } catch (e) {
         periodLockOk = false;
         warnings.push(e instanceof Error ? e.message : "Period locked.");
       }
 
+      const displayCustomerName = customer ? `${customer.name} (${customer.code})` : `${customerRef} (New Customer)`;
       const drCrLines = [
         {
           accountCode: defaults.receivable.code,
-          accountName: `${defaults.receivable.name} (${customer.name})`,
+          accountName: `${defaults.receivable.name} (${customer?.name ?? customerRef})`,
           debit: grandTotal.toFixed(2),
           credit: "0.00",
         },
@@ -993,28 +1549,52 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
       }
 
       return {
-        actionSummary: `Post Sales Invoice to ${customer.name} for ${ctx.organization.baseCurrencyCode} ${grandTotal.toFixed(2)}`,
-        headline: `Sales Invoice Preview — ${customer.name}`,
+        actionSummary: `Post Sales Invoice (${normalizedLines.length} line${normalizedLines.length > 1 ? "s" : ""}) to ${customer?.name ?? customerRef} for ${ctx.organization.baseCurrencyCode} ${grandTotal.toFixed(2)}`,
+        headline: `Sales Invoice Preview — ${customer?.name ?? customerRef}`,
         warnings,
         drCrLines,
         totals: { debit: grandTotal.toFixed(2), credit: grandTotal.toFixed(2), balanced: true },
         details: [
-          { label: "Customer", value: `${customer.name} (${customer.code})` },
+          { label: "Customer", value: displayCustomerName },
           { label: "Invoice / Due Date", value: `${invoiceDate} → ${dueDate}` },
-          { label: "Line", value: `${String(args.description ?? "Services")} × ${qty.toFixed(2)} @ ${price.toFixed(2)} (+${taxPct.toFixed(1)}% tax)` },
+          {
+            label: normalizedLines.length === 1 ? "Line" : `Items (${normalizedLines.length})`,
+            value:
+              normalizedLines.length === 1
+                ? `${normalizedLines[0].description} × ${normalizedLines[0].quantity} @ ${normalizedLines[0].unitPrice} (+${normalizedLines[0].taxRatePct}% tax)`
+                : normalizedLines.map((l) => `${l.description} (${l.quantity}×${l.unitPrice} @${l.taxRatePct}%)`).join("; "),
+          },
           { label: "Subtotal / Tax / Total", value: `${subtotal.toFixed(2)} + ${taxTotal.toFixed(2)} = ${grandTotal.toFixed(2)}` },
         ],
+        sampleRows:
+          normalizedLines.length > 1
+            ? normalizedLines.map((l) => ({
+                Description: l.description,
+                Qty: l.quantity,
+                Rate: l.unitPrice,
+                "Tax %": `${l.taxRatePct}%`,
+                Tax: l.lineTax,
+                Subtotal: l.lineSubtotal,
+              }))
+            : undefined,
         resolvedArgs: {
-          customer_id: customer.id,
+          customer_id: customer?.id ?? null,
+          new_customer_name: customer ? null : customerRef,
+          party_tax_id: args.party_tax_id ? String(args.party_tax_id) : null,
           invoice_date: invoiceDate,
           due_date: dueDate,
+          is_inter_state: args.is_inter_state !== undefined ? isTruthyFlag(args.is_inter_state) : undefined,
           receivable_account_id: defaults.receivable.id,
           revenue_account_id: defaults.revenue.id,
           output_tax_account_id: defaults.outputTax.id,
-          description: String(args.description ?? "Professional Services"),
-          quantity: qty.toFixed(2),
-          unit_price: price.toFixed(2),
-          tax_rate_pct: taxPct.toFixed(2),
+          resolved_lines: normalizedLines.map((l) => ({
+            itemCode: l.itemCode,
+            hsnSacCode: l.hsnSacCode,
+            description: l.description,
+            quantity: l.quantity,
+            unitPrice: l.unitPrice,
+            taxRatePct: l.taxRatePct,
+          })),
         },
         checks: {
           rbacOk: rbac.ok,
@@ -1030,38 +1610,68 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
         throw new Error("Forbidden: missing permission 'sales:write'.");
       }
       const orgId = ctx.organization.organizationId;
+
+      let customerId = args.customer_id ? String(args.customer_id) : "";
+      let autoCreatedNote = "";
+      if (!customerId && args.new_customer_name) {
+        const created = await createQuickPartyForBot({
+          organizationId: orgId,
+          name: String(args.new_customer_name),
+          partyType: "CUSTOMER",
+          currencyCode: ctx.organization.baseCurrencyCode,
+          taxId: args.party_tax_id ? String(args.party_tax_id) : null,
+          actorId: ctx.session.userId,
+        });
+        customerId = created.id;
+        autoCreatedNote = ` (auto-created Customer ${created.code})`;
+      }
+
       await assertTenantOwnership(orgId, {
-        partyId: String(args.customer_id),
+        partyId: customerId,
         accountIds: [
           String(args.receivable_account_id),
           String(args.revenue_account_id),
           String(args.output_tax_account_id),
         ],
       });
+
+      const lines =
+        Array.isArray(args.resolved_lines) && args.resolved_lines.length > 0
+          ? (args.resolved_lines as Array<Record<string, unknown>>).map((l) => ({
+              itemCode: l.itemCode ? String(l.itemCode) : null,
+              hsnSacCode: l.hsnSacCode ? String(l.hsnSacCode) : null,
+              description: String(l.description),
+              quantity: String(l.quantity),
+              unitPrice: String(l.unitPrice),
+              taxRatePct: String(l.taxRatePct),
+            }))
+          : [
+              {
+                description: String(args.description),
+                quantity: String(args.quantity),
+                unitPrice: String(args.unit_price),
+                taxRatePct: String(args.tax_rate_pct),
+              },
+            ];
+
       const res = await createAndPostSalesInvoice({
         organizationId: orgId,
-        customerId: String(args.customer_id),
+        customerId,
         invoiceDate: String(args.invoice_date),
         dueDate: String(args.due_date),
         currencyCode: ctx.organization.baseCurrencyCode,
         exchangeRate: "1",
+        isInterState: typeof args.is_inter_state === "boolean" ? args.is_inter_state : undefined,
         receivableAccountId: String(args.receivable_account_id),
         revenueAccountId: String(args.revenue_account_id),
         outputTaxAccountId: String(args.output_tax_account_id),
-        lines: [
-          {
-            description: String(args.description),
-            quantity: String(args.quantity),
-            unitPrice: String(args.unit_price),
-            taxRatePct: String(args.tax_rate_pct),
-          },
-        ],
+        lines,
         actorId: ctx.session.userId,
       });
       return {
-        summary: `Posted Sales Invoice ${res.invoiceNumber} for ${ctx.organization.baseCurrencyCode} ${toMoneyString(res.grandTotal)}${res.voucher ? ` (Voucher ${res.voucher.voucherNumber})` : ""}.`,
+        summary: `Posted Sales Invoice ${res.invoiceNumber}${autoCreatedNote} (${lines.length} line${lines.length > 1 ? "s" : ""}) for ${ctx.organization.baseCurrencyCode} ${toMoneyString(res.grandTotal)}${res.voucher ? ` (Voucher ${res.voucher.voucherNumber})` : ""}.`,
         data: { invoice: res, voucher: res.voucher },
-        resultHref: "/sales/invoices",
+        resultHref: `/print/invoice/${res.id}`,
       };
     },
   },
@@ -1329,45 +1939,93 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
   {
     name: "create_vendor_bill",
     domain: "purchases",
-    description: "Stage and post a Vendor Bill with Expense/Input-Tax/AP double-entry preview.",
+    description:
+      "Stage and post a single-line or multi-line Vendor Bill with multi-rate Expense/Input-Tax/AP double-entry preview, optional RCM/inter-state flags, and optional auto-creation of a new Vendor.",
     kind: "WRITE",
     requiredPermission: "purchases:write",
     parameters: {
       vendor: { type: "string", description: "Vendor ID, code, or name", required: true },
-      description: { type: "string", description: "Expense / purchase description", required: true },
+      description: { type: "string", description: "Expense / purchase description (for single-line bill)" },
       quantity: { type: "number", description: "Quantity (default 1)" },
-      unit_price: { type: "number", description: "Unit price", required: true },
+      unit_price: { type: "number", description: "Unit price (for single-line bill)" },
       tax_rate_pct: { type: "number", description: "Tax rate % (default 18)" },
+      lines: { type: "array", description: "Optional multi-line items: [{ item_code?, hsn_sac_code?, description, quantity, unit_price, tax_rate_pct }]" },
+      lines_text: { type: "string", description: "Optional newline-separated items: 'Description | Qty | UnitPrice | Tax% | HSN?'" },
       vendor_invoice_ref: { type: "string", description: "Vendor's invoice number" },
       bill_date: { type: "string", description: "YYYY-MM-DD" },
+      auto_create_party: { type: "boolean", description: "If true and vendor does not exist, automatically create the Vendor record on approval" },
+      party_tax_id: { type: "string", description: "Optional Vendor GSTIN/PAN/EIN/VAT when auto-creating a new Vendor" },
+      is_inter_state: { type: "boolean", description: "Optional IGST inter-state supply flag (India GST)" },
+      is_reverse_charge: { type: "boolean", description: "Optional Reverse Charge (RCM) flag" },
     },
     async dryRun(args, ctx): Promise<ToolDryRunPreview> {
       const rbac = checkRbac(ctx, "purchases:write");
       const orgId = ctx.organization.organizationId;
-      const vendor = await resolvePartyByIdOrName(orgId, String(args.vendor ?? ""));
-      if (!vendor) throw new Error(`Vendor "${String(args.vendor)}" not found.`);
+      const vendorRef = String(args.vendor ?? "").trim();
+      if (!vendorRef) throw new Error("Vendor name or code is required.");
+
+      const vendor = await resolvePartyByIdOrName(orgId, vendorRef);
+      const allowAutoCreate = isTruthyFlag(args.auto_create_party);
+      if (!vendor && !allowAutoCreate) {
+        throw new Error(
+          `Vendor "${vendorRef}" not found. Pass auto_create_party: true or create the vendor first.`
+        );
+      }
       const defaults = await resolveDefaultAccounts(orgId);
       if (!defaults.expense || !defaults.inputTax || !defaults.payable) {
         throw new Error("Default Expense, Input Tax, or Payable ledgers are missing.");
       }
 
-      const qty = d(String(args.quantity ?? 1));
-      const price = d(String(args.unit_price ?? 0));
-      const taxPct = d(String(args.tax_rate_pct ?? 18));
-      if (qty.lte(0) || price.lte(0) || taxPct.lt(0)) {
-        throw new Error("Bill quantity and unit price must be greater than zero, and tax rate cannot be negative.");
+      const defaultTax = ctx.organization.activeTaxRegime === "INDIA_GST" ? "18" : "0";
+      const parsedLines = parseCommercialLinesArg(args, defaultTax);
+      if (parsedLines.length === 0) {
+        throw new Error("Provide at least one vendor bill line item (unit_price > 0 or 'lines' / 'lines_text').");
       }
-      const subtotal = roundMoney(mulMoney(qty, price, 4), 2);
-      const taxTotal = roundMoney(subtotal.times(taxPct).dividedBy(100), 2);
+
+      let subtotal = d(0);
+      let taxTotal = d(0);
+      const normalizedLines = parsedLines.map((l) => {
+        const qty = d(l.quantity);
+        const price = d(l.unitPrice);
+        const rate = d(l.taxRatePct);
+        if (qty.lte(0) || price.lt(0) || rate.lt(0)) {
+          throw new Error(`Invalid bill quantity, unit price, or tax rate on line "${l.description}".`);
+        }
+        const lineSub = roundMoney(mulMoney(qty, price, 4), 2);
+        const lineTax = roundMoney(mulMoney(lineSub, divMoney(rate, 100, 6), 4), 2);
+        subtotal = subtotal.plus(lineSub);
+        taxTotal = taxTotal.plus(lineTax);
+        return {
+          itemCode: l.itemCode ?? null,
+          hsnSacCode: l.hsnSacCode ?? null,
+          description: l.description,
+          quantity: qty.toFixed(2),
+          unitPrice: price.toFixed(2),
+          taxRatePct: rate.toFixed(2),
+          lineSubtotal: lineSub.toFixed(2),
+          lineTax: lineTax.toFixed(2),
+        };
+      });
+
+      subtotal = roundMoney(subtotal, 2);
+      taxTotal = roundMoney(taxTotal, 2);
       const grandTotal = roundMoney(subtotal.plus(taxTotal), 2);
       if (grandTotal.lte(0)) throw new Error("Vendor bill grand total must be greater than zero.");
+
       const billDate = String(args.bill_date ?? todayIso());
       const dueDate = addDaysIso(billDate, 30);
+      const isRcm = isTruthyFlag(args.is_reverse_charge);
 
       let periodLockOk = true;
       const warnings: string[] = [];
+      if (!vendor && allowAutoCreate) {
+        warnings.push(`New Vendor "${vendorRef}" will be auto-created upon approval.`);
+      }
+      if (isRcm) {
+        warnings.push("Reverse Charge (RCM) enabled: Vendor AP credited for taxable amount; self-assessed tax accounted separately.");
+      }
       try {
-        await assertNotLocked({ organizationId: orgId, postingDate: new Date(billDate) });
+        await assertNotLocked({ organizationId: orgId, postingDate: new Date(billDate), moduleKey: "PURCHASES" });
       } catch (e) {
         periodLockOk = false;
         warnings.push(e instanceof Error ? e.message : "Period locked.");
@@ -1384,36 +2042,80 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
           credit: "0.00",
         });
       }
-      drCrLines.push({
-        accountCode: defaults.payable.code,
-        accountName: `${defaults.payable.name} (${vendor.name})`,
-        debit: "0.00",
-        credit: grandTotal.toFixed(2),
-      });
+      if (isRcm && taxTotal.gt(0)) {
+        drCrLines.push(
+          {
+            accountCode: defaults.payable.code,
+            accountName: `${defaults.payable.name} (${vendor?.name ?? vendorRef})`,
+            debit: "0.00",
+            credit: subtotal.toFixed(2),
+          },
+          {
+            accountCode: defaults.outputTax?.code ?? defaults.payable.code,
+            accountName: `${defaults.outputTax?.name ?? "RCM Tax Payable"} (RCM)`,
+            debit: "0.00",
+            credit: taxTotal.toFixed(2),
+          }
+        );
+      } else {
+        drCrLines.push({
+          accountCode: defaults.payable.code,
+          accountName: `${defaults.payable.name} (${vendor?.name ?? vendorRef})`,
+          debit: "0.00",
+          credit: grandTotal.toFixed(2),
+        });
+      }
 
       return {
-        actionSummary: `Post Vendor Bill from ${vendor.name} for ${ctx.organization.baseCurrencyCode} ${grandTotal.toFixed(2)}`,
-        headline: `Vendor Bill Preview — ${vendor.name}`,
+        actionSummary: `Post Vendor Bill (${normalizedLines.length} line${normalizedLines.length > 1 ? "s" : ""}) from ${vendor?.name ?? vendorRef} for ${ctx.organization.baseCurrencyCode} ${grandTotal.toFixed(2)}`,
+        headline: `Vendor Bill Preview — ${vendor?.name ?? vendorRef}`,
         warnings,
         drCrLines,
         totals: { debit: grandTotal.toFixed(2), credit: grandTotal.toFixed(2), balanced: true },
         details: [
-          { label: "Vendor", value: vendor.name },
+          { label: "Vendor", value: vendor ? `${vendor.name} (${vendor.code})` : `${vendorRef} (New Vendor)` },
           { label: "Vendor Ref #", value: String(args.vendor_invoice_ref ?? "—") },
           { label: "Bill / Due Date", value: `${billDate} → ${dueDate}` },
+          {
+            label: normalizedLines.length === 1 ? "Line" : `Items (${normalizedLines.length})`,
+            value:
+              normalizedLines.length === 1
+                ? `${normalizedLines[0].description} × ${normalizedLines[0].quantity} @ ${normalizedLines[0].unitPrice} (+${normalizedLines[0].taxRatePct}% tax)`
+                : normalizedLines.map((l) => `${l.description} (${l.quantity}×${l.unitPrice} @${l.taxRatePct}%)`).join("; "),
+          },
         ],
+        sampleRows:
+          normalizedLines.length > 1
+            ? normalizedLines.map((l) => ({
+                Description: l.description,
+                Qty: l.quantity,
+                Rate: l.unitPrice,
+                "Tax %": `${l.taxRatePct}%`,
+                Tax: l.lineTax,
+                Subtotal: l.lineSubtotal,
+              }))
+            : undefined,
         resolvedArgs: {
-          vendor_id: vendor.id,
+          vendor_id: vendor?.id ?? null,
+          new_vendor_name: vendor ? null : vendorRef,
+          party_tax_id: args.party_tax_id ? String(args.party_tax_id) : null,
           vendor_invoice_ref: args.vendor_invoice_ref ? String(args.vendor_invoice_ref) : undefined,
           bill_date: billDate,
           due_date: dueDate,
+          is_inter_state: args.is_inter_state !== undefined ? isTruthyFlag(args.is_inter_state) : undefined,
+          is_reverse_charge: isRcm,
           expense_account_id: defaults.expense.id,
           input_tax_account_id: defaults.inputTax.id,
           payable_account_id: defaults.payable.id,
-          description: String(args.description),
-          quantity: qty.toFixed(2),
-          unit_price: price.toFixed(2),
-          tax_rate_pct: taxPct.toFixed(2),
+          rcm_payable_account_id: defaults.outputTax?.id ?? null,
+          resolved_lines: normalizedLines.map((l) => ({
+            itemCode: l.itemCode,
+            hsnSacCode: l.hsnSacCode,
+            description: l.description,
+            quantity: l.quantity,
+            unitPrice: l.unitPrice,
+            taxRatePct: l.taxRatePct,
+          })),
         },
         checks: {
           rbacOk: rbac.ok,
@@ -1429,39 +2131,524 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
         throw new Error("Forbidden: missing permission 'purchases:write'.");
       }
       const orgId = ctx.organization.organizationId;
-      await assertTenantOwnership(orgId, {
-        partyId: String(args.vendor_id),
-        accountIds: [
-          String(args.expense_account_id),
-          String(args.input_tax_account_id),
-          String(args.payable_account_id),
-        ],
-      });
+
+      let vendorId = args.vendor_id ? String(args.vendor_id) : "";
+      let autoCreatedNote = "";
+      if (!vendorId && args.new_vendor_name) {
+        const created = await createQuickPartyForBot({
+          organizationId: orgId,
+          name: String(args.new_vendor_name),
+          partyType: "VENDOR",
+          currencyCode: ctx.organization.baseCurrencyCode,
+          taxId: args.party_tax_id ? String(args.party_tax_id) : null,
+          actorId: ctx.session.userId,
+        });
+        vendorId = created.id;
+        autoCreatedNote = ` (auto-created Vendor ${created.code})`;
+      }
+
+      const accountIds = [
+        String(args.expense_account_id),
+        String(args.input_tax_account_id),
+        String(args.payable_account_id),
+      ];
+      if (args.rcm_payable_account_id) accountIds.push(String(args.rcm_payable_account_id));
+
+      await assertTenantOwnership(orgId, { partyId: vendorId, accountIds });
+
+      const lines =
+        Array.isArray(args.resolved_lines) && args.resolved_lines.length > 0
+          ? (args.resolved_lines as Array<Record<string, unknown>>).map((l) => ({
+              itemCode: l.itemCode ? String(l.itemCode) : null,
+              hsnSacCode: l.hsnSacCode ? String(l.hsnSacCode) : null,
+              description: String(l.description),
+              quantity: String(l.quantity),
+              unitPrice: String(l.unitPrice),
+              taxRatePct: String(l.taxRatePct),
+            }))
+          : [
+              {
+                description: String(args.description),
+                quantity: String(args.quantity),
+                unitPrice: String(args.unit_price),
+                taxRatePct: String(args.tax_rate_pct),
+              },
+            ];
+
       const res = await createAndPostVendorBill({
         organizationId: orgId,
-        vendorId: String(args.vendor_id),
+        vendorId,
         vendorInvoiceRef: args.vendor_invoice_ref ? String(args.vendor_invoice_ref) : undefined,
         billDate: String(args.bill_date),
         dueDate: String(args.due_date),
         currencyCode: ctx.organization.baseCurrencyCode,
         exchangeRate: "1",
+        isInterState: typeof args.is_inter_state === "boolean" ? args.is_inter_state : undefined,
+        isReverseCharge: typeof args.is_reverse_charge === "boolean" ? args.is_reverse_charge : undefined,
         expenseAccountId: String(args.expense_account_id),
         inputTaxAccountId: String(args.input_tax_account_id),
         payableAccountId: String(args.payable_account_id),
-        lines: [
-          {
-            description: String(args.description),
-            quantity: String(args.quantity),
-            unitPrice: String(args.unit_price),
-            taxRatePct: String(args.tax_rate_pct),
-          },
-        ],
+        rcmOutputTaxAccountId: args.rcm_payable_account_id ? String(args.rcm_payable_account_id) : undefined,
+        lines,
         actorId: ctx.session.userId,
       });
       return {
-        summary: `Posted Vendor Bill ${res.billNumber} for ${ctx.organization.baseCurrencyCode} ${toMoneyString(res.grandTotal)}.`,
+        summary: `Posted Vendor Bill ${res.billNumber}${autoCreatedNote} (${lines.length} line${lines.length > 1 ? "s" : ""}) for ${ctx.organization.baseCurrencyCode} ${toMoneyString(res.grandTotal)}.`,
         data: { bill: res, voucher: res.voucher },
         resultHref: "/purchases/bills",
+      };
+    },
+  },
+
+  // RETAIL POS SHIFT & CHECKOUT WRITES
+  {
+    name: "open_pos_shift",
+    domain: "pos",
+    description: "Open a new Retail POS Cashier Shift on a terminal with an opening cash float.",
+    kind: "WRITE",
+    requiredPermission: "pos:operate",
+    parameters: {
+      terminal: { type: "string", description: "POS terminal ID, code, or name (defaults to primary active terminal)" },
+      opening_float: { type: "number", description: "Opening cash drawer float (>= 0, default 0)" },
+    },
+    async dryRun(args, ctx): Promise<ToolDryRunPreview> {
+      const rbac = checkRbac(ctx, "pos:operate");
+      const orgId = ctx.organization.organizationId;
+      const terminal = await resolvePosTerminal(orgId, args.terminal ? String(args.terminal) : undefined);
+      if (!terminal) {
+        throw new Error(`No active POS terminal found in ${ctx.organization.name}. Create a POS terminal in /pos/register first.`);
+      }
+      await assertTenantOwnership(orgId, { posTerminalId: terminal.id });
+
+      const existingOpen = await prisma.posShift.findFirst({
+        where: { organizationId: orgId, terminalId: terminal.id, status: "OPEN" },
+      });
+      if (existingOpen) {
+        throw new Error(
+          `Terminal ${terminal.name} (${terminal.code}) already has an OPEN shift (${existingOpen.id}). Close it before opening a new shift.`
+        );
+      }
+
+      const openingFloat = roundMoney(String(args.opening_float ?? 0), 2);
+      if (openingFloat.lt(0)) throw new Error("Opening float cannot be negative.");
+
+      return {
+        actionSummary: `Open POS Shift on ${terminal.name} (${terminal.code}) with ${ctx.organization.baseCurrencyCode} ${openingFloat.toFixed(2)} opening float`,
+        headline: `Open POS Shift — ${terminal.name}`,
+        details: [
+          { label: "Terminal", value: `${terminal.name} (${terminal.code})` },
+          { label: "Location", value: terminal.location ?? "Primary Counter" },
+          { label: "Opening Cash Float", value: `${ctx.organization.baseCurrencyCode} ${openingFloat.toFixed(2)}` },
+          { label: "Cashier", value: ctx.session.fullName },
+        ],
+        resolvedArgs: {
+          terminal_id: terminal.id,
+          opening_float: openingFloat.toFixed(2),
+        },
+        checks: {
+          rbacOk: rbac.ok,
+          rbacPermission: rbac.perm,
+          periodLockOk: true,
+          tenantOwnershipOk: true,
+          companyMatched: true,
+        },
+      };
+    },
+    async commit(args, ctx) {
+      if (!hasPermission(ctx.session.role, "pos:operate")) {
+        throw new Error("Forbidden: missing permission 'pos:operate'.");
+      }
+      const orgId = ctx.organization.organizationId;
+      const terminalId = String(args.terminal_id);
+      await assertTenantOwnership(orgId, { posTerminalId: terminalId });
+      const shift = await openPosShift({
+        organizationId: orgId,
+        terminalId,
+        cashierId: ctx.session.userId,
+        openingFloat: String(args.opening_float ?? "0.00"),
+      });
+      return {
+        summary: `Opened POS shift ${shift.id} on ${shift.terminal.name} (${shift.terminal.code}) with opening float ${ctx.organization.baseCurrencyCode} ${toMoneyString(shift.openingFloat)}.`,
+        data: { shift },
+        resultHref: "/pos/register",
+      };
+    },
+  },
+  {
+    name: "close_pos_shift",
+    domain: "pos",
+    description: "Close an open Retail POS Shift and compute expected cash vs. counted closing float over/short variance.",
+    kind: "WRITE",
+    requiredPermission: "pos:operate",
+    parameters: {
+      shift_id: { type: "string", description: "Optional open POS Shift ID (defaults to active open shift)" },
+      closing_float: { type: "number", description: "Counted closing cash in drawer (>= 0)", required: true },
+    },
+    async dryRun(args, ctx): Promise<ToolDryRunPreview> {
+      const rbac = checkRbac(ctx, "pos:operate");
+      const orgId = ctx.organization.organizationId;
+
+      const shift = await prisma.posShift.findFirst({
+        where: {
+          organizationId: orgId,
+          status: "OPEN",
+          ...(args.shift_id ? { id: String(args.shift_id) } : {}),
+        },
+        include: {
+          terminal: true,
+          invoices: { include: { payments: true } },
+        },
+        orderBy: { openedAt: "desc" },
+      });
+      if (!shift) {
+        throw new Error("No open POS shift found in the active company.");
+      }
+      await assertTenantOwnership(orgId, { posShiftId: shift.id, posTerminalId: shift.terminalId });
+
+      const closingFloat = roundMoney(String(args.closing_float ?? 0), 2);
+      if (closingFloat.lt(0)) throw new Error("Closing cash float cannot be negative.");
+
+      const cashSales = shift.invoices.reduce((sum, inv) => {
+        const cashTender = inv.payments
+          .filter((p) => p.method === "CASH")
+          .reduce((s, p) => s.plus(d(p.amount.toString())), d(0));
+        return sum.plus(cashTender);
+      }, d(0));
+      const expectedCash = roundMoney(d(shift.openingFloat.toString()).plus(cashSales), 2);
+      const variance = roundMoney(closingFloat.minus(expectedCash), 2);
+
+      const warnings: string[] = [];
+      if (!variance.eq(0)) {
+        warnings.push(
+          `Cash drawer ${variance.gt(0) ? "OVER" : "SHORT"} by ${ctx.organization.baseCurrencyCode} ${variance.abs().toFixed(2)}.`
+        );
+      }
+
+      return {
+        actionSummary: `Close POS Shift on ${shift.terminal.name}: Counted ${closingFloat.toFixed(2)} vs Expected ${expectedCash.toFixed(2)} (Variance ${variance.toFixed(2)})`,
+        headline: `Close POS Shift Reconciliation — ${shift.terminal.name}`,
+        warnings,
+        details: [
+          { label: "Terminal", value: `${shift.terminal.name} (${shift.terminal.code})` },
+          { label: "Receipts in Shift", value: String(shift.invoices.length) },
+          { label: "Opening Float", value: `${ctx.organization.baseCurrencyCode} ${toMoneyString(shift.openingFloat)}` },
+          { label: "Cash Sales", value: `${ctx.organization.baseCurrencyCode} ${roundMoney(cashSales, 2).toFixed(2)}` },
+          { label: "Expected Cash", value: `${ctx.organization.baseCurrencyCode} ${expectedCash.toFixed(2)}` },
+          { label: "Counted Closing Cash", value: `${ctx.organization.baseCurrencyCode} ${closingFloat.toFixed(2)}` },
+          { label: "Cash Variance", value: `${ctx.organization.baseCurrencyCode} ${variance.toFixed(2)}` },
+        ],
+        resolvedArgs: {
+          shift_id: shift.id,
+          closing_float: closingFloat.toFixed(2),
+        },
+        checks: {
+          rbacOk: rbac.ok,
+          rbacPermission: rbac.perm,
+          periodLockOk: true,
+          tenantOwnershipOk: true,
+          companyMatched: true,
+        },
+      };
+    },
+    async commit(args, ctx) {
+      if (!hasPermission(ctx.session.role, "pos:operate")) {
+        throw new Error("Forbidden: missing permission 'pos:operate'.");
+      }
+      const orgId = ctx.organization.organizationId;
+      const shiftId = String(args.shift_id);
+      await assertTenantOwnership(orgId, { posShiftId: shiftId });
+      const closed = await closePosShift({
+        organizationId: orgId,
+        shiftId,
+        closingFloat: String(args.closing_float),
+        actorId: ctx.session.userId,
+      });
+      return {
+        summary: `Closed POS shift ${closed.id} on ${closed.terminal.name}: Expected ${ctx.organization.baseCurrencyCode} ${toMoneyString(closed.expectedCash ?? 0)}, Counted ${toMoneyString(closed.closingFloat ?? 0)}, Variance ${toMoneyString(closed.varianceAmount ?? 0)}.`,
+        data: { shift: closed },
+        resultHref: "/pos/register",
+      };
+    },
+  },
+  {
+    name: "create_pos_sale",
+    domain: "pos",
+    description:
+      "Stage and post a Retail POS Sale with multi-SKU cart lines, split tenders (CASH/CARD/UPI/WALLET/BANK_TRANSFER), multi-rate tax snapshot, automatic balanced POS double-entry voucher, thermal receipt, and Store godown stock deduction.",
+    kind: "WRITE",
+    requiredPermission: "pos:operate",
+    parameters: {
+      terminal: { type: "string", description: "POS terminal ID, code, or name (defaults to terminal with active open shift)" },
+      shift_id: { type: "string", description: "Optional open POS Shift ID (auto-selected if omitted)" },
+      customer: { type: "string", description: "Optional walk-in Customer ID, code, or name" },
+      godown: { type: "string", description: "Optional Store Godown ID, code, or name for stock deduction" },
+      item_code: { type: "string", description: "Optional SKU code (for single-item POS sale)" },
+      description: { type: "string", description: "Item description (for single-item POS sale)" },
+      quantity: { type: "number", description: "Quantity (default 1)" },
+      unit_price: { type: "number", description: "Unit price (for single-item POS sale)" },
+      tax_rate_pct: { type: "number", description: "Tax rate % (default 18 for India GST, 0 otherwise)" },
+      lines: { type: "array", description: "Optional multi-SKU cart: [{ item_code?, hsn_sac_code?, description, quantity, unit_price, tax_rate_pct }]" },
+      lines_text: { type: "string", description: "Optional newline-separated cart: 'SKU | Description | Qty | Price | Tax%' or 'Description | Qty | Price | Tax%'" },
+      payments: { type: "array", description: "Optional split tenders: [{ method: 'CASH'|'CARD'|'UPI'|'WALLET'|'BANK_TRANSFER', amount, reference? }]" },
+      payments_text: { type: "string", description: "Optional split tenders text: 'CASH: 500, UPI: 680' (must equal grand total)" },
+      tender_method: { type: "string", description: "Single tender method if not splitting: CASH, CARD, UPI, WALLET, BANK_TRANSFER" },
+      payment_reference: { type: "string", description: "Optional UPI/Card auth reference #" },
+      deduct_stock: { type: "boolean", description: "Deduct matched SKU quantities from Store godown (default true)" },
+    },
+    async dryRun(args, ctx): Promise<ToolDryRunPreview> {
+      const rbac = checkRbac(ctx, "pos:operate");
+      const orgId = ctx.organization.organizationId;
+
+      // Resolve terminal & open shift
+      let terminal = args.terminal ? await resolvePosTerminal(orgId, String(args.terminal)) : null;
+      const openShift = await prisma.posShift.findFirst({
+        where: {
+          organizationId: orgId,
+          status: "OPEN",
+          ...(args.shift_id ? { id: String(args.shift_id) } : {}),
+          ...(terminal ? { terminalId: terminal.id } : {}),
+        },
+        include: { terminal: true },
+        orderBy: { openedAt: "desc" },
+      });
+      if (!openShift) {
+        throw new Error(
+          `No OPEN POS shift found in ${ctx.organization.name}. Ask PrimeBot to "Open POS shift" first before recording POS sales.`
+        );
+      }
+      terminal = openShift.terminal;
+
+      const customer = args.customer ? await resolvePartyByIdOrName(orgId, String(args.customer)) : null;
+      if (args.customer && !customer) {
+        throw new Error(`Customer "${String(args.customer)}" not found in ${ctx.organization.name}.`);
+      }
+
+      let godownId: string | null = null;
+      let godownLabel = "Auto (Store / Default Godown)";
+      if (args.godown) {
+        const gRef = String(args.godown).trim();
+        const foundGodown = await prisma.godown.findFirst({
+          where: {
+            organizationId: orgId,
+            isActive: true,
+            OR: [
+              { id: gRef },
+              { code: { equals: gRef, mode: "insensitive" } },
+              { name: { equals: gRef, mode: "insensitive" } },
+              { name: { contains: gRef, mode: "insensitive" } },
+            ],
+          },
+        });
+        if (!foundGodown) throw new Error(`Godown "${gRef}" not found in ${ctx.organization.name}.`);
+        godownId = foundGodown.id;
+        godownLabel = `${foundGodown.name} (${foundGodown.code})`;
+      }
+
+      await assertTenantOwnership(orgId, {
+        posTerminalId: terminal.id,
+        posShiftId: openShift.id,
+        ...(customer ? { partyId: customer.id } : {}),
+        ...(godownId ? { godownIds: [godownId] } : {}),
+      });
+
+      const defaultTax = ctx.organization.activeTaxRegime === "INDIA_GST" ? "18" : "0";
+      const parsedLines = parseCommercialLinesArg(args, defaultTax);
+      if (parsedLines.length === 0) {
+        throw new Error("Provide at least one POS item line (unit_price > 0 or 'lines' / 'lines_text').");
+      }
+
+      let subtotal = d(0);
+      let taxTotal = d(0);
+      const normalizedLines = parsedLines.map((l) => {
+        const qty = d(l.quantity);
+        const price = d(l.unitPrice);
+        const rate = d(l.taxRatePct);
+        if (qty.lte(0) || price.lt(0) || rate.lt(0)) {
+          throw new Error(`Invalid POS quantity, unit price, or tax rate on "${l.description}".`);
+        }
+        const lineSub = roundMoney(mulMoney(qty, price, 4), 2);
+        const lineTax = roundMoney(mulMoney(lineSub, divMoney(rate, 100, 6), 4), 2);
+        subtotal = subtotal.plus(lineSub);
+        taxTotal = taxTotal.plus(lineTax);
+        return {
+          itemCode: l.itemCode ?? null,
+          hsnSacCode: l.hsnSacCode ?? null,
+          description: l.description,
+          quantity: qty.toFixed(2),
+          unitPrice: price.toFixed(2),
+          taxRatePct: rate.toFixed(2),
+          lineTotal: roundMoney(lineSub.plus(lineTax), 2).toFixed(2),
+        };
+      });
+
+      subtotal = roundMoney(subtotal, 2);
+      taxTotal = roundMoney(taxTotal, 2);
+      const grandTotal = roundMoney(subtotal.plus(taxTotal), 2);
+      if (grandTotal.lte(0)) throw new Error("POS sale total must be greater than zero.");
+
+      const payments = parsePosPaymentsArg(args, grandTotal.toFixed(2));
+      const tenderSum = roundMoney(sumMoney(payments.map((p) => p.amount)), 2);
+      if (!isEqualMoney(grandTotal, tenderSum, 2)) {
+        throw new Error(
+          `POS tender mismatch: Split tenders sum to ${tenderSum.toFixed(2)}, but Grand Total is ${grandTotal.toFixed(2)}. Adjust tender amounts to match exactly.`
+        );
+      }
+
+      const saleDate = todayIso();
+      let periodLockOk = true;
+      const warnings: string[] = [];
+      try {
+        await assertNotLocked({ organizationId: orgId, postingDate: new Date(saleDate), moduleKey: "SALES" });
+      } catch (e) {
+        periodLockOk = false;
+        warnings.push(e instanceof Error ? e.message : "Period locked.");
+      }
+
+      // Resolve terminal ledger names for crisp Dr/Cr preview
+      const ledgerAccounts = await prisma.ledgerAccount.findMany({
+        where: {
+          organizationId: orgId,
+          id: { in: [terminal.cashAccountId, terminal.bankAccountId, terminal.salesAccountId, terminal.taxAccountId] },
+        },
+        select: { id: true, code: true, name: true },
+      });
+      const accMap = new Map(ledgerAccounts.map((a) => [a.id, a]));
+
+      const drCrLines = payments.map((p) => {
+        const acc = accMap.get(p.method === "CASH" ? terminal!.cashAccountId : terminal!.bankAccountId);
+        return {
+          accountCode: acc?.code,
+          accountName: `${acc?.name ?? (p.method === "CASH" ? "Cash" : "Bank")} (POS ${p.method})`,
+          debit: p.amount,
+          credit: "0.00",
+        };
+      });
+      const salesAcc = accMap.get(terminal.salesAccountId);
+      drCrLines.push({
+        accountCode: salesAcc?.code,
+        accountName: salesAcc?.name ?? "POS Retail Sales",
+        debit: "0.00",
+        credit: subtotal.toFixed(2),
+      });
+      if (taxTotal.gt(0)) {
+        const taxAcc = accMap.get(terminal.taxAccountId);
+        drCrLines.push({
+          accountCode: taxAcc?.code,
+          accountName: `${taxAcc?.name ?? "Output Tax"} (${ctx.organization.activeTaxRegime})`,
+          debit: "0.00",
+          credit: taxTotal.toFixed(2),
+        });
+      }
+
+      const deductStock = args.deduct_stock === undefined ? true : isTruthyFlag(args.deduct_stock);
+      const skuCount = normalizedLines.filter((l) => Boolean(l.itemCode)).length;
+
+      return {
+        actionSummary: `Post POS Sale (${normalizedLines.length} item${normalizedLines.length > 1 ? "s" : ""}) on ${terminal.name} for ${ctx.organization.baseCurrencyCode} ${grandTotal.toFixed(2)} via ${payments.map((p) => `${p.method} ${p.amount}`).join(" + ")}`,
+        headline: `Retail POS Checkout Preview — ${terminal.name}`,
+        warnings,
+        drCrLines,
+        totals: { debit: grandTotal.toFixed(2), credit: grandTotal.toFixed(2), balanced: true },
+        details: [
+          { label: "Terminal / Shift", value: `${terminal.name} (${terminal.code}) • Open Shift` },
+          { label: "Customer", value: customer ? `${customer.name} (${customer.code})` : "Walk-In Retail Customer" },
+          { label: "Tenders", value: payments.map((p) => `${p.method}: ${p.amount}`).join(" | ") },
+          { label: "Subtotal / Tax / Total", value: `${subtotal.toFixed(2)} + ${taxTotal.toFixed(2)} = ${grandTotal.toFixed(2)}` },
+          {
+            label: "Inventory Stock OUT",
+            value: deductStock
+              ? skuCount > 0
+                ? `${skuCount} SKU line(s) from ${godownLabel}`
+                : `Enabled (${godownLabel} — add SKU codes to deduct stock)`
+              : "Disabled",
+          },
+        ],
+        sampleRows: normalizedLines.map((l) => ({
+          SKU: l.itemCode ?? "—",
+          Item: l.description,
+          Qty: l.quantity,
+          Rate: l.unitPrice,
+          "Tax %": `${l.taxRatePct}%`,
+          Total: l.lineTotal,
+        })),
+        resolvedArgs: {
+          terminal_id: terminal.id,
+          shift_id: openShift.id,
+          customer_id: customer?.id ?? null,
+          godown_id: godownId,
+          deduct_stock: deductStock,
+          sale_date: saleDate,
+          lines: normalizedLines.map((l) => ({
+            itemCode: l.itemCode,
+            hsnSacCode: l.hsnSacCode,
+            description: l.description,
+            quantity: l.quantity,
+            unitPrice: l.unitPrice,
+            taxRatePct: l.taxRatePct,
+          })),
+          payments,
+        },
+        checks: {
+          rbacOk: rbac.ok,
+          rbacPermission: rbac.perm,
+          periodLockOk,
+          tenantOwnershipOk: true,
+          companyMatched: true,
+        },
+      };
+    },
+    async commit(args, ctx) {
+      if (!hasPermission(ctx.session.role, "pos:operate")) {
+        throw new Error("Forbidden: missing permission 'pos:operate'.");
+      }
+      const orgId = ctx.organization.organizationId;
+      const terminalId = String(args.terminal_id);
+      const shiftId = String(args.shift_id);
+      const customerId = args.customer_id ? String(args.customer_id) : null;
+      const godownId = args.godown_id ? String(args.godown_id) : null;
+
+      await assertTenantOwnership(orgId, {
+        posTerminalId: terminalId,
+        posShiftId: shiftId,
+        ...(customerId ? { partyId: customerId } : {}),
+        ...(godownId ? { godownIds: [godownId] } : {}),
+      });
+
+      const posInvoice = await checkoutPosSale({
+        organizationId: orgId,
+        terminalId,
+        shiftId,
+        customerId,
+        godownId,
+        deductStock: args.deduct_stock !== false,
+        saleDate: args.sale_date ? String(args.sale_date) : undefined,
+        lines: (args.lines as Array<Record<string, unknown>>).map((l) => ({
+          itemCode: l.itemCode ? String(l.itemCode) : null,
+          hsnSacCode: l.hsnSacCode ? String(l.hsnSacCode) : null,
+          description: String(l.description),
+          quantity: String(l.quantity),
+          unitPrice: String(l.unitPrice),
+          taxRatePct: String(l.taxRatePct),
+        })),
+        payments: (args.payments as Array<Record<string, unknown>>).map((p) => ({
+          method: normalizeTenderMethod(String(p.method)),
+          amount: String(p.amount),
+          reference: p.reference ? String(p.reference) : undefined,
+        })),
+        actorId: ctx.session.userId,
+      });
+
+      const stockNote =
+        posInvoice.stockDeductions.length > 0
+          ? ` Stock deducted for ${posInvoice.stockDeductions.map((s) => `${s.sku} (-${s.quantity} from ${s.godownCode})`).join(", ")}.`
+          : posInvoice.stockWarnings.length > 0
+            ? ` Note: ${posInvoice.stockWarnings.join(" ")}`
+            : "";
+
+      return {
+        summary: `Posted POS Receipt ${posInvoice.receiptNumber} for ${ctx.organization.baseCurrencyCode} ${toMoneyString(posInvoice.grandTotal)}${posInvoice.voucher ? ` (Voucher ${posInvoice.voucher.voucherNumber})` : ""}.${stockNote}`,
+        data: { posInvoice, voucher: posInvoice.voucher },
+        resultHref: `/print/pos/${posInvoice.id}`,
       };
     },
   },

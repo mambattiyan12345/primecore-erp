@@ -380,6 +380,8 @@ export interface TenantOwnershipChecks {
   approvalRequestId?: string;
   periodId?: string;
   recordLockId?: string;
+  posTerminalId?: string;
+  posShiftId?: string;
 }
 
 /**
@@ -575,6 +577,26 @@ export async function assertTenantOwnership(
     });
     if (!found) {
       throw new TenantOwnershipError("Record Lock ID does not belong to the active company.");
+    }
+  }
+
+  if (checks.posTerminalId) {
+    const found = await prisma.posTerminal.findFirst({
+      where: { id: checks.posTerminalId, organizationId },
+      select: { id: true },
+    });
+    if (!found) {
+      throw new TenantOwnershipError("POS Terminal ID does not belong to the active company.");
+    }
+  }
+
+  if (checks.posShiftId) {
+    const found = await prisma.posShift.findFirst({
+      where: { id: checks.posShiftId, organizationId },
+      select: { id: true },
+    });
+    if (!found) {
+      throw new TenantOwnershipError("POS Shift ID does not belong to the active company.");
     }
   }
 }
