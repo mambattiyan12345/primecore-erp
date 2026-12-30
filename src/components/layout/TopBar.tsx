@@ -41,6 +41,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   PieChart,
+  Plus,
   ReceiptText,
   RefreshCw,
   ScanText,
@@ -51,6 +52,7 @@ import {
   ShoppingBag,
   ShoppingCart,
   Sliders,
+  SlidersHorizontal,
   Sparkles,
   Store,
   Sun,
@@ -138,8 +140,9 @@ export const ERP_NAV_ITEMS: ErpNavItem[] = [
   { href: "/documents", label: "Document Vault", icon: FolderOpen, section: "Reports & Intelligence" },
 
   // Settings & Governance
+  { href: "/settings/companies", label: "Companies & Groups", shortcut: "Alt+K", icon: Building2, section: "Settings & Governance" },
   { href: "/settings/approvals", label: "Approval Workflows", icon: ShieldCheck, section: "Settings & Governance" },
-  { href: "/settings/locking-audit", label: "Locks & Audit Log", shortcut: "Alt+K", icon: Lock, section: "Settings & Governance" },
+  { href: "/settings/locking-audit", label: "Locks & Audit Log", icon: Lock, section: "Settings & Governance" },
   { href: "/settings/users", label: "Users & RBAC Roles", icon: Users, section: "Settings & Governance" },
   { href: "/settings/numbering", label: "Numbering Series", icon: FileText, section: "Settings & Governance" },
   { href: "/settings/importers", label: "Tally & Zoho Importer", shortcut: "Alt+O", icon: Upload, section: "Settings & Governance" },
@@ -163,8 +166,11 @@ export function TopBar() {
     setActiveTaxRegime,
     setGoToOpen,
     setFindOpen,
+    setAltCOpen,
     setCalcOpen,
     setCompanyModalOpen,
+    setFeaturesDrawerOpen,
+    setFeaturesTab,
     botDrawerOpen,
     setBotDrawerOpen,
     mobileNavOpen,
@@ -173,8 +179,11 @@ export function TopBar() {
     toggleSidebar,
   } = useErp();
   const [dark, setDark] = useState(false);
+  const [quickCreateOpen, setQuickCreateOpen] = useState(false);
   const router = useRouter();
   const regimeMeta = TAX_REGIMES[activeTaxRegime];
+
+  useEscapeStack(quickCreateOpen, () => setQuickCreateOpen(false), 55);
 
   useEffect(() => {
     setDark(document.documentElement.classList.contains("dark"));
@@ -254,15 +263,20 @@ export function TopBar() {
         <button
           type="button"
           onClick={() => setCompanyModalOpen(true)}
-          className="hidden h-7 min-w-0 max-w-[120px] items-center gap-1.5 rounded-md border border-border bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent md:inline-flex lg:max-w-[140px] xl:max-w-[160px]"
-          title={`Switch or Create Company (F3) • Base Currency: ${organization.baseCurrencyCode}`}
+          className="hidden h-7 min-w-0 max-w-[130px] items-center gap-1.5 rounded-md border border-border bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent md:inline-flex lg:max-w-[155px] xl:max-w-[180px]"
+          title={`Company Menu (Alt+K / F3) • Status: ${humanizeEnum(organization.status)} • Base Currency: ${organization.baseCurrencyCode}`}
         >
           <span className="truncate">{organization.name}</span>
+          {organization.status !== "ACTIVE" && (
+            <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[9px] font-semibold uppercase text-muted-foreground">
+              {humanizeEnum(organization.status)}
+            </span>
+          )}
           <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
             {organization.baseCurrencyCode}
           </span>
           <kbd className="hidden shrink-0 rounded border border-border bg-muted px-1 font-mono text-[9px] text-muted-foreground 2xl:inline">
-            F3
+            Alt+K
           </kbd>
         </button>
 
@@ -314,6 +328,131 @@ export function TopBar() {
             Alt+F
           </kbd>
         </Button>
+
+        {/* Zoho Books / Zoho ERP Global Quick-Create (+) Popover */}
+        <div className="relative">
+          <Button
+            type="button"
+            variant="default"
+            size="icon"
+            onClick={() => setQuickCreateOpen((p) => !p)}
+            className="h-7 w-7 rounded-md"
+            title="Quick Create (Zoho-style +)"
+            aria-label="Quick Create Menu"
+            aria-expanded={quickCreateOpen}
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </Button>
+          {quickCreateOpen && (
+            <>
+              <div
+                className="fixed inset-0 z-40"
+                onClick={() => setQuickCreateOpen(false)}
+                aria-hidden="true"
+              />
+              <div
+                role="menu"
+                aria-label="Quick Create Menu"
+                className="absolute left-0 top-9 z-50 w-72 rounded-xl border border-border bg-popover p-2.5 text-xs text-popover-foreground shadow-xl"
+              >
+                <div className="mb-2 flex items-center justify-between border-b border-border pb-1.5 px-1">
+                  <span className="font-semibold text-foreground">Quick Create</span>
+                  <span className="text-[10px] text-muted-foreground">Zoho + / Tally Shortcuts</span>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="space-y-0.5">
+                    <div className="px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      Sales &amp; AR
+                    </div>
+                    {[
+                      { label: "Sales Invoice", href: "/sales/invoices", kbd: "F8" },
+                      { label: "Retainer Invoice", href: "/sales/invoices?kind=RETAINER" },
+                      { label: "POS Retail Sale", href: "/pos/register", kbd: "F10" },
+                      { label: "Customer / Vendor", href: "/sales/customers" },
+                    ].map((it) => (
+                      <button
+                        key={it.label}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setQuickCreateOpen(false);
+                          router.push(it.href);
+                        }}
+                        className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+                      >
+                        <span>{it.label}</span>
+                        {it.kbd && (
+                          <kbd className="rounded border border-border bg-muted px-1 font-mono text-[9px] text-muted-foreground">
+                            {it.kbd}
+                          </kbd>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="space-y-0.5">
+                    <div className="px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      Accounting &amp; AP
+                    </div>
+                    {[
+                      { label: "Journal Voucher", href: "/accounting/vouchers/new?type=JOURNAL", kbd: "F7" },
+                      { label: "Payment / Receipt", href: "/accounting/vouchers/new?type=PAYMENT", kbd: "F5" },
+                      { label: "Vendor Bill", href: "/purchases/bills", kbd: "F9" },
+                      { label: "Expense Claim", href: "/spend/expenses" },
+                    ].map((it) => (
+                      <button
+                        key={it.label}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setQuickCreateOpen(false);
+                          router.push(it.href);
+                        }}
+                        className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+                      >
+                        <span>{it.label}</span>
+                        {it.kbd && (
+                          <kbd className="rounded border border-border bg-muted px-1 font-mono text-[9px] text-muted-foreground">
+                            {it.kbd}
+                          </kbd>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="mt-2 flex items-center justify-between border-t border-border pt-2">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setQuickCreateOpen(false);
+                      setAltCOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-primary hover:bg-accent"
+                  >
+                    <span>Inline Master</span>
+                    <kbd className="rounded border border-border bg-muted px-1 font-mono text-[9px] text-muted-foreground">
+                      Alt+C
+                    </kbd>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setQuickCreateOpen(false);
+                      router.push("/settings/companies?action=create");
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+                  >
+                    <span>New Company</span>
+                    <kbd className="rounded border border-border bg-muted px-1 font-mono text-[9px] text-muted-foreground">
+                      Alt+K
+                    </kbd>
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
       </div>
 
       {/* Right: Tax Regime, Mode Toggle, Tools & Account */}
@@ -404,6 +543,21 @@ export function TopBar() {
           >
             Alt+A
           </kbd>
+        </Button>
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          onClick={() => {
+            setFeaturesTab("F11");
+            setFeaturesDrawerOpen(true);
+          }}
+          className="hidden h-7 w-7 sm:inline-flex"
+          title="Company Features (F11) & Configure (F12)"
+          aria-label="Open F11 Company Features and F12 Configure"
+        >
+          <SlidersHorizontal className="h-3.5 w-3.5" />
         </Button>
 
         <Button

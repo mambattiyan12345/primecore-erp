@@ -2,7 +2,29 @@ import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { d, divMoney, mulMoney, roundMoney, sumMoney, toDbDecimal } from "@/lib/decimal";
 import { buildTaxSnapshot, type ExtendedTaxSnapshot } from "@/lib/tax/snapshot";
-import type { IndiaGstSupplyType } from "@/lib/tax/india-gst";
+import { resolveIndiaGstSupply, type IndiaGstSupplyType } from "@/lib/tax/india-gst";
+
+export type SalesSupplyTypeInput = IndiaGstSupplyType | "B2C";
+
+function normalizeSalesSupplyType(params: {
+  supplyType?: SalesSupplyTypeInput;
+  sellerGstin?: string | null;
+  placeOfSupply?: string | null;
+  isInterState?: boolean;
+  grandTotal: string;
+}): IndiaGstSupplyType | undefined {
+  if (!params.supplyType) return undefined;
+  if (params.supplyType === "B2C") {
+    return resolveIndiaGstSupply({
+      sellerGstin: params.sellerGstin,
+      buyerGstin: null,
+      placeOfSupply: params.placeOfSupply,
+      explicitInterState: params.isInterState,
+      invoiceGrandTotal: params.grandTotal,
+    }).supplyType;
+  }
+  return params.supplyType;
+}
 import { createAndPostVoucher } from "@/lib/accounting/voucher-engine";
 import { computeRealizedForexDiff } from "@/lib/accounting/realized-forex";
 import { generateDocumentNumber } from "@/lib/erp/numbering";
@@ -17,6 +39,17 @@ export interface CommercialLineInput {
   unitPrice: string;
   taxRatePct: string;
   cessRatePct?: string;
+}
+
+/**
+ * Computes an ISO YYYY-MM-DD due date by adding `paymentTermsDays` (default 30) to `invoiceDate`.
+ */
+export function computeDueDateFromTerms(invoiceDate: string, paymentTermsDays?: number | null): string {
+  const base = new Date(`${invoiceDate.slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(base.getTime())) return invoiceDate;
+  const days = Math.max(0, Math.trunc(paymentTermsDays ?? 0));
+  base.setUTCDate(base.getUTCDate() + days);
+  return base.toISOString().slice(0, 10);
 }
 
 function computeDocumentTotals(lines: CommercialLineInput[], options?: { isZeroRatedWithoutTax?: boolean }) {
@@ -64,7 +97,7 @@ export async function createSalesQuote(params: {
   currencyCode: string;
   exchangeRate: string;
   isInterState?: boolean;
-  supplyType?: IndiaGstSupplyType;
+  supplyType?: SalesSupplyTypeInput;
   notes?: string;
   lines: CommercialLineInput[];
   actorId: string;
@@ -88,6 +121,13 @@ export async function createSalesQuote(params: {
       params.supplyType === "NON_GST";
 
     const totals = computeDocumentTotals(params.lines, { isZeroRatedWithoutTax });
+    const resolvedSupplyType = normalizeSalesSupplyType({
+      supplyType: params.supplyType,
+      sellerGstin: org.gstin,
+      placeOfSupply: customer.placeOfSupply ?? undefined,
+      isInterState: params.isInterState,
+      grandTotal: totals.grandTotal.toFixed(2),
+    });
     const snapshot = buildTaxSnapshot({
       regime: org.activeTaxRegime,
       taxableAmount: totals.subtotal.toFixed(2),
@@ -96,7 +136,7 @@ export async function createSalesQuote(params: {
       sellerGstin: org.gstin,
       buyerGstin: customer.taxId,
       placeOfSupply: customer.placeOfSupply ?? undefined,
-      supplyType: params.supplyType,
+      supplyType: resolvedSupplyType,
       lines: totals.computed.map((l) => ({
         description: l.description,
         hsnSacCode: l.hsnSacCode,
@@ -165,7 +205,7 @@ export async function createSalesOrder(params: {
   currencyCode: string;
   exchangeRate: string;
   isInterState?: boolean;
-  supplyType?: IndiaGstSupplyType;
+  supplyType?: SalesSupplyTypeInput;
   lines: CommercialLineInput[];
   actorId: string;
 }) {
@@ -197,6 +237,13 @@ export async function createSalesOrder(params: {
       params.supplyType === "NON_GST";
 
     const totals = computeDocumentTotals(params.lines, { isZeroRatedWithoutTax });
+    const resolvedSupplyType = normalizeSalesSupplyType({
+      supplyType: params.supplyType,
+      sellerGstin: org.gstin,
+      placeOfSupply: customer.placeOfSupply ?? undefined,
+      isInterState: params.isInterState,
+      grandTotal: totals.grandTotal.toFixed(2),
+    });
     const snapshot = buildTaxSnapshot({
       regime: org.activeTaxRegime,
       taxableAmount: totals.subtotal.toFixed(2),
@@ -205,7 +252,7 @@ export async function createSalesOrder(params: {
       sellerGstin: org.gstin,
       buyerGstin: customer.taxId,
       placeOfSupply: customer.placeOfSupply ?? undefined,
-      supplyType: params.supplyType,
+      supplyType: resolvedSupplyType,
       lines: totals.computed.map((l) => ({
         description: l.description,
         hsnSacCode: l.hsnSacCode,
@@ -271,16 +318,18 @@ export async function createAndPostSalesInvoice(params: {
   organizationId: string;
   customerId: string;
   salesOrderId?: string;
+  invoiceKind?: "STANDARD" | "RETAINER" | "PROGRESS";
   invoiceDate: string;
-  dueDate: string;
+  dueDate?: string;
   currencyCode: string;
   exchangeRate: string;
   isInterState?: boolean;
   isReverseCharge?: boolean;
-  supplyType?: IndiaGstSupplyType;
+  supplyType?: SalesSupplyTypeInput;
   costCentreId?: string | null;
   receivableAccountId: string;
   revenueAccountId: string;
+  retainerLiabilityAccountId?: string;
   outputTaxAccountId: string;
   lines: CommercialLineInput[];
   actorId: string;
@@ -295,6 +344,12 @@ export async function createAndPostSalesInvoice(params: {
         where: { id: params.customerId, organizationId: params.organizationId },
       }),
     ]);
+
+    const invoiceKind = params.invoiceKind ?? "STANDARD";
+    const resolvedDueDate =
+      params.dueDate && params.dueDate.trim()
+        ? params.dueDate.trim()
+        : computeDueDateFromTerms(params.invoiceDate, customer.paymentTermsDays);
 
     let verifiedSalesOrderId: string | null = null;
     if (params.salesOrderId) {
@@ -313,6 +368,13 @@ export async function createAndPostSalesInvoice(params: {
       params.supplyType === "NON_GST";
 
     const totals = computeDocumentTotals(params.lines, { isZeroRatedWithoutTax });
+    const resolvedSupplyType = normalizeSalesSupplyType({
+      supplyType: params.supplyType,
+      sellerGstin: org.gstin,
+      placeOfSupply: customer.placeOfSupply ?? undefined,
+      isInterState: params.isInterState,
+      grandTotal: totals.grandTotal.toFixed(2),
+    });
     const snapshot = buildTaxSnapshot({
       regime: org.activeTaxRegime,
       taxableAmount: totals.subtotal.toFixed(2),
@@ -322,7 +384,7 @@ export async function createAndPostSalesInvoice(params: {
       sellerGstin: org.gstin,
       buyerGstin: customer.taxId,
       placeOfSupply: customer.placeOfSupply ?? undefined,
-      supplyType: params.supplyType,
+      supplyType: resolvedSupplyType,
       lines: totals.computed.map((l) => ({
         description: l.description,
         hsnSacCode: l.hsnSacCode,
@@ -337,7 +399,28 @@ export async function createAndPostSalesInvoice(params: {
     const invoiceSubtotal = d(snapshot.taxableAmount);
     const invoiceGrandTotal = d(snapshot.grandTotal);
     const invoiceTaxTotal = params.isReverseCharge ? d(0) : d(snapshot.totalTaxAmount);
-    const invoiceNumber = await generateDocumentNumber(params.organizationId, "SALES_INVOICE", "INV", tx);
+    const invoiceNumber =
+      invoiceKind === "RETAINER"
+        ? await generateDocumentNumber(params.organizationId, "RETAINER_INVOICE", "RET", tx)
+        : await generateDocumentNumber(params.organizationId, "SALES_INVOICE", "INV", tx);
+
+    let creditAccountId = params.revenueAccountId;
+    if (invoiceKind === "RETAINER") {
+      if (params.retainerLiabilityAccountId) {
+        creditAccountId = params.retainerLiabilityAccountId;
+      } else {
+        const acc2220 = await tx.ledgerAccount.findFirst({
+          where: { organizationId: params.organizationId, code: "2220" },
+          select: { id: true },
+        });
+        if (!acc2220) {
+          throw new Error(
+            "Retainer Liability ledger (2220 — Customer Advances / Retainer Liability) is missing from Chart of Accounts."
+          );
+        }
+        creditAccountId = acc2220.id;
+      }
+    }
 
     const voucherLines: Array<{
       accountId: string;
@@ -353,15 +436,21 @@ export async function createAndPostSalesInvoice(params: {
         partyRef: customer.id,
         debitAmount: toDbDecimal(invoiceGrandTotal),
         creditAmount: "0.0000",
-        narration: `AR Receivable for ${invoiceNumber} (${customer.name})`,
+        narration:
+          invoiceKind === "RETAINER"
+            ? `Retainer Receivable for ${invoiceNumber} (${customer.name})`
+            : `AR Receivable for ${invoiceNumber} (${customer.name})`,
       },
       {
-        accountId: params.revenueAccountId,
+        accountId: creditAccountId,
         costCentreId: params.costCentreId ?? null,
         partyRef: customer.id,
         debitAmount: "0.0000",
         creditAmount: toDbDecimal(invoiceSubtotal),
-        narration: `Sales Revenue for ${invoiceNumber}`,
+        narration:
+          invoiceKind === "RETAINER"
+            ? `Customer Advance / Retainer Liability (2220) for ${invoiceNumber}`
+            : `Sales Revenue for ${invoiceNumber}`,
       },
     ];
 
@@ -384,7 +473,10 @@ export async function createAndPostSalesInvoice(params: {
         referenceNumber: invoiceNumber,
         currencyCode: params.currencyCode,
         exchangeRate: params.exchangeRate,
-        narration: `Sales Invoice ${invoiceNumber} - ${customer.name}`,
+        narration:
+          invoiceKind === "RETAINER"
+            ? `Retainer Invoice ${invoiceNumber} - ${customer.name}`
+            : `Sales Invoice ${invoiceNumber} - ${customer.name}`,
         postImmediately: true,
         sourceEntityType: "SalesInvoice",
         taxSnapshotJson: snapshot,
@@ -401,7 +493,7 @@ export async function createAndPostSalesInvoice(params: {
         salesOrderId: verifiedSalesOrderId,
         customerId: customer.id,
         invoiceDate: new Date(params.invoiceDate),
-        dueDate: new Date(params.dueDate),
+        dueDate: new Date(resolvedDueDate),
         currencyCode: params.currencyCode,
         exchangeRate: toDbDecimal(params.exchangeRate, 8),
         subtotal: toDbDecimal(invoiceSubtotal),
@@ -409,6 +501,7 @@ export async function createAndPostSalesInvoice(params: {
         grandTotal: toDbDecimal(invoiceGrandTotal),
         balanceDue: toDbDecimal(invoiceGrandTotal),
         status: "POSTED",
+        invoiceKind,
         taxRegime: org.activeTaxRegime,
         taxSnapshotJson: snapshot as unknown as Prisma.InputJsonValue,
         costCentreId: params.costCentreId ?? null,
@@ -444,13 +537,218 @@ export async function createAndPostSalesInvoice(params: {
         entityId: invoice.id,
         action: "POST",
         nextJson: invoice,
-        reason: `Posted Sales Invoice ${invoiceNumber}`,
+        reason: `Posted ${invoiceKind === "RETAINER" ? "Retainer Invoice" : "Sales Invoice"} ${invoiceNumber}`,
         actorId: params.actorId,
       },
       tx
     );
 
     return invoice;
+  }, { maxWait: 10000, timeout: 30000 });
+}
+
+/**
+ * Applies a previously issued Customer Retainer Invoice against a Final Sales Invoice:
+ *   Dr 2220 Customer Advances / Retainer Liability (appliedAmount)
+ *     Cr Accounts Receivable (appliedAmount)
+ * Reduces targetInvoice.balanceDue and records retainerAppliedTotal on the retainer invoice.
+ */
+export async function applyRetainerToInvoice(params: {
+  organizationId: string;
+  retainerInvoiceId: string;
+  targetInvoiceId: string;
+  amountToApply: string;
+  applyDate: string;
+  receivableAccountId?: string;
+  retainerLiabilityAccountId?: string;
+  actorId: string;
+}) {
+  return prisma.$transaction(async (tx) => {
+    const [retainer, target] = await Promise.all([
+      tx.salesInvoice.findFirstOrThrow({
+        where: { id: params.retainerInvoiceId, organizationId: params.organizationId },
+        include: { customer: true },
+      }),
+      tx.salesInvoice.findFirstOrThrow({
+        where: { id: params.targetInvoiceId, organizationId: params.organizationId },
+        include: { customer: true },
+      }),
+    ]);
+
+    if (retainer.invoiceKind !== "RETAINER") {
+      throw new Error(`Document ${retainer.invoiceNumber} is not a Retainer Invoice.`);
+    }
+    if (retainer.status === "CANCELLED" || retainer.status === "DRAFT") {
+      throw new Error(
+        `Retainer Invoice ${retainer.invoiceNumber} cannot be applied while in ${retainer.status} status.`
+      );
+    }
+    if (target.invoiceKind === "RETAINER") {
+      throw new Error("Cannot apply a retainer against another Retainer Invoice.");
+    }
+    if (target.status === "CANCELLED" || target.status === "DRAFT" || target.status === "PAID") {
+      throw new Error(
+        `Target Invoice ${target.invoiceNumber} cannot accept retainer application in ${target.status} status.`
+      );
+    }
+    if (retainer.customerId !== target.customerId) {
+      throw new Error("Retainer Invoice and Final Sales Invoice must belong to the same customer.");
+    }
+    if (retainer.currencyCode !== target.currencyCode) {
+      throw new Error(
+        `Currency mismatch: Retainer (${retainer.currencyCode}) vs Invoice (${target.currencyCode}).`
+      );
+    }
+
+    const amount = roundMoney(d(params.amountToApply), 2);
+    if (amount.lte(0)) {
+      throw new Error("Retainer amount to apply must be > 0.");
+    }
+
+    const targetBalance = roundMoney(d(target.balanceDue.toString()), 2);
+    if (amount.gt(targetBalance)) {
+      throw new Error(
+        `Amount to apply (${amount.toFixed(2)}) exceeds target invoice balance due (${targetBalance.toFixed(2)}).`
+      );
+    }
+
+    const retainerSnap =
+      retainer.taxSnapshotJson &&
+      typeof retainer.taxSnapshotJson === "object" &&
+      !Array.isArray(retainer.taxSnapshotJson)
+        ? (retainer.taxSnapshotJson as Record<string, unknown>)
+        : {};
+    const alreadyApplied = roundMoney(
+      d(typeof retainerSnap.retainerAppliedTotal === "string" ? retainerSnap.retainerAppliedTotal : "0"),
+      2
+    );
+    const availableRetainer = roundMoney(d(retainer.subtotal.toString()).minus(alreadyApplied), 2);
+    if (amount.gt(availableRetainer)) {
+      throw new Error(
+        `Amount to apply (${amount.toFixed(2)}) exceeds unapplied retainer liability (${availableRetainer.toFixed(2)}).`
+      );
+    }
+
+    const retainerLiabilityAccId =
+      params.retainerLiabilityAccountId ??
+      (
+        await tx.ledgerAccount.findFirst({
+          where: { organizationId: params.organizationId, code: "2220" },
+          select: { id: true },
+        })
+      )?.id;
+    if (!retainerLiabilityAccId) {
+      throw new Error("Retainer Liability ledger (2220) not found in Chart of Accounts.");
+    }
+
+    const arAccId =
+      target.customer.receivableAccountId ??
+      params.receivableAccountId ??
+      (
+        await tx.ledgerAccount.findFirst({
+          where: { organizationId: params.organizationId, code: "1100" },
+          select: { id: true },
+        })
+      )?.id;
+    if (!arAccId) {
+      throw new Error("Accounts Receivable ledger (1100) not found.");
+    }
+
+    const { voucher } = await createAndPostVoucher(
+      {
+        organizationId: params.organizationId,
+        voucherType: "JOURNAL",
+        postingDate: params.applyDate,
+        referenceNumber: `${retainer.invoiceNumber}->${target.invoiceNumber}`,
+        currencyCode: target.currencyCode,
+        exchangeRate: target.exchangeRate.toString(),
+        narration: `Apply Retainer ${retainer.invoiceNumber} to Invoice ${target.invoiceNumber} (${target.customer.name})`,
+        postImmediately: true,
+        sourceEntityType: "SalesInvoice",
+        lines: [
+          {
+            accountId: retainerLiabilityAccId,
+            partyRef: target.customerId,
+            debitAmount: toDbDecimal(amount),
+            creditAmount: "0.0000",
+            narration: `Release Customer Advance Liability (${retainer.invoiceNumber})`,
+          },
+          {
+            accountId: arAccId,
+            partyRef: target.customerId,
+            debitAmount: "0.0000",
+            creditAmount: toDbDecimal(amount),
+            narration: `Settle AR Invoice ${target.invoiceNumber} via Retainer`,
+          },
+        ],
+      },
+      params.actorId,
+      tx
+    );
+
+    const newTargetPaid = roundMoney(d(target.amountPaid.toString()).plus(amount), 2);
+    const newTargetBal = roundMoney(d(target.grandTotal.toString()).minus(newTargetPaid), 2);
+    const updatedTarget = await tx.salesInvoice.update({
+      where: { id: target.id },
+      data: {
+        amountPaid: toDbDecimal(newTargetPaid),
+        balanceDue: toDbDecimal(newTargetBal.lt(0) ? 0 : newTargetBal),
+        status: newTargetBal.lte(0) ? "PAID" : "PARTIAL",
+      },
+      include: { customer: true, lines: true, voucher: { select: { voucherNumber: true } } },
+    });
+
+    const nextAppliedTotal = roundMoney(alreadyApplied.plus(amount), 2);
+    const prevApplications = Array.isArray(retainerSnap.retainerApplications)
+      ? (retainerSnap.retainerApplications as Array<Record<string, unknown>>)
+      : [];
+    const updatedRetainer = await tx.salesInvoice.update({
+      where: { id: retainer.id },
+      data: {
+        taxSnapshotJson: {
+          ...retainerSnap,
+          retainerAppliedTotal: nextAppliedTotal.toFixed(2),
+          retainerApplications: [
+            ...prevApplications,
+            {
+              targetInvoiceId: target.id,
+              targetInvoiceNumber: target.invoiceNumber,
+              amount: amount.toFixed(2),
+              voucherId: voucher.id,
+              appliedAt: new Date().toISOString(),
+            },
+          ],
+        } as unknown as Prisma.InputJsonValue,
+      },
+    });
+
+    await recordEditLog(
+      {
+        organizationId: params.organizationId,
+        entityType: "SalesInvoice",
+        entityId: target.id,
+        action: "UPDATE",
+        previousJson: { balanceDue: target.balanceDue.toString(), status: target.status },
+        nextJson: {
+          balanceDue: updatedTarget.balanceDue.toString(),
+          status: updatedTarget.status,
+          appliedRetainer: retainer.invoiceNumber,
+          appliedAmount: amount.toFixed(2),
+          voucherId: voucher.id,
+        },
+        reason: `Applied retainer ${retainer.invoiceNumber} (${amount.toFixed(2)}) to ${target.invoiceNumber}`,
+        actorId: params.actorId,
+      },
+      tx
+    );
+
+    return {
+      voucher,
+      targetInvoice: updatedTarget,
+      retainerInvoice: updatedRetainer,
+      appliedAmount: amount.toFixed(2),
+      remainingRetainer: roundMoney(d(retainer.subtotal.toString()).minus(nextAppliedTotal), 2).toFixed(2),
+    };
   }, { maxWait: 10000, timeout: 30000 });
 }
 
@@ -724,7 +1022,7 @@ export async function createCreditNote(params: {
   exchangeRate: string;
   isInterState?: boolean;
   isReverseCharge?: boolean;
-  supplyType?: IndiaGstSupplyType;
+  supplyType?: SalesSupplyTypeInput;
   reason?: string;
   receivableAccountId: string;
   revenueAccountId: string;
@@ -755,9 +1053,22 @@ export async function createCreditNote(params: {
     const linkedSnap = linkedInv?.taxSnapshotJson as unknown as ExtendedTaxSnapshot | undefined;
     const resolvedInterState = params.isInterState ?? linkedSnap?.isInterState;
     const resolvedRcm = params.isReverseCharge ?? linkedSnap?.isReverseCharge ?? false;
-    const resolvedSupplyType = params.supplyType ?? linkedSnap?.supplyType;
+    const rawSupplyType = params.supplyType ?? linkedSnap?.supplyType;
+    const isZeroRatedWithoutTax =
+      rawSupplyType === "EXPWOP" ||
+      rawSupplyType === "SEZWOP" ||
+      rawSupplyType === "EXEMPT" ||
+      rawSupplyType === "NIL_RATED" ||
+      rawSupplyType === "NON_GST";
 
-    const totals = computeDocumentTotals(params.lines);
+    const totals = computeDocumentTotals(params.lines, { isZeroRatedWithoutTax });
+    const resolvedSupplyType = normalizeSalesSupplyType({
+      supplyType: rawSupplyType,
+      sellerGstin: org.gstin,
+      placeOfSupply: customer.placeOfSupply ?? undefined,
+      isInterState: resolvedInterState,
+      grandTotal: totals.grandTotal.toFixed(2),
+    });
     const snapshot = buildTaxSnapshot({
       regime: org.activeTaxRegime,
       taxableAmount: totals.subtotal.toFixed(2),

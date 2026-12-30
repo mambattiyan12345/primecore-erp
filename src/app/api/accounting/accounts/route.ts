@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { requireSession } from "@/lib/auth/session";
+import { handleApiError, TenantOwnershipError } from "@/lib/api/error-handler";
 import { d, toDbDecimal } from "@/lib/decimal";
 import { recordEditLog } from "@/lib/governance/edit-log";
 
@@ -40,7 +41,7 @@ const patchAccountSchema = z.object({
 
 export async function GET() {
   try {
-    const session = await requireSession("accounting:read");
+    const session = await requireSession("accounting:read", { readOnly: true });
     const [groups, accounts] = await Promise.all([
       prisma.accountGroup.findMany({
         where: { organizationId: session.organizationId },
@@ -55,10 +56,7 @@ export async function GET() {
 
     return NextResponse.json({ groups, accounts });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to load accounts" }, { status: 500 });
+    return handleApiError(error, "Failed to load accounts", 500);
   }
 }
 
@@ -69,36 +67,59 @@ export async function POST(req: Request) {
 
     if (body.kind === "GROUP") {
       const input = createGroupSchema.parse(body);
-      const group = await prisma.accountGroup.create({
-        data: {
-          organizationId: session.organizationId,
-          code: input.code.trim(),
-          name: input.name.trim(),
-          nature: input.nature,
-          parentId: input.parentId ?? null,
-          scheduleIIICode: input.scheduleIIICode ?? null,
-        },
-      });
-      await recordEditLog({
-        organizationId: session.organizationId,
-        entityType: "AccountGroup",
-        entityId: group.id,
-        action: "CREATE",
-        nextJson: group,
-        reason: `Created Account Group ${group.code} - ${group.name}`,
-        actorId: session.userId,
+      if (input.parentId) {
+        const parentGroup = await prisma.accountGroup.findFirst({
+          where: { id: input.parentId, organizationId: session.organizationId },
+          select: { id: true },
+        });
+        if (!parentGroup) {
+          throw new TenantOwnershipError("Parent Account Group does not belong to the active organization.");
+        }
+      }
+      const group = await prisma.$transaction(async (tx) => {
+        const created = await tx.accountGroup.create({
+          data: {
+            organizationId: session.organizationId,
+            code: input.code.trim(),
+            name: input.name.trim(),
+            nature: input.nature,
+            parentId: input.parentId ?? null,
+            scheduleIIICode: input.scheduleIIICode ?? null,
+          },
+        });
+        await recordEditLog(
+          {
+            organizationId: session.organizationId,
+            entityType: "AccountGroup",
+            entityId: created.id,
+            action: "CREATE",
+            nextJson: created,
+            reason: `Created Account Group ${created.code} - ${created.name}`,
+            actorId: session.userId,
+          },
+          tx
+        );
+        return created;
       });
       return NextResponse.json({ group }, { status: 201 });
     }
 
     const input = createAccountSchema.parse(body);
+    const targetGroup = await prisma.accountGroup.findFirst({
+      where: { id: input.groupId, organizationId: session.organizationId },
+      select: { id: true },
+    });
+    if (!targetGroup) {
+      throw new TenantOwnershipError("Account Group does not belong to the active organization.");
+    }
+
     const account = await prisma.$transaction(async (tx) => {
       const created = await tx.ledgerAccount.create({
         data: {
           organizationId: session.organizationId,
           code: input.code.trim(),
           name: input.name.trim(),
-          groupId: input.groupId,
+          groupId: targetGroup.id,
           currencyCode: input.currencyCode,
           isBankOrCash: input.isBankOrCash,
           isControlAccount: input.isControlAccount,
@@ -127,13 +148,7 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ account }, { status: 201 });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.errors[0]?.message }, { status: 400 });
-    }
-    return NextResponse.json({ error: "Failed to create ledger/group" }, { status: 500 });
+    return handleApiError(error, "Failed to create ledger/group", 500);
   }
 }
 
@@ -142,6 +157,16 @@ export async function PATCH(req: Request) {
     const session = await requireSession("accounting:write");
     const body = await req.json();
     const input = patchAccountSchema.parse(body);
+
+    if (input.groupId !== undefined) {
+      const ownedGroup = await prisma.accountGroup.findFirst({
+        where: { id: input.groupId, organizationId: session.organizationId },
+        select: { id: true },
+      });
+      if (!ownedGroup) {
+        throw new TenantOwnershipError("Target Account Group does not belong to the active organization.");
+      }
+    }
 
     const data: Record<string, unknown> = {};
     if (input.name !== undefined) data.name = input.name;
@@ -152,19 +177,42 @@ export async function PATCH(req: Request) {
     if (input.taxCode !== undefined) data.taxCode = input.taxCode;
     if (input.isActive !== undefined) data.isActive = input.isActive;
 
+    if (Object.keys(data).length === 0) {
+      return NextResponse.json(
+        { error: "At least one ledger field must be provided for update." },
+        { status: 400 }
+      );
+    }
+
     if (input.accountIds && input.accountIds.length > 0) {
-      const updated = await prisma.ledgerAccount.updateMany({
-        where: { organizationId: session.organizationId, id: { in: input.accountIds } },
-        data,
+      const uniqueIds = Array.from(new Set(input.accountIds));
+      const ownedCount = await prisma.ledgerAccount.count({
+        where: { organizationId: session.organizationId, id: { in: uniqueIds } },
       });
-      await recordEditLog({
-        organizationId: session.organizationId,
-        entityType: "LedgerAccount",
-        entityId: input.accountIds[0],
-        action: "UPDATE",
-        nextJson: { count: updated.count, data },
-        reason: `Bulk updated ${updated.count} ledger accounts`,
-        actorId: session.userId,
+      if (ownedCount !== uniqueIds.length) {
+        throw new TenantOwnershipError(
+          "One or more ledger account IDs do not belong to the active organization."
+        );
+      }
+
+      const updated = await prisma.$transaction(async (tx) => {
+        const res = await tx.ledgerAccount.updateMany({
+          where: { organizationId: session.organizationId, id: { in: uniqueIds } },
+          data,
+        });
+        await recordEditLog(
+          {
+            organizationId: session.organizationId,
+            entityType: "LedgerAccount",
+            entityId: uniqueIds[0],
+            action: "UPDATE",
+            nextJson: { count: res.count, accountIds: uniqueIds, data },
+            reason: `Bulk updated ${res.count} ledger accounts`,
+            actorId: session.userId,
+          },
+          tx
+        );
+        return res;
       });
       return NextResponse.json({ updatedCount: updated.count });
     }
@@ -173,26 +221,48 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ error: "accountId or accountIds is required" }, { status: 400 });
     }
 
-    const updated = await prisma.ledgerAccount.update({
+    const existing = await prisma.ledgerAccount.findFirst({
       where: { id: input.accountId, organizationId: session.organizationId },
-      data,
-      include: { group: true },
+      select: {
+        id: true,
+        code: true,
+        name: true,
+        groupId: true,
+        currencyCode: true,
+        isBankOrCash: true,
+        isControlAccount: true,
+        taxCode: true,
+        isActive: true,
+      },
     });
-    await recordEditLog({
-      organizationId: session.organizationId,
-      entityType: "LedgerAccount",
-      entityId: updated.id,
-      action: "UPDATE",
-      nextJson: data,
-      reason: `Updated ledger ${updated.code}`,
-      actorId: session.userId,
+    if (!existing) {
+      throw new TenantOwnershipError("Ledger account not found in the active organization.");
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const acc = await tx.ledgerAccount.update({
+        where: { id: existing.id },
+        data,
+        include: { group: true },
+      });
+      await recordEditLog(
+        {
+          organizationId: session.organizationId,
+          entityType: "LedgerAccount",
+          entityId: acc.id,
+          action: "UPDATE",
+          previousJson: existing,
+          nextJson: data,
+          reason: `Updated ledger ${acc.code}`,
+          actorId: session.userId,
+        },
+        tx
+      );
+      return acc;
     });
     return NextResponse.json({ account: updated });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to update ledger" }, { status: 400 });
+    return handleApiError(error, "Failed to update ledger", 400);
   }
 }
 
@@ -204,21 +274,39 @@ export async function DELETE(req: Request) {
     if (!accountId) {
       return NextResponse.json({ error: "accountId is required" }, { status: 400 });
     }
-    const lineCount = await prisma.voucherLine.count({ where: { accountId } });
+    const existing = await prisma.ledgerAccount.findFirst({
+      where: { id: accountId, organizationId: session.organizationId },
+      select: { id: true, code: true, name: true },
+    });
+    if (!existing) {
+      throw new TenantOwnershipError("Ledger account not found in the active organization.");
+    }
+    const lineCount = await prisma.voucherLine.count({ where: { accountId: existing.id } });
     if (lineCount > 0) {
       return NextResponse.json(
         { error: "Cannot delete ledger with posted voucher entries; deactivate instead." },
         { status: 400 }
       );
     }
-    await prisma.ledgerAccount.delete({
-      where: { id: accountId, organizationId: session.organizationId },
+    await prisma.$transaction(async (tx) => {
+      await tx.ledgerAccount.delete({
+        where: { id: existing.id },
+      });
+      await recordEditLog(
+        {
+          organizationId: session.organizationId,
+          entityType: "LedgerAccount",
+          entityId: existing.id,
+          action: "CANCEL",
+          previousJson: existing,
+          reason: `Deleted unused ledger ${existing.code} - ${existing.name}`,
+          actorId: session.userId,
+        },
+        tx
+      );
     });
     return NextResponse.json({ deleted: true });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to delete ledger" }, { status: 400 });
+    return handleApiError(error, "Failed to delete ledger", 400);
   }
 }

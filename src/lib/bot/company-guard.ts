@@ -32,6 +32,7 @@ export async function loadUserCompanyContext(userId: string, activeOrganizationI
       legalName: string | null;
       baseCurrencyCode: string;
       activeTaxRegime: string;
+      status?: "ACTIVE" | "SHUT" | "ARCHIVED";
       gstin: string | null;
       pan: string | null;
       ein: string | null;
@@ -77,6 +78,7 @@ export async function loadUserCompanyContext(userId: string, activeOrganizationI
           legalName: m.organization.legalName,
           baseCurrencyCode: m.organization.baseCurrencyCode,
           activeTaxRegime: m.organization.activeTaxRegime,
+          status: m.organization.status ?? "ACTIVE",
           gstin: m.organization.gstin,
           pan: m.organization.pan,
           ein: m.organization.ein,
@@ -91,6 +93,7 @@ export async function loadUserCompanyContext(userId: string, activeOrganizationI
             legalName: currentOrg.legalName,
             baseCurrencyCode: currentOrg.baseCurrencyCode,
             activeTaxRegime: currentOrg.activeTaxRegime,
+            status: (currentOrg as { status?: "ACTIVE" | "SHUT" | "ARCHIVED" }).status ?? "ACTIVE",
             gstin: currentOrg.gstin,
             pan: currentOrg.pan,
             ein: currentOrg.ein,
@@ -107,6 +110,7 @@ export async function loadUserCompanyContext(userId: string, activeOrganizationI
       legalName: currentOrg.legalName,
       baseCurrencyCode: currentOrg.baseCurrencyCode,
       activeTaxRegime: currentOrg.activeTaxRegime,
+      status: (currentOrg as { status?: "ACTIVE" | "SHUT" | "ARCHIVED" }).status ?? "ACTIVE",
       gstin: currentOrg.gstin,
       pan: currentOrg.pan,
       ein: currentOrg.ein,

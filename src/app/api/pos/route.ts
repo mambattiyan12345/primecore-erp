@@ -8,7 +8,7 @@ import { checkoutPosSale, closePosShift, openPosShift } from "@/lib/erp/pos-serv
 
 export async function GET() {
   try {
-    const session = await requireSession("pos:operate");
+    const session = await requireSession("pos:operate", { readOnly: true });
     const [terminals, shifts, invoices] = await Promise.all([
       prisma.posTerminal.findMany({
         where: { organizationId: session.organizationId },

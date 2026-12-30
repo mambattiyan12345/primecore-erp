@@ -6,7 +6,7 @@ import { d, toDbDecimal } from "@/lib/decimal";
 
 export async function GET() {
   try {
-    const session = await requireSession("manufacturing:operate");
+    const session = await requireSession("manufacturing:operate", { readOnly: true });
     const [workCenters, routings, boms] = await Promise.all([
       prisma.workCenter.findMany({
         where: { organizationId: session.organizationId },

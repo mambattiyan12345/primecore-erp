@@ -19,6 +19,14 @@ const SERVER_INFO = {
   version: "1.0.0",
 };
 
+// Lifecycle tools permitted even when the active company is SHUT or ARCHIVED
+const LIFECYCLE_NON_ACTIVE_ALLOWED_TOOLS = new Set([
+  "reopen_company",
+  "switch_company",
+  "create_company",
+  "delete_company",
+]);
+
 interface JsonRpcRequest {
   jsonrpc?: string;
   id?: string | number | null;
@@ -182,10 +190,49 @@ export async function POST(req: Request) {
       if (!hasTokenScope(auth.scopes, "mcp:commit")) {
         return rpcErr(id, -32003, "Forbidden: API token lacks 'mcp:commit' scope.");
       }
+      const pendingActionId = String(args.pending_action_id ?? "");
+      const decisionUpper = String(args.decision ?? "REJECT").toUpperCase() as
+        | "APPROVE"
+        | "REJECT";
+      const activeOrgStatus = auth.session.organizationStatus ?? "ACTIVE";
+      if (decisionUpper === "APPROVE") {
+        const pendingRow = await prisma.botPendingAction.findFirst({
+          where: {
+            id: pendingActionId,
+            organizationId: auth.session.organizationId,
+          },
+          select: { toolName: true, targetCompanyId: true },
+        });
+        const isLifecycleAllowed =
+          pendingRow && LIFECYCLE_NON_ACTIVE_ALLOWED_TOOLS.has(pendingRow.toolName);
+        if (!isLifecycleAllowed) {
+          let effectiveTargetStatus = activeOrgStatus;
+          if (
+            pendingRow?.targetCompanyId &&
+            pendingRow.targetCompanyId !== auth.session.organizationId
+          ) {
+            const targetOrg = await prisma.organization.findUnique({
+              where: { id: pendingRow.targetCompanyId },
+              select: { status: true },
+            });
+            if (targetOrg?.status) {
+              effectiveTargetStatus = targetOrg.status;
+            }
+          }
+          if (effectiveTargetStatus !== "ACTIVE") {
+            return rpcErr(
+              id,
+              -32023,
+              `Company is ${effectiveTargetStatus}. Committing writes is locked (423 Locked). Re-open or restore the company first.`,
+              423
+            );
+          }
+        }
+      }
       try {
         const res = await decidePendingAction({
-          pendingActionId: String(args.pending_action_id ?? ""),
-          decision: String(args.decision ?? "REJECT").toUpperCase() as "APPROVE" | "REJECT",
+          pendingActionId,
+          decision: decisionUpper,
           session: auth.session,
         });
         return rpcOk(id, {
@@ -252,6 +299,15 @@ export async function POST(req: Request) {
       if (toolDef.kind === "WRITE" && toolDef.dryRun) {
         if (!hasTokenScope(auth.scopes, "mcp:stage_write")) {
           return rpcErr(id, -32003, "Forbidden: API token lacks 'mcp:stage_write' scope.");
+        }
+        const effectiveStatus = activeCompany.status ?? auth.session.organizationStatus ?? "ACTIVE";
+        if (effectiveStatus !== "ACTIVE" && !LIFECYCLE_NON_ACTIVE_ALLOWED_TOOLS.has(toolName)) {
+          return rpcErr(
+            id,
+            -32023,
+            `Company "${activeCompany.name}" is ${effectiveStatus}. Staging writes is locked (423 Locked). Re-open or restore the company first.`,
+            423
+          );
         }
         const preview = await toolDef.dryRun(args, ctx);
         const guardrailsPassed =

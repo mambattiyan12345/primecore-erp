@@ -10,6 +10,7 @@ import { KpiSkeletonGrid, TableSkeleton } from "@/components/ui/skeleton";
 import { PageHeader } from "@/components/shared/PageHeader";
 import { useErp } from "@/components/layout/ErpContext";
 import { formatCurrency } from "@/lib/decimal";
+import { buildSafeCsv } from "@/lib/ui/csv-safety";
 import {
   COMMON_REPORTS,
   PREDEFINED_SAVED_VIEWS,
@@ -60,66 +61,91 @@ function isNumericVal(val: unknown): boolean {
   return false;
 }
 
+const SECONDARY_DETAIL_COLS = new Set([
+  "narration",
+  "notes",
+  "vendorInvoiceRef",
+  "taxRegime",
+  "grnId",
+  "createdAt",
+  "reason",
+]);
+
 function SimpleTable({
   rows,
+  condensed = false,
   emptyText = "No records found.",
 }: {
   rows: GenericRow[];
+  condensed?: boolean;
   emptyText?: string;
 }) {
   if (!rows || rows.length === 0) {
     return <p className="py-3 text-xs text-muted-foreground">{emptyText}</p>;
   }
-  const cols = Object.keys(rows[0]).filter((c) => c !== "id");
+  const allCols = Object.keys(rows[0]).filter((c) => c !== "id");
+  const cols = condensed
+    ? allCols.filter((c) => !SECONDARY_DETAIL_COLS.has(c)).slice(0, 5)
+    : allCols;
+  const visibleRows = condensed ? rows.slice(0, 5) : rows;
   const numericCol = new Set(
-    cols.filter((c) => rows.some((r) => isNumericVal(r[c])))
+    cols.filter((c) => visibleRows.some((r) => isNumericVal(r[c])))
   );
   return (
-    <div className="erp-scroll overflow-x-auto rounded-lg border border-border">
-      <table className="w-full text-left text-xs">
-        <thead className="border-b border-border bg-muted/40 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-          <tr>
-            {cols.map((col) => (
-              <th
-                key={col}
-                className={`whitespace-nowrap px-3 py-2 font-medium ${
-                  numericCol.has(col) ? "text-right" : ""
-                }`}
-              >
-                {col.replace(/([A-Z])/g, " $1").trim()}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-border/70">
-          {rows.map((row, idx) => (
-            <tr key={String(row.id ?? idx)} className="transition-colors hover:bg-muted/30">
-              {cols.map((col) => {
-                const val = row[col];
-                if (col === "href" && typeof val === "string") {
+    <div className="space-y-1.5">
+      {condensed && (rows.length > 5 || cols.length < allCols.length) && (
+        <div className="text-[11px] text-muted-foreground">
+          Condensed summary view (showing {visibleRows.length} of {rows.length} rows · {cols.length} of {allCols.length} columns). Press{" "}
+          <kbd className="rounded border border-border bg-muted px-1 font-mono text-[10px]">Alt+F1</kbd> or{" "}
+          <kbd className="rounded border border-border bg-muted px-1 font-mono text-[10px]">Ctrl+H</kbd> for Detailed view.
+        </div>
+      )}
+      <div className="erp-scroll overflow-x-auto rounded-lg border border-border">
+        <table className="w-full text-left text-xs">
+          <thead className="border-b border-border bg-muted/40 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+            <tr>
+              {cols.map((col) => (
+                <th
+                  key={col}
+                  className={`whitespace-nowrap px-3 py-2 font-medium ${
+                    numericCol.has(col) ? "text-right" : ""
+                  }`}
+                >
+                  {col.replace(/([A-Z])/g, " $1").trim()}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border/70">
+            {visibleRows.map((row, idx) => (
+              <tr key={String(row.id ?? idx)} className="transition-colors hover:bg-muted/30">
+                {cols.map((col) => {
+                  const val = row[col];
+                  if (col === "href" && typeof val === "string") {
+                    return (
+                      <td key={col} className="px-3 py-2">
+                        <Link href={val} className="font-medium text-primary hover:underline">
+                          Open
+                        </Link>
+                      </td>
+                    );
+                  }
                   return (
-                    <td key={col} className="px-3 py-2">
-                      <Link href={val} className="font-medium text-primary hover:underline">
-                        Open
-                      </Link>
+                    <td
+                      key={col}
+                      className={`whitespace-nowrap px-3 py-2 ${
+                        numericCol.has(col) ? "text-right font-mono tabular-nums" : ""
+                      }`}
+                    >
+                      {typeof val === "boolean" ? (val ? "Yes" : "No") : String(val ?? "—")}
                     </td>
                   );
-                }
-                return (
-                  <td
-                    key={col}
-                    className={`whitespace-nowrap px-3 py-2 ${
-                      numericCol.has(col) ? "text-right font-mono tabular-nums" : ""
-                    }`}
-                  >
-                    {typeof val === "boolean" ? (val ? "Yes" : "No") : String(val ?? "—")}
-                  </td>
-                );
-              })}
-            </tr>
-          ))}
-        </tbody>
-      </table>
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
@@ -127,8 +153,10 @@ function SimpleTable({
 function downloadCsv(filename: string, rows: GenericRow[]) {
   if (!rows || rows.length === 0) return;
   const cols = Object.keys(rows[0]);
-  const escape = (v: unknown) => `"${String(v ?? "").replaceAll('"', '""')}"`;
-  const csv = [cols.join(","), ...rows.map((r) => cols.map((c) => escape(r[c])).join(","))].join("\n");
+  const csv = buildSafeCsv(
+    cols,
+    rows.map((r) => cols.map((c) => r[c] ?? ""))
+  );
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -156,7 +184,7 @@ function ReportsSuiteInner() {
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "h") {
+      if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "h") || (e.altKey && e.key === "F1")) {
         e.preventDefault();
         setViewMode((v) => (v === "DETAILED" ? "CONDENSED" : "DETAILED"));
       }
@@ -172,7 +200,7 @@ function ReportsSuiteInner() {
   const loadReport = useCallback(async () => {
     setLoading(true);
     try {
-      const qs = new URLSearchParams({ report });
+      const qs = new URLSearchParams({ report, basisMode });
       if (itemId) qs.set("itemId", itemId);
       if (voucherType && voucherType !== "ALL") qs.set("voucherType", voucherType);
       const res = await fetch(`/api/reports/suite?${qs.toString()}`);
@@ -181,7 +209,7 @@ function ReportsSuiteInner() {
     } finally {
       setLoading(false);
     }
-  }, [report, itemId, voucherType]);
+  }, [report, itemId, voucherType, basisMode]);
 
   useEffect(() => {
     loadReport();
@@ -259,17 +287,17 @@ function ReportsSuiteInner() {
               size="sm"
               variant="outline"
               onClick={() => setViewMode((v) => (v === "DETAILED" ? "CONDENSED" : "DETAILED"))}
-              title="Ctrl+H: Toggle Detailed / Condensed View"
+              title="Alt+F1 or Ctrl+H: Toggle Detailed / Condensed View"
             >
-              View: {viewMode === "DETAILED" ? "Detailed" : "Condensed"}
+              View (Alt+F1): {viewMode === "DETAILED" ? "Detailed" : "Condensed"}
             </Button>
             <Button
               size="sm"
               variant="outline"
               onClick={() => setBasisMode((b) => (b === "POSTED_ONLY" ? "ALL" : "POSTED_ONLY"))}
-              title="Ctrl+B: Basis of Values"
+              title="Ctrl+B: Basis of Values (Posted Only vs Incl. Drafts)"
             >
-              Basis: {basisMode === "POSTED_ONLY" ? "Posted" : "Incl. Drafts"}
+              Basis (Ctrl+B): {basisMode === "POSTED_ONLY" ? "Posted Only" : "All (Incl. Drafts)"}
             </Button>
             <Input
               aria-label="Custom saved view name"
@@ -528,7 +556,7 @@ function SuiteReportRenderer({ data, condensed }: { data: SuitePayload | null; c
     if (key === "items" && data.report === "stock-query") continue;
     const val = data[key];
     if (Array.isArray(val)) {
-      sections.push({ title: label, rows: condensed ? (val as GenericRow[]).slice(0, 5) : (val as GenericRow[]) });
+      sections.push({ title: label, rows: val as GenericRow[] });
     }
   }
 
@@ -546,7 +574,7 @@ function SuiteReportRenderer({ data, condensed }: { data: SuitePayload | null; c
             <CardTitle className="text-sm">{sec.title}</CardTitle>
           </CardHeader>
           <CardContent>
-            <SimpleTable rows={sec.rows} />
+            <SimpleTable rows={sec.rows} condensed={Boolean(condensed)} />
           </CardContent>
         </Card>
       ))}

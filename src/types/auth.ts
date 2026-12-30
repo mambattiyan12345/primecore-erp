@@ -1,7 +1,8 @@
-import type { Role, UxMode } from "@prisma/client";
+import type { CompanyStatus, Role, UxMode } from "@prisma/client";
 
 export type ErpRole = Role;
 export type ErpUxMode = UxMode;
+export type CompanyLifecycleStatus = CompanyStatus;
 
 export interface SessionPayload {
   userId: string;
@@ -10,6 +11,7 @@ export interface SessionPayload {
   fullName: string;
   role: ErpRole;
   preferredUxMode: ErpUxMode;
+  organizationStatus?: CompanyLifecycleStatus;
   iat?: number;
   exp?: number;
 }

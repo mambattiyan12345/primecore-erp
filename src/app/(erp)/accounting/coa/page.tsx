@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
-import { FolderPlus, Plus } from "lucide-react";
+import { CheckSquare, FolderPlus, Plus } from "lucide-react";
 import { Field, Input, Select, Badge } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { SlideOver } from "@/components/ui/slide-over";
@@ -72,7 +72,15 @@ export default function CoaPage() {
   const [grpName, setGrpName] = useState("");
   const [grpNature, setGrpNature] = useState<"ASSET" | "LIABILITY" | "EQUITY" | "INCOME" | "EXPENSE">("EXPENSE");
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // Bulk Ledger Update state (TallyPrime Multi-Ledger Alter parity)
+  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
+  const [bulkGroupId, setBulkGroupId] = useState("");
+  const [bulkCurrency, setBulkCurrency] = useState("");
+  const [bulkTaxCode, setBulkTaxCode] = useState("");
+  const [bulkBusy, setBulkBusy] = useState(false);
 
   async function load() {
     setLoading(true);
@@ -157,12 +165,59 @@ export default function CoaPage() {
   }
 
   async function handleToggleBankFlag(row: LedgerAccountRow) {
-    await fetch("/api/accounting/accounts", {
+    setError(null);
+    const res = await fetch("/api/accounting/accounts", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ accountId: row.id, isBankOrCash: !row.isBankOrCash }),
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setError(data.error ?? "Failed to update ledger classification.");
+      return;
+    }
     await load();
+  }
+
+  const selectedAccountIds = useMemo(
+    () => Object.entries(selectedIds).filter(([, v]) => v).map(([k]) => k),
+    [selectedIds]
+  );
+
+  async function handleBulkUpdate(e: React.FormEvent) {
+    e.preventDefault();
+    if (selectedAccountIds.length === 0) return;
+    const payload: Record<string, unknown> = { accountIds: selectedAccountIds };
+    if (bulkGroupId) payload.groupId = bulkGroupId;
+    if (bulkCurrency.trim()) payload.currencyCode = bulkCurrency.trim().toUpperCase();
+    if (bulkTaxCode.trim()) payload.taxCode = bulkTaxCode.trim();
+    if (Object.keys(payload).length <= 1) {
+      setError("Select at least one field (Group, Currency, or Tax Code) to apply in bulk.");
+      return;
+    }
+    setBulkBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/accounting/accounts", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error ?? "Bulk ledger update failed.");
+        return;
+      }
+      setNotice(`Bulk updated ${data.updatedCount ?? selectedAccountIds.length} ledger account(s).`);
+      setSelectedIds({});
+      setBulkGroupId("");
+      setBulkCurrency("");
+      setBulkTaxCode("");
+      await load();
+    } finally {
+      setBulkBusy(false);
+    }
   }
 
   const filteredAccounts = useMemo(() => {
@@ -179,6 +234,43 @@ export default function CoaPage() {
   }, [accounts]);
 
   const columns: ColumnDef<LedgerAccountRow>[] = [
+    {
+      id: "select",
+      header: () => (
+        <input
+          type="checkbox"
+          aria-label="Select all visible ledgers for bulk update"
+          checked={
+            filteredAccounts.length > 0 &&
+            filteredAccounts.every((a) => Boolean(selectedIds[a.id]))
+          }
+          onChange={(e) => {
+            const checked = e.target.checked;
+            const next: Record<string, boolean> = {};
+            if (checked) {
+              for (const a of filteredAccounts) next[a.id] = true;
+            }
+            setSelectedIds(next);
+          }}
+          className="h-3.5 w-3.5 rounded border-input accent-primary"
+        />
+      ),
+      enableSorting: false,
+      cell: ({ row }) => (
+        <input
+          type="checkbox"
+          aria-label={`Select ledger ${row.original.code}`}
+          checked={Boolean(selectedIds[row.original.id])}
+          onChange={(e) =>
+            setSelectedIds((prev) => ({
+              ...prev,
+              [row.original.id]: e.target.checked,
+            }))
+          }
+          className="h-3.5 w-3.5 rounded border-input accent-primary"
+        />
+      ),
+    },
     {
       accessorKey: "code",
       header: "Code",
@@ -328,6 +420,79 @@ export default function CoaPage() {
         }
       />
 
+      {error && (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
+        >
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div
+          role="status"
+          className="rounded-md border border-emerald-600/25 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300"
+        >
+          {notice}
+        </div>
+      )}
+
+      {selectedAccountIds.length > 0 && (
+        <form
+          onSubmit={handleBulkUpdate}
+          className="flex flex-wrap items-end gap-3 rounded-lg border border-primary/30 bg-primary/5 p-3 text-xs"
+        >
+          <div className="flex items-center gap-1.5 font-semibold text-foreground">
+            <CheckSquare className="h-4 w-4 text-primary" />
+            <span>Bulk Update ({selectedAccountIds.length} selected)</span>
+          </div>
+          <Field label="Move to Account Group" htmlFor="bulk-grp" className="w-52">
+            <Select
+              id="bulk-grp"
+              value={bulkGroupId}
+              onChange={(e) => setBulkGroupId(e.target.value)}
+            >
+              <option value="">Keep existing group</option>
+              {groups.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.name} ({humanizeEnum(g.nature)})
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="Currency" htmlFor="bulk-curr" className="w-24">
+            <Input
+              id="bulk-curr"
+              placeholder="e.g. INR"
+              value={bulkCurrency}
+              onChange={(e) => setBulkCurrency(e.target.value.toUpperCase())}
+              className="font-mono uppercase"
+            />
+          </Field>
+          <Field label="Tax Code" htmlFor="bulk-tax" className="w-36">
+            <Input
+              id="bulk-tax"
+              placeholder="e.g. GST-18"
+              value={bulkTaxCode}
+              onChange={(e) => setBulkTaxCode(e.target.value)}
+            />
+          </Field>
+          <div className="flex items-center gap-2">
+            <Button type="submit" size="sm" disabled={bulkBusy}>
+              {bulkBusy ? "Updating..." : "Apply Bulk Update"}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => setSelectedIds({})}
+            >
+              Clear
+            </Button>
+          </div>
+        </form>
+      )}
+
       {/* Exposed Nature Filter Pills with Live Counts */}
       <div className="flex flex-wrap items-center gap-1.5">
         {NATURES.map((nature) => {
@@ -412,7 +577,7 @@ export default function CoaPage() {
             </div>
           )}
 
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <Field label="Ledger Code" htmlFor="coa-code" required>
               <Input
                 id="coa-code"
@@ -423,7 +588,7 @@ export default function CoaPage() {
                 className="font-mono"
               />
             </Field>
-            <Field label="Ledger Name" htmlFor="coa-name" required className="col-span-2">
+            <Field label="Ledger Name" htmlFor="coa-name" required className="sm:col-span-2">
               <Input
                 id="coa-name"
                 required
@@ -462,7 +627,7 @@ export default function CoaPage() {
             </Select>
           </Field>
 
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <Field label="Currency" htmlFor="coa-currency">
               <Input
                 id="coa-currency"

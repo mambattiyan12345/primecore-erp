@@ -21,11 +21,14 @@ export default async function ErpLayout({ children }: { children: React.ReactNod
         name: true,
         baseCurrencyCode: true,
         activeTaxRegime: true,
+        status: true,
+        featureFlagsJson: true,
+        uiConfigJson: true,
       },
     }),
     prisma.fiscalYear.findMany({
       where: { organizationId: session.organizationId },
-      select: { id: true, code: true, isClosed: true },
+      select: { id: true, code: true, isClosed: true, startDate: true, endDate: true },
       orderBy: { startDate: "desc" },
     }),
   ]);
@@ -46,10 +49,27 @@ export default async function ErpLayout({ children }: { children: React.ReactNod
         id: org.id,
         name: org.name,
         baseCurrencyCode: org.baseCurrencyCode,
+        status: org.status,
       }}
-      initialFiscalYears={fiscalYears}
+      initialFiscalYears={fiscalYears.map((fy) => ({
+        id: fy.id,
+        code: fy.code,
+        isClosed: fy.isClosed,
+        startDate: fy.startDate.toISOString().slice(0, 10),
+        endDate: fy.endDate.toISOString().slice(0, 10),
+      }))}
       initialUxMode={session.preferredUxMode}
       initialTaxRegime={org.activeTaxRegime}
+      initialFeatureFlags={
+        org.featureFlagsJson && typeof org.featureFlagsJson === "object" && !Array.isArray(org.featureFlagsJson)
+          ? (org.featureFlagsJson as Record<string, unknown>)
+          : {}
+      }
+      initialUiConfig={
+        org.uiConfigJson && typeof org.uiConfigJson === "object" && !Array.isArray(org.uiConfigJson)
+          ? (org.uiConfigJson as Record<string, unknown>)
+          : {}
+      }
     >
       <AppShell>{children}</AppShell>
     </ErpProvider>

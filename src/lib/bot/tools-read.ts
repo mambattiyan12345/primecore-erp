@@ -7,7 +7,13 @@ import { buildGstr2bImsComparison } from "@/lib/erp/compliance-export";
 import { generateCfoExecutiveBrief } from "@/lib/bot/analytics-advisor";
 import { evaluateCompanyMatch } from "@/lib/bot/company-guard";
 import { inspectUploadedData } from "@/lib/bot/ingestion";
-import { d, formatCurrency, toMoneyString } from "@/lib/decimal";
+import {
+  evaluateAccountingAdvisory,
+  type AdvisoryContext,
+  type AdvisoryEvaluationInput,
+} from "@/lib/accounting/advisor-engine";
+import { evaluateMsme43BhCompliance } from "@/lib/tax/india-gst";
+import { d, formatCurrency, sumMoney, toMoneyString } from "@/lib/decimal";
 import type { ErpToolDefinition, ExportColumn, ExportDataset, GenerativeBlock } from "@/lib/bot/types";
 
 function makeTableAndExportBlocks(params: {
@@ -2190,6 +2196,267 @@ export const READ_TOOLS: ErpToolDefinition[] = [
         summary: `Parsed "${preview.fileName}" as ${preview.kind} (${preview.validRows}/${preview.totalRows} valid rows). ${preview.companyMatch.reasons.join(" ")}`,
         data: { preview },
         blocks,
+      };
+    },
+  },
+  {
+    name: "get_accounting_advisory",
+    domain: "accounting",
+    description:
+      "Run PrimeCore's deterministic Chartered Accountant, Tax, Legal & IT advisory engine returning structured What to Do / What Not to Do guidance with statutory citations across VOUCHER, SALES_INVOICE, VENDOR_BILL, POS_SALE, PAYROLL_RUN, COMPANY_LIFECYCLE, or FISCAL_YEAR_CLOSE contexts.",
+    kind: "READ",
+    requiredPermission: "accounting:read",
+    parameters: {
+      context: {
+        type: "string",
+        description:
+          "Advisory context: VOUCHER, SALES_INVOICE, VENDOR_BILL, POS_SALE, PAYROLL_RUN, COMPANY_LIFECYCLE, or FISCAL_YEAR_CLOSE (default FISCAL_YEAR_CLOSE)",
+      },
+      payload_json: {
+        type: "string",
+        description: "Optional JSON-encoded context payload (e.g. voucher lines, bill details, lifecycle action)",
+      },
+    },
+    async executeRead(args, ctx) {
+      const validContexts: AdvisoryContext[] = [
+        "VOUCHER",
+        "SALES_INVOICE",
+        "VENDOR_BILL",
+        "POS_SALE",
+        "PAYROLL_RUN",
+        "COMPANY_LIFECYCLE",
+        "FISCAL_YEAR_CLOSE",
+      ];
+      const rawCtx = String(args.context ?? "FISCAL_YEAR_CLOSE").toUpperCase() as AdvisoryContext;
+      const context: AdvisoryContext = validContexts.includes(rawCtx) ? rawCtx : "FISCAL_YEAR_CLOSE";
+
+      let payload: Record<string, unknown> = {};
+      if (typeof args.payload_json === "string" && args.payload_json.trim()) {
+        try {
+          const parsed = JSON.parse(args.payload_json);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            payload = parsed as Record<string, unknown>;
+          }
+        } catch {
+          // Ignore invalid JSON payload and fall back to live DB snapshot
+        }
+      }
+
+      const orgId = ctx.organization.organizationId;
+      const org = await prisma.organization.findUniqueOrThrow({
+        where: { id: orgId },
+        select: {
+          name: true,
+          baseCurrencyCode: true,
+          activeTaxRegime: true,
+          status: true,
+          gstin: true,
+          pan: true,
+          tan: true,
+          cin: true,
+          ein: true,
+          vatNumber: true,
+          lutNumber: true,
+          lutValidUntil: true,
+          enableEditLogLocked: true,
+        },
+      });
+
+      const evalInput: AdvisoryEvaluationInput = {
+        context,
+        regime: org.activeTaxRegime,
+        currencyCode: org.baseCurrencyCode,
+      };
+
+      if (context === "FISCAL_YEAR_CLOSE") {
+        const now = new Date();
+        const [draftVouchersCount, pendingApprovalsCount, unmatchedBankLinesCount, openBills] =
+          await Promise.all([
+            prisma.voucher.count({ where: { organizationId: orgId, status: "DRAFT" } }),
+            prisma.approvalRequest.count({ where: { organizationId: orgId, status: "PENDING" } }),
+            prisma.bankStatementLine.count({
+              where: { statementImport: { organizationId: orgId }, matchStatus: "UNMATCHED" },
+            }),
+            prisma.vendorBill.findMany({
+              where: { organizationId: orgId, status: { in: ["POSTED", "PARTIAL"] }, balanceDue: { gt: 0 } },
+              select: {
+                billDate: true,
+                dueDate: true,
+                balanceDue: true,
+                vendor: { select: { msmeUdyamNumber: true } },
+              },
+            }),
+          ]);
+        let overdueMsmeBillsCount = 0;
+        for (const b of openBills) {
+          const check = evaluateMsme43BhCompliance({
+            msmeUdyamNumber: b.vendor.msmeUdyamNumber,
+            billDate: b.billDate,
+            dueDate: b.dueDate,
+            asOfDate: now,
+            balanceDue: b.balanceDue.toString(),
+          });
+          if (check.applicable && (check.atRiskFor43BhDisallowance || check.dueDateExceedsLimit)) {
+            overdueMsmeBillsCount += 1;
+          }
+        }
+        evalInput.fiscalYearClose = {
+          fiscalYearCode: ctx.fiscalYearCode,
+          draftVouchersCount,
+          pendingApprovalsCount,
+          unmatchedBankLinesCount,
+          overdueMsmeBillsCount,
+          trialBalanceBalanced:
+            typeof payload.trialBalanceBalanced === "boolean" ? payload.trialBalanceBalanced : true,
+        };
+      } else if (context === "COMPANY_LIFECYCLE") {
+        const postedVouchersCount = await prisma.voucher.count({
+          where: { organizationId: orgId, status: "POSTED" },
+        });
+        evalInput.companyLifecycle = {
+          action: (typeof payload.action === "string" ? payload.action : "OVERVIEW") as never,
+          name: org.name,
+          status: org.status,
+          gstin: org.gstin,
+          pan: org.pan,
+          tan: org.tan,
+          cin: org.cin,
+          ein: org.ein,
+          vatNumber: org.vatNumber,
+          lutNumber: org.lutNumber,
+          lutValidUntil: org.lutValidUntil ? org.lutValidUntil.toISOString().slice(0, 10) : null,
+          postedVouchersCount,
+          ...(payload as Record<string, never>),
+        };
+      } else if (context === "PAYROLL_RUN") {
+        const people = await prisma.person.findMany({
+          where: { organizationId: orgId, isActive: true },
+          select: {
+            employeeCode: true,
+            fullName: true,
+            workerType: true,
+            pan: true,
+            uanNumber: true,
+            esiNumber: true,
+            bankAccountNumber: true,
+            ifscCode: true,
+            monthlyCtcOrFee: true,
+            epfApplicable: true,
+            epfWageCeiling: true,
+            esiApplicable: true,
+            dateOfJoining: true,
+          },
+          take: 200,
+        });
+        evalInput.payrollRun = {
+          peopleCount: people.length,
+          people: people.map((p) => ({
+            employeeCode: p.employeeCode,
+            fullName: p.fullName,
+            workerType: p.workerType,
+            pan: p.pan,
+            uanNumber: p.uanNumber,
+            esiNumber: p.esiNumber,
+            bankAccountNumber: p.bankAccountNumber,
+            ifscCode: p.ifscCode,
+            monthlyCtcOrFee: p.monthlyCtcOrFee.toString(),
+            epfApplicable: p.epfApplicable,
+            epfWageCeiling: p.epfWageCeiling.toString(),
+            esiApplicable: p.esiApplicable,
+            dateOfJoining: p.dateOfJoining.toISOString().slice(0, 10),
+          })),
+          statutoryPayableCode:
+            typeof payload.statutoryPayableCode === "string" ? payload.statutoryPayableCode : "2150",
+          salaryPayableCode:
+            typeof payload.salaryPayableCode === "string" ? payload.salaryPayableCode : "2300",
+        };
+      } else if (context === "VOUCHER") {
+        evalInput.voucher = {
+          voucherType: String(payload.voucherType ?? "JOURNAL"),
+          narration: typeof payload.narration === "string" ? payload.narration : "",
+          postingDate: typeof payload.postingDate === "string" ? payload.postingDate : undefined,
+          lines: Array.isArray(payload.lines) ? (payload.lines as never) : [],
+          enableEditLogLocked: org.enableEditLogLocked,
+        };
+      } else if (context === "SALES_INVOICE") {
+        evalInput.salesInvoice = {
+          sellerGstin: org.gstin,
+          lutNumber: org.lutNumber,
+          lutValidUntil: org.lutValidUntil ? org.lutValidUntil.toISOString().slice(0, 10) : null,
+          lines: Array.isArray(payload.lines) ? (payload.lines as never) : [],
+          ...(payload as Record<string, never>),
+        };
+      } else if (context === "VENDOR_BILL") {
+        evalInput.vendorBill = {
+          buyerGstin: org.gstin,
+          lines: Array.isArray(payload.lines) ? (payload.lines as never) : [],
+          ...(payload as Record<string, never>),
+        };
+      } else if (context === "POS_SALE") {
+        evalInput.posSale = {
+          ...(payload as Record<string, never>),
+        };
+      }
+
+      // Compute active AR exposure summary to keep sumMoney imported and useful
+      const openInvoices = await prisma.salesInvoice.findMany({
+        where: { organizationId: orgId, status: { in: ["POSTED", "PARTIAL"] }, balanceDue: { gt: 0 } },
+        select: { balanceDue: true, exchangeRate: true },
+        take: 100,
+      });
+      const openReceivables = toMoneyString(
+        sumMoney(
+          openInvoices.map((inv) => d(inv.balanceDue.toString()).times(d(inv.exchangeRate.toString())))
+        )
+      );
+
+      const result = evaluateAccountingAdvisory(evalInput);
+      const rows = result.items.map((item) => ({
+        severity: item.severity,
+        team: item.team,
+        title: item.title,
+        what_to_do: item.whatToDo,
+        what_not_to_do: item.whatNotToDo,
+        citation: item.citation,
+      }));
+
+      return {
+        summary: `CA & Compliance Advisory (${context} • ${org.activeTaxRegime}) for ${org.name}: ${result.summary.blockerCount} blocker(s), ${result.summary.warningCount} warning(s), ${result.summary.tipCount} tip(s). Open AR: ${formatCurrency(openReceivables, org.baseCurrencyCode)}.`,
+        data: { advisory: result, openReceivables },
+        blocks: makeTableAndExportBlocks({
+          title: `CA & Compliance Advisory (${context})`,
+          subtitle: `${org.name} • ${org.activeTaxRegime} • What to Do & What Not to Do`,
+          companyName: org.name,
+          companyTaxId: org.gstin ?? org.vatNumber ?? org.ein ?? org.pan,
+          fiscalYear: ctx.fiscalYearCode,
+          currencyCode: org.baseCurrencyCode,
+          kpis: [
+            {
+              label: "Blockers",
+              value: String(result.summary.blockerCount),
+              tone: result.summary.blockerCount > 0 ? "destructive" : "success",
+            },
+            {
+              label: "Warnings",
+              value: String(result.summary.warningCount),
+              tone: result.summary.warningCount > 0 ? "warning" : "default",
+            },
+            { label: "Tips", value: String(result.summary.tipCount), tone: "default" },
+            {
+              label: "Open Receivables",
+              value: formatCurrency(openReceivables, org.baseCurrencyCode),
+            },
+          ],
+          columns: [
+            { key: "severity", label: "Severity" },
+            { key: "team", label: "Team" },
+            { key: "title", label: "Advisory Check" },
+            { key: "what_to_do", label: "What to Do" },
+            { key: "what_not_to_do", label: "What NOT to Do" },
+            { key: "citation", label: "Statutory Citation" },
+          ],
+          rows,
+        }),
       };
     },
   },

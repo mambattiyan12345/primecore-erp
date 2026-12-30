@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { assertActiveOrganizationForMutation, AuthError, requireSession } from "@/lib/auth/session";
 import { recordEditLog } from "@/lib/governance/edit-log";
 
 function isBlockedIpv4(ip: string): boolean {
@@ -121,6 +121,7 @@ export async function GET() {
 export async function POST(req: Request) {
   try {
     const session = await requireSession("org:manage");
+    assertActiveOrganizationForMutation(session.organizationStatus, "Customization writes");
     const body = await req.json();
 
     if (body.kind === "CUSTOM_FIELD") {
@@ -245,6 +246,7 @@ export async function POST(req: Request) {
 export async function PATCH(req: Request) {
   try {
     const session = await requireSession("org:manage");
+    assertActiveOrganizationForMutation(session.organizationStatus, "Customization updates");
     const { kind, id, isActive } = z
       .object({
         kind: z.enum(["WORKFLOW_RULE", "WEBHOOK", "REPORTING_TAG"]),

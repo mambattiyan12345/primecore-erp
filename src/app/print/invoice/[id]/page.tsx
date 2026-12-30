@@ -473,8 +473,20 @@ export default async function PrintInvoicePage({
     totalTax: sumMoney(hsnRows.map((r) => r.totalTaxAmount)).toFixed(2),
   };
 
+  const supplyTypeStr = (snapshot.supplyType ?? "").toUpperCase();
+  const isBillOfSupply =
+    isIndiaGst && ["EXEMPT", "NIL_RATED", "NON_GST"].includes(supplyTypeStr);
+  const isExportLut = isIndiaGst && ["EXPWOP", "SEZWOP"].includes(supplyTypeStr);
+  const isExportWithTax = isIndiaGst && ["EXPWP", "SEZWP"].includes(supplyTypeStr);
+
   const docTitle =
-    invoice.taxRegime === "UK_EU_VAT" ? "VAT INVOICE" : "TAX INVOICE";
+    invoice.invoiceKind === "RETAINER"
+      ? "RETAINER / ADVANCE RECEIPT"
+      : isBillOfSupply
+        ? "BILL OF SUPPLY"
+        : invoice.taxRegime === "UK_EU_VAT"
+          ? "VAT INVOICE"
+          : "TAX INVOICE";
 
   const showMsmeNote =
     isIndiaGst && Boolean(invoice.organization.msmeUdyamNumber);
@@ -652,6 +664,31 @@ export default async function PrintInvoicePage({
           </dl>
         </div>
       </div>
+
+      {/* CGST Rule 96A Export / SEZ Endorsement Banner */}
+      {(isExportLut || isExportWithTax) && (
+        <div className="rounded-md border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-[10px] leading-relaxed text-indigo-950">
+          <div className="font-semibold uppercase tracking-wide">
+            {isExportLut
+              ? "SUPPLY MEANT FOR EXPORT / SEZ UNDER LETTER OF UNDERTAKING (LUT) WITHOUT PAYMENT OF INTEGRATED TAX (IGST)"
+              : "SUPPLY MEANT FOR EXPORT / SEZ ON PAYMENT OF INTEGRATED TAX (IGST)"}
+          </div>
+          {isExportLut && (
+            <div className="mt-0.5 text-indigo-900">
+              LUT / ARN:{" "}
+              <span className="font-mono font-semibold">
+                {invoice.organization.lutNumber ?? "Pending LUT Registration (Form GST RFD-11)"}
+              </span>
+              {invoice.organization.lutValidUntil && (
+                <span>
+                  {" "}
+                  · Valid Until: {formatDateShort(invoice.organization.lutValidUntil)}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* E-Invoice IRN / Ack / QR Block — rendered ONLY when IRN data exists */}
       {invoice.eInvoiceIrn && (

@@ -1,4 +1,4 @@
-import type { PermissionAction, SessionPayload } from "@/types/auth";
+import type { CompanyLifecycleStatus, PermissionAction, SessionPayload } from "@/types/auth";
 
 export const MAX_ATTACHMENT_BYTES = 2_500_000; // 2.5 MB Vercel serverless safe cap
 
@@ -16,6 +16,7 @@ export interface CompanyCandidate {
   legalName: string | null;
   baseCurrencyCode: string;
   activeTaxRegime: string;
+  status?: CompanyLifecycleStatus;
   gstin: string | null;
   pan: string | null;
   ein: string | null;

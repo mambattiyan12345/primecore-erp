@@ -4,13 +4,17 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import {
+  Building2,
   Calculator,
   ChevronDown,
   ChevronRight,
   HelpCircle,
+  PowerOff,
   Printer,
+  RefreshCw,
   Search,
   Share2,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
 import { useErp } from "@/components/layout/ErpContext";
@@ -23,10 +27,12 @@ import {
 } from "@/lib/erp/report-catalog";
 import { Field, Input, Select, Badge } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import { Modal } from "@/components/ui/modal";
+import { SlideOver } from "@/components/ui/slide-over";
 import { TAX_REGIMES } from "@/lib/tax/regimes";
 import { isAltKeyShortcut } from "@/lib/ui/nav-utils";
 import { useEscapeStack } from "@/lib/ui/escape-stack";
-import { humanizeEnum } from "@/lib/ui/formatters";
+import { humanizeEnum, statusBadgeVariant } from "@/lib/ui/formatters";
 import { cn } from "@/lib/utils";
 import type { SupportedTaxRegime } from "@/types/tax";
 
@@ -61,8 +67,16 @@ interface CompanyEntry {
   name: string;
   baseCurrencyCode: string;
   activeTaxRegime: string;
+  status?: string;
   role: string;
   isCurrent: boolean;
+}
+
+interface AccountGroupOption {
+  id: string;
+  code: string;
+  name: string;
+  nature: string;
 }
 
 function safeEvaluateCalc(expr: string): string {
@@ -116,9 +130,63 @@ function safeEvaluateCalc(expr: string): string {
   return Number.isFinite(res) ? Number(res.toFixed(4)).toString() : "Invalid expression";
 }
 
+const F11_FEATURE_ITEMS: Array<{
+  key: string;
+  label: string;
+  description: string;
+  category: "Accounting" | "Inventory" | "Taxation" | "Operations";
+  level: "BASIC" | "MORE" | "ALL";
+  defaultValue: boolean;
+}> = [
+  { key: "enableBillWise", label: "Bill-by-Bill Tracking", description: "Track customer/vendor outstanding bills and ageing", category: "Accounting", level: "BASIC", defaultValue: true },
+  { key: "enableCostCentres", label: "Cost Centres & Categories", description: "Departmental & project cost-centre allocations", category: "Accounting", level: "BASIC", defaultValue: true },
+  { key: "enableMultiGodown", label: "Multi-Godown & Bins", description: "Warehouse locations, bin stock, and stock transfers", category: "Inventory", level: "BASIC", defaultValue: true },
+  { key: "enableBatchTracking", label: "Batch & Serial Tracking", description: "Track manufacturing lots, expiry dates, and serials", category: "Inventory", level: "BASIC", defaultValue: true },
+  { key: "enableGst", label: "GST / VAT / Sales Tax Engine", description: "Automated statutory tax calculation & return snapshots", category: "Taxation", level: "BASIC", defaultValue: true },
+  { key: "enableTds", label: "AP Vendor TDS (194C/J/I/H/Q)", description: "Deduct TDS strictly on taxable subtotal excluding GST", category: "Taxation", level: "BASIC", defaultValue: true },
+  { key: "enableEInvoice", label: "NIC E-Invoice & E-Way Bill", description: "IRP v1.1 JSON & Rule 138 goods E-Way Bill validation", category: "Taxation", level: "BASIC", defaultValue: true },
+  { key: "enablePayroll", label: "Payroll & Statutory Compliance", description: "India EPF/ESI/PT/24Q, US FICA/1099-NEC, UK PAYE/NI", category: "Operations", level: "MORE", defaultValue: true },
+  { key: "enableMultiCurrency", label: "Multi-Currency & Forex Reval", description: "Foreign currency invoices and unrealized gain/loss runs", category: "Accounting", level: "MORE", defaultValue: true },
+  { key: "enableRetainerInvoicing", label: "Retainer / Advance Invoices", description: "Track customer advances in Liability (2220) & apply to invoices", category: "Operations", level: "MORE", defaultValue: true },
+  { key: "enableDunningReminders", label: "Automated Payment Dunning", description: "Overdue AR reminder buckets and 1-click customer reminders", category: "Operations", level: "MORE", defaultValue: true },
+  { key: "enableJobWork", label: "Manufacturing & Job Work", description: "BOMs, MRP, Production Orders, and Sec 143 Job Work", category: "Inventory", level: "MORE", defaultValue: true },
+  { key: "enableBudgetControls", label: "Budgets & Variance Controls", description: "Fiscal year budget caps and variance alerts", category: "Accounting", level: "ALL", defaultValue: true },
+  { key: "enableMakerCheckerApprovals", label: "Maker-Checker Approval Matrix", description: "Enforce SoD workflows above voucher value thresholds", category: "Operations", level: "ALL", defaultValue: true },
+  { key: "enableFixedAssetsScheduleII", label: "Fixed Assets (Schedule II & IT Sec 32)", description: "Dual books/tax depreciation with pro-rata day counts", category: "Accounting", level: "ALL", defaultValue: true },
+  { key: "enablePosRegister", label: "Retail POS Register (F10)", description: "Split-tender checkout, shift float & 80mm thermal receipts", category: "Operations", level: "ALL", defaultValue: true },
+];
+
+const F12_CONFIG_ITEMS: Array<{
+  key: string;
+  label: string;
+  description: string;
+  level: "BASIC" | "MORE" | "ALL";
+  defaultValue: boolean;
+}> = [
+  { key: "showLiveAdvisorBanner", label: "Live CA & Compliance Advisor Banner", description: "Show real-time What to Do / What Not to Do guidance on forms", level: "BASIC", defaultValue: true },
+  { key: "autoComputeDueDateFromTerms", label: "Auto-Compute Due Date from Payment Terms", description: "Automatically fill invoice/bill due date from party terms", level: "BASIC", defaultValue: true },
+  { key: "showVoucherNarrationPrompt", label: "Warn on Blank Voucher Narration", description: "Highlight empty narration before posting vouchers", level: "BASIC", defaultValue: true },
+  { key: "showHsnSacOnVoucher", label: "Show HSN/SAC & Tax Columns by Default", description: "Display statutory item tax code columns on invoice/bill grids", level: "BASIC", defaultValue: true },
+  { key: "defaultDetailedReports", label: "Open Reports in Detailed Mode (Alt+F1)", description: "Expand account/document drill-down details automatically", level: "MORE", defaultValue: false },
+  { key: "includeDraftsInReportBasis", label: "Include Drafts in Report Basis (Ctrl+B)", description: "Default Report Suite basis to All Vouchers (Posted + Drafts)", level: "MORE", defaultValue: false },
+  { key: "compactTableDensity", label: "Compact Data Table Density", description: "Tighter row padding for Power Mode financial grids", level: "MORE", defaultValue: false },
+  { key: "showShortcutHints", label: "Show Keyboard Shortcut Badges", description: "Display TallyPrime <kbd> shortcut hints in navigation & top bar", level: "ALL", defaultValue: true },
+  { key: "confirmBeforePostingVoucher", label: "Confirm Before Posting Vouchers", description: "Prompt confirmation dialog before final voucher posting", level: "ALL", defaultValue: false },
+  { key: "roundOffInvoiceTotals", label: "Auto Round-Off Invoice Grand Totals", description: "Round commercial invoice totals to nearest whole unit", level: "ALL", defaultValue: false },
+];
+
 export function PowerCommandBar() {
   const {
+    organization,
     uxMode,
+    featureFlags,
+    setFeatureFlags,
+    uiConfig,
+    setUiConfig,
+    featuresDrawerOpen,
+    setFeaturesDrawerOpen,
+    featuresTab,
+    setFeaturesTab,
     goToOpen,
     setGoToOpen,
     findOpen,
@@ -131,6 +199,8 @@ export function PowerCommandBar() {
     setCalcOpen,
     companyModalOpen,
     setCompanyModalOpen,
+    shutModalOpen,
+    setShutModalOpen,
     botDrawerOpen,
     setBotDrawerOpen,
   } = useErp();
@@ -155,6 +225,10 @@ export function PowerCommandBar() {
   const [newCompCurrency, setNewCompCurrency] = useState("INR");
   const [newCompRegime, setNewCompRegime] = useState("INDIA_GST");
   const [compStatus, setCompStatus] = useState<string | null>(null);
+  const [compBusyId, setCompBusyId] = useState<string | null>(null);
+  const [shutReason, setShutReason] = useState("");
+  const [shutBusy, setShutBusy] = useState(false);
+  const [shutError, setShutError] = useState<string | null>(null);
 
   const [masterKind, setMasterKind] = useState<
     "PARTY" | "LEDGER" | "ITEM" | "GODOWN" | "UOM" | "COST_CENTRE"
@@ -162,17 +236,27 @@ export function PowerCommandBar() {
   const [mCode, setMCode] = useState("");
   const [mName, setMName] = useState("");
   const [mPartyType, setMPartyType] = useState<"CUSTOMER" | "VENDOR">("CUSTOMER");
+  const [accountGroups, setAccountGroups] = useState<AccountGroupOption[]>([]);
+  const [mLedgerGroupId, setMLedgerGroupId] = useState("");
   const [mItemType, setMItemType] = useState<
     "FINISHED_GOOD" | "RAW_MATERIAL" | "SUB_ASSEMBLY" | "CONSUMABLE" | "SERVICE"
   >("FINISHED_GOOD");
   const [mCategoryName, setMCategoryName] = useState("Departments");
   const [mPrice, setMPrice] = useState("100");
   const [mStatus, setMStatus] = useState<string | null>(null);
+
+  const [featureDisclosure, setFeatureDisclosure] = useState<"BASIC" | "MORE" | "ALL">("BASIC");
+  const [draftFeatures, setDraftFeatures] = useState<Record<string, boolean>>({});
+  const [draftUiConfig, setDraftUiConfig] = useState<Record<string, boolean>>({});
+  const [featuresSaving, setFeaturesSaving] = useState(false);
+  const [featuresMsg, setFeaturesMsg] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
+
   const router = useRouter();
 
   // Register overlays on global LIFO Escape stack (higher priority dismisses first)
   useEscapeStack(botDrawerOpen, () => setBotDrawerOpen(false), 40);
   useEscapeStack(calcOpen, () => setCalcOpen(false), 45);
+  useEscapeStack(featuresDrawerOpen, () => setFeaturesDrawerOpen(false), 48);
   useEscapeStack(goToOpen, () => setGoToOpen(false), 50);
   useEscapeStack(findOpen, () => setFindOpen(false), 50);
   useEscapeStack(companyModalOpen, () => setCompanyModalOpen(false), 50);
@@ -196,11 +280,79 @@ export function PowerCommandBar() {
 
   useEffect(() => {
     if (!companyModalOpen) return;
+    setCompStatus(null);
     fetch("/api/organization/companies")
       .then((r) => r.json())
       .then((d) => setCompanies(d.companies ?? []))
       .catch(() => null);
   }, [companyModalOpen]);
+
+  useEffect(() => {
+    if (!featuresDrawerOpen) return;
+    setFeaturesMsg(null);
+    const fInit: Record<string, boolean> = {};
+    for (const it of F11_FEATURE_ITEMS) {
+      fInit[it.key] =
+        typeof featureFlags[it.key] === "boolean"
+          ? (featureFlags[it.key] as boolean)
+          : it.defaultValue;
+    }
+    const cInit: Record<string, boolean> = {};
+    for (const it of F12_CONFIG_ITEMS) {
+      cInit[it.key] =
+        typeof uiConfig[it.key] === "boolean" ? (uiConfig[it.key] as boolean) : it.defaultValue;
+    }
+    setDraftFeatures(fInit);
+    setDraftUiConfig(cInit);
+  }, [featuresDrawerOpen, featureFlags, uiConfig]);
+
+  async function handleSaveFeaturesAndConfig() {
+    setFeaturesSaving(true);
+    setFeaturesMsg(null);
+    try {
+      const nextFeatureFlags = { ...featureFlags, ...draftFeatures };
+      const nextUiConfig = { ...uiConfig, ...draftUiConfig };
+      const res = await fetch("/api/organization/companies", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "UPDATE_FEATURES",
+          organizationId: organization.id,
+          featureFlagsJson: nextFeatureFlags,
+          uiConfigJson: nextUiConfig,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeaturesMsg({ tone: "err", text: data.error ?? "Failed to save configuration." });
+        return;
+      }
+      setFeatureFlags(nextFeatureFlags);
+      setUiConfig(nextUiConfig);
+      setFeaturesMsg({
+        tone: "ok",
+        text: "F11 Features & F12 Configure preferences saved to company profile.",
+      });
+    } catch {
+      setFeaturesMsg({ tone: "err", text: "Network error while saving settings." });
+    } finally {
+      setFeaturesSaving(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!altCOpen || masterKind !== "LEDGER") return;
+    fetch("/api/accounting/accounts")
+      .then((r) => r.json())
+      .then((d) => {
+        const list = Array.isArray(d.groups) ? (d.groups as AccountGroupOption[]) : [];
+        setAccountGroups(list);
+        setMLedgerGroupId((prev) =>
+          prev && list.some((g) => g.id === prev) ? prev : list[0]?.id ?? ""
+        );
+      })
+      .catch(() => null);
+  }, [altCOpen, masterKind]);
 
   const handleShare = useCallback(async () => {
     try {
@@ -245,9 +397,28 @@ export function PowerCommandBar() {
         setCalcOpen((prev) => !prev);
         return;
       }
-      if (e.key === "F1") {
+      if (e.key === "F1" && !e.altKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         setHelpOpen((prev) => !prev);
+        return;
+      }
+      if (e.key === "F11" && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        setFeaturesTab("F11");
+        setFeaturesDrawerOpen((prev) => (featuresTab === "F11" ? !prev : true));
+        return;
+      }
+      if (e.key === "F12" && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        setFeaturesTab("F12");
+        setFeaturesDrawerOpen((prev) => (featuresTab === "F12" ? !prev : true));
+        return;
+      }
+      if (e.ctrlKey && e.key === "F3") {
+        e.preventDefault();
+        setCompanyModalOpen(false);
+        setShutError(null);
+        setShutModalOpen(true);
         return;
       }
       if (e.altKey && e.key === "F3") {
@@ -255,14 +426,16 @@ export function PowerCommandBar() {
         setCompanyModalOpen((prev) => !prev);
         return;
       }
-      if (e.altKey && e.key.toLowerCase() === "k") {
+      if (isAltKeyShortcut(e, "k")) {
         e.preventDefault();
-        router.push("/settings/locking-audit");
+        setGoToOpen(false);
+        setFindOpen(false);
+        setCompanyModalOpen((prev) => !prev);
         return;
       }
       if (e.altKey && e.key.toLowerCase() === "y") {
         e.preventDefault();
-        router.push("/settings/backup");
+        router.push("/settings/companies?action=split");
         return;
       }
       if (e.altKey && e.key.toLowerCase() === "z") {
@@ -354,7 +527,11 @@ export function PowerCommandBar() {
     setHelpOpen,
     setCalcOpen,
     setCompanyModalOpen,
+    setShutModalOpen,
     setBotDrawerOpen,
+    setFeaturesDrawerOpen,
+    setFeaturesTab,
+    featuresTab,
     router,
     handleShare,
   ]);
@@ -400,22 +577,25 @@ export function PowerCommandBar() {
         setMStatus(d.error ?? "Failed");
       }
     } else if (masterKind === "LEDGER") {
-      const accRes = await fetch("/api/accounting/accounts");
-      const accData = await accRes.json();
-      const firstGroupId = accData.groups?.[0]?.id;
-      if (!firstGroupId) {
+      let targetGroupId = mLedgerGroupId;
+      if (!targetGroupId) {
+        const accRes = await fetch("/api/accounting/accounts");
+        const accData = await accRes.json();
+        targetGroupId = accData.groups?.[0]?.id ?? "";
+      }
+      if (!targetGroupId) {
         setMStatus("Create an Account Group first in Chart of Accounts.");
         return;
       }
       const res = await fetch("/api/accounting/accounts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code, name, groupId: firstGroupId }),
+        body: JSON.stringify({ code, name, groupId: targetGroupId }),
       });
       if (res.ok) {
         setMCode("");
         setMName("");
-        setMStatus("Ledger account created inline.");
+        setMStatus("Ledger account created inline under the selected Account Group.");
       } else {
         const d = await res.json();
         setMStatus(d.error ?? "Failed");
@@ -500,41 +680,107 @@ export function PowerCommandBar() {
 
   async function handleSwitchCompany(orgId: string) {
     setCompStatus(null);
-    const res = await fetch("/api/organization/companies", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "SWITCH", organizationId: orgId }),
-    });
-    if (res.ok) {
-      setCompanyModalOpen(false);
-      window.location.reload();
-    } else {
+    setCompBusyId(orgId);
+    try {
+      const res = await fetch("/api/organization/companies", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "SWITCH", organizationId: orgId }),
+      });
+      if (res.ok) {
+        setCompanyModalOpen(false);
+        window.location.reload();
+      } else {
+        const d = await res.json();
+        setCompStatus(d.error ?? "Switch failed");
+      }
+    } finally {
+      setCompBusyId(null);
+    }
+  }
+
+  async function handleQuickLifecycle(orgId: string, action: "SHUT" | "REOPEN" | "RESTORE") {
+    setCompStatus(null);
+    setCompBusyId(orgId);
+    try {
+      const res = await fetch("/api/organization/companies", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          organizationId: orgId,
+          switchImmediately: action !== "SHUT",
+        }),
+      });
       const d = await res.json();
-      setCompStatus(d.error ?? "Switch failed");
+      if (res.ok) {
+        setCompanyModalOpen(false);
+        window.location.reload();
+      } else {
+        setCompStatus(d.error ?? `Failed to ${action.toLowerCase()} company.`);
+      }
+    } finally {
+      setCompBusyId(null);
+    }
+  }
+
+  async function handleConfirmShutActiveCompany(e: React.FormEvent) {
+    e.preventDefault();
+    setShutError(null);
+    setShutBusy(true);
+    try {
+      const res = await fetch("/api/organization/companies", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "SHUT",
+          organizationId: organization.id,
+          reason: shutReason.trim() || "Shut Company (Ctrl+F3)",
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        setShutError(d.error ?? "Unable to shut active company.");
+        return;
+      }
+      setShutReason("");
+      setShutModalOpen(false);
+      window.location.reload();
+    } catch {
+      setShutError("Network error while shutting company.");
+    } finally {
+      setShutBusy(false);
     }
   }
 
   async function handleCreateCompany(e: React.FormEvent) {
     e.preventDefault();
     setCompStatus(null);
-    const res = await fetch("/api/organization/companies", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "CREATE",
-        name: newCompName,
-        baseCurrencyCode: newCompCurrency,
-        activeTaxRegime: newCompRegime,
-        switchImmediately: true,
-      }),
-    });
-    const d = await res.json();
-    if (res.ok) {
-      setNewCompName("");
-      setCompanyModalOpen(false);
-      window.location.reload();
-    } else {
-      setCompStatus(d.error ?? "Failed to create company");
+    setCompBusyId("__creating__");
+    try {
+      const res = await fetch("/api/organization/companies", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "CREATE",
+          name: newCompName,
+          baseCurrencyCode: newCompCurrency,
+          activeTaxRegime: newCompRegime,
+          switchImmediately: true,
+        }),
+      });
+      const d = await res.json();
+      if (res.ok) {
+        setNewCompName("");
+        setCompanyModalOpen(false);
+        window.location.reload();
+      } else {
+        setCompStatus(d.error ?? "Failed to create company");
+      }
+    } catch {
+      setCompStatus("Network error while creating company.");
+    } finally {
+      setCompBusyId(null);
     }
   }
 
@@ -645,6 +891,20 @@ export function PowerCommandBar() {
               )
             )}
             <span className="mx-1 h-3.5 w-px bg-border" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={() => {
+                setFeaturesTab("F11");
+                setFeaturesDrawerOpen(true);
+              }}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
+              title="TallyPrime Company Features (F11) & Configure (F12)"
+            >
+              <kbd className="rounded border border-border bg-muted px-1 font-mono text-[10px] text-foreground">
+                F11/F12
+              </kbd>
+              <span>Features</span>
+            </button>
             <button
               type="button"
               onClick={() => setAltCOpen(true)}
@@ -1018,24 +1278,25 @@ export function PowerCommandBar() {
         </div>
       )}
 
-      {/* Multi-Company Switcher & Creator Modal (F3 / Alt+F3) */}
+      {/* Multi-Company Menu, Switcher & Quick Creator Modal (Alt+K / F3 / Alt+F3) */}
       {companyModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
           onClick={() => setCompanyModalOpen(false)}
           role="dialog"
           aria-modal="true"
-          aria-label="Select or Create Company"
+          aria-label="Company Menu"
         >
           <div
-            className="flex max-h-[85vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
+            className="flex max-h-[85vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex shrink-0 items-center justify-between border-b border-border px-5 py-3.5">
               <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                <span>Switch or Create Company</span>
+                <Building2 className="h-4 w-4 text-primary" />
+                <span>Company Menu — Switch, Shut &amp; Create</span>
                 <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
-                  F3
+                  Alt+K / F3
                 </kbd>
               </div>
               <Button
@@ -1050,39 +1311,111 @@ export function PowerCommandBar() {
               </Button>
             </div>
             <div className="erp-scroll min-h-0 flex-1 space-y-5 overflow-y-auto p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs">
+                <span className="text-muted-foreground">
+                  Full lifecycle: Alter, Archive Vault, Safe Delete, FY Split (<kbd className="font-mono text-[10px]">Alt+Y</kbd>) &amp; Group Consolidation
+                </span>
+                <Link
+                  href="/settings/companies"
+                  onClick={() => setCompanyModalOpen(false)}
+                  className="font-semibold text-primary underline-offset-2 hover:underline"
+                >
+                  Manage Companies →
+                </Link>
+              </div>
+
+              {compStatus && (
+                <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                  {compStatus}
+                </div>
+              )}
+
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
                   <span>Your Companies ({companies.length})</span>
+                  <span>Ctrl+F3 shuts active company</span>
                 </div>
                 <div className="erp-scroll max-h-60 space-y-1.5 overflow-y-auto pr-1">
                   {companies.map((c) => {
                     const regimeLabel =
                       TAX_REGIMES[c.activeTaxRegime as SupportedTaxRegime]?.shortLabel ??
                       c.activeTaxRegime;
+                    const status = c.status ?? "ACTIVE";
+                    const busy = compBusyId === c.organizationId;
                     return (
                       <div
                         key={c.organizationId}
-                        className="flex items-center justify-between rounded-lg border border-border bg-card px-3.5 py-2.5 text-xs"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3.5 py-2.5 text-xs"
                       >
-                        <div className="min-w-0">
-                          <div className="truncate font-semibold text-foreground">{c.name}</div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate font-semibold text-foreground">{c.name}</span>
+                            <Badge variant={statusBadgeVariant(status)} dot>
+                              {humanizeEnum(status)}
+                            </Badge>
+                            {c.isCurrent && (
+                              <Badge variant="outline">Current</Badge>
+                            )}
+                          </div>
                           <div className="text-[11px] text-muted-foreground">
                             {c.baseCurrencyCode} · {regimeLabel} · {humanizeEnum(c.role)}
                           </div>
                         </div>
-                        {c.isCurrent ? (
-                          <Badge variant="success" dot>
-                            Active
-                          </Badge>
-                        ) : (
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            onClick={() => handleSwitchCompany(c.organizationId)}
-                          >
-                            Switch
-                          </Button>
-                        )}
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {status === "ACTIVE" && !c.isCurrent && (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={busy}
+                              onClick={() => handleSwitchCompany(c.organizationId)}
+                            >
+                              Switch
+                            </Button>
+                          )}
+                          {status === "ACTIVE" && (c.role === "OWNER" || c.role === "ADMIN") && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={busy}
+                              title="Shut Company (Ctrl+F3) — zero data loss"
+                              onClick={() => handleQuickLifecycle(c.organizationId, "SHUT")}
+                            >
+                              <PowerOff className="mr-1 h-3 w-3" />
+                              Shut
+                            </Button>
+                          )}
+                          {status === "SHUT" && (c.role === "OWNER" || c.role === "ADMIN") && (
+                            <Button
+                              size="xs"
+                              variant="default"
+                              disabled={busy}
+                              onClick={() => handleQuickLifecycle(c.organizationId, "REOPEN")}
+                            >
+                              <RefreshCw className="mr-1 h-3 w-3" />
+                              Re-open
+                            </Button>
+                          )}
+                          {status === "ARCHIVED" && !c.isCurrent && (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={busy}
+                              onClick={() => handleSwitchCompany(c.organizationId)}
+                            >
+                              View Vault
+                            </Button>
+                          )}
+                          {status === "ARCHIVED" && (c.role === "OWNER" || c.role === "ADMIN") && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={busy}
+                              onClick={() => handleQuickLifecycle(c.organizationId, "RESTORE")}
+                            >
+                              Restore
+                            </Button>
+                          )}
+                        </div>
                       </div>
                     );
                   })}
@@ -1091,7 +1424,7 @@ export function PowerCommandBar() {
 
               <form onSubmit={handleCreateCompany} className="space-y-3 border-t border-border pt-4">
                 <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  Create New Company
+                  Quick Create New Company
                 </div>
                 <Field label="Company Name" htmlFor="new-company-name" required>
                   <Input
@@ -1102,19 +1435,19 @@ export function PowerCommandBar() {
                     onChange={(e) => setNewCompName(e.target.value)}
                   />
                 </Field>
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <Field label="Base Currency" htmlFor="new-company-curr">
                     <Select
                       id="new-company-curr"
                       value={newCompCurrency}
                       onChange={(e) => setNewCompCurrency(e.target.value)}
                     >
-                      <option value="INR">INR (₹)</option>
-                      <option value="USD">USD ($)</option>
-                      <option value="GBP">GBP (£)</option>
-                      <option value="EUR">EUR (€)</option>
-                      <option value="AED">AED</option>
-                      <option value="SAR">SAR</option>
+                      <option value="INR">INR (Indian Rupee)</option>
+                      <option value="USD">USD (US Dollar)</option>
+                      <option value="GBP">GBP (British Pound)</option>
+                      <option value="EUR">EUR (Euro)</option>
+                      <option value="AED">AED (UAE Dirham)</option>
+                      <option value="SAR">SAR (Saudi Riyal)</option>
                     </Select>
                   </Field>
                   <Field label="Tax Regime" htmlFor="new-company-regime">
@@ -1130,15 +1463,56 @@ export function PowerCommandBar() {
                     </Select>
                   </Field>
                 </div>
-                {compStatus && <div className="text-xs text-destructive">{compStatus}</div>}
-                <Button type="submit" className="w-full" size="sm">
-                  Create Company &amp; Switch
+                <Button type="submit" className="w-full" size="sm" disabled={compBusyId === "__creating__"}>
+                  {compBusyId === "__creating__" ? "Creating Company..." : "Create Company & Switch"}
                 </Button>
               </form>
             </div>
           </div>
         </div>
       )}
+
+      {/* Ctrl+F3 Shut Active Company Confirmation Modal */}
+      <Modal
+        open={shutModalOpen}
+        onClose={() => setShutModalOpen(false)}
+        title="Shut Active Company"
+        description={`Unload "${organization.name}" cleanly from your active workspace without losing any data.`}
+        badge={
+          <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+            Ctrl+F3
+          </kbd>
+        }
+        size="sm"
+      >
+        <form onSubmit={handleConfirmShutActiveCompany} className="space-y-4">
+          <div className="rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
+            All vouchers, ledgers, GST/TDS filings, and MCA EditLogs remain 100% preserved. If you have another active company, your workspace will switch automatically; otherwise you will see the Company Shut lobby to re-open anytime.
+          </div>
+          <Field label="Reason (Optional — Logged to EditLog)" htmlFor="ctrl-f3-shut-reason">
+            <Input
+              id="ctrl-f3-shut-reason"
+              placeholder="e.g. End of day close / switching entity"
+              value={shutReason}
+              onChange={(e) => setShutReason(e.target.value)}
+            />
+          </Field>
+          {shutError && (
+            <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              {shutError}
+            </div>
+          )}
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <Button type="button" variant="outline" size="sm" onClick={() => setShutModalOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" size="sm" disabled={shutBusy || organization.status !== "ACTIVE"}>
+              <PowerOff className="mr-1.5 h-3.5 w-3.5" />
+              {shutBusy ? "Shutting..." : "Shut Company"}
+            </Button>
+          </div>
+        </form>
+      </Modal>
 
       {/* Alt+C Inline Master Creation Modal */}
       {altCOpen && (
@@ -1195,6 +1569,26 @@ export function PowerCommandBar() {
                   >
                     <option value="CUSTOMER">Customer</option>
                     <option value="VENDOR">Vendor</option>
+                  </Select>
+                </Field>
+              )}
+              {masterKind === "LEDGER" && (
+                <Field label="Account Group" htmlFor="altc-ledger-group" required>
+                  <Select
+                    id="altc-ledger-group"
+                    required
+                    value={mLedgerGroupId}
+                    onChange={(e) => setMLedgerGroupId(e.target.value)}
+                  >
+                    {accountGroups.length === 0 ? (
+                      <option value="">Loading Account Groups...</option>
+                    ) : (
+                      accountGroups.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.name} ({humanizeEnum(g.nature)})
+                        </option>
+                      ))
+                    )}
                   </Select>
                 </Field>
               )}
@@ -1358,7 +1752,10 @@ export function PowerCommandBar() {
                 ["Alt+A", "PrimeBot AI Copilot Drawer"],
                 ["Alt+F", "Find Masters & Transactions"],
                 ["Alt+C", "Inline Create Master"],
-                ["F3 / Alt+F3", "Switch / Create Company"],
+                ["Alt+K / F3", "Company Menu & Switcher"],
+                ["Ctrl+F3", "Shut Active Company (Zero Data Loss)"],
+                ["F11 / F12", "Company Features / Configure Drawer"],
+                ["Alt+Y", "Data Menu (FY Split & Backup)"],
                 ["F4 / F5 / F6 / F7", "Contra / Pay / Rcpt / Jrnl"],
                 ["F8 / F9 / F10", "Sales / Purchase / POS"],
                 ["Alt+F5 / Alt+F6", "Debit / Credit Note"],
@@ -1380,6 +1777,167 @@ export function PowerCommandBar() {
           </div>
         </div>
       )}
+      {/* TallyPrime F11 Company Features & F12 Configure Drawer */}
+      <SlideOver
+        open={featuresDrawerOpen}
+        onClose={() => setFeaturesDrawerOpen(false)}
+        title={featuresTab === "F11" ? "F11: Company Features" : "F12: Configure Preferences"}
+        description={`${organization.name} • Progressive Disclosure (Basic -> Show More -> Show All)`}
+        size="lg"
+        footer={
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-muted-foreground">
+              Persists to company profile with EditLog audit trail
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setFeaturesDrawerOpen(false)}
+              >
+                Close
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={featuresSaving}
+                onClick={handleSaveFeaturesAndConfig}
+              >
+                {featuresSaving ? "Saving..." : "Save Configuration"}
+              </Button>
+            </div>
+          </div>
+        }
+      >
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+            <div className="inline-flex rounded-md border border-border bg-muted p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setFeaturesTab("F11")}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-sm px-3 py-1 font-medium transition-colors",
+                  featuresTab === "F11"
+                    ? "bg-card text-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span>F11 Features</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFeaturesTab("F12")}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-sm px-3 py-1 font-medium transition-colors",
+                  featuresTab === "F12"
+                    ? "bg-card text-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                <span>F12 Configure</span>
+              </button>
+            </div>
+
+            <div className="inline-flex items-center gap-1 text-[11px]">
+              <span className="text-muted-foreground">Detail:</span>
+              {(["BASIC", "MORE", "ALL"] as const).map((lvl) => (
+                <button
+                  key={lvl}
+                  type="button"
+                  onClick={() => setFeatureDisclosure(lvl)}
+                  className={cn(
+                    "rounded-md border px-2 py-0.5 font-medium transition-colors",
+                    featureDisclosure === lvl
+                      ? "border-primary bg-primary/10 text-primary dark:text-indigo-300"
+                      : "border-border bg-background text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  {lvl === "BASIC" ? "Basic" : lvl === "MORE" ? "Show More" : "Show All"}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {featuresMsg && (
+            <div
+              role="status"
+              className={cn(
+                "rounded-md border px-3 py-2 text-xs",
+                featuresMsg.tone === "ok"
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  : "border-destructive/30 bg-destructive/10 text-destructive"
+              )}
+            >
+              {featuresMsg.text}
+            </div>
+          )}
+
+          {featuresTab === "F11" ? (
+            <div className="space-y-2.5">
+              {F11_FEATURE_ITEMS.filter(
+                (it) =>
+                  featureDisclosure === "ALL" ||
+                  (featureDisclosure === "MORE" ? it.level !== "ALL" : it.level === "BASIC")
+              ).map((it) => {
+                const checked = Boolean(draftFeatures[it.key]);
+                return (
+                  <label
+                    key={it.key}
+                    className="flex cursor-pointer items-start justify-between gap-3 rounded-lg border border-border bg-card p-3 transition-colors hover:bg-accent/40"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2 text-xs font-medium text-foreground">
+                        <span>{it.label}</span>
+                        <Badge variant="outline">{it.category}</Badge>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">{it.description}</p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) =>
+                        setDraftFeatures((prev) => ({ ...prev, [it.key]: e.target.checked }))
+                      }
+                      className="mt-0.5 h-4 w-4 shrink-0 rounded border-border accent-primary"
+                    />
+                  </label>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {F12_CONFIG_ITEMS.filter(
+                (it) =>
+                  featureDisclosure === "ALL" ||
+                  (featureDisclosure === "MORE" ? it.level !== "ALL" : it.level === "BASIC")
+              ).map((it) => {
+                const checked = Boolean(draftUiConfig[it.key]);
+                return (
+                  <label
+                    key={it.key}
+                    className="flex cursor-pointer items-start justify-between gap-3 rounded-lg border border-border bg-card p-3 transition-colors hover:bg-accent/40"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-medium text-foreground">{it.label}</div>
+                      <p className="text-[11px] text-muted-foreground">{it.description}</p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) =>
+                        setDraftUiConfig((prev) => ({ ...prev, [it.key]: e.target.checked }))
+                      }
+                      className="mt-0.5 h-4 w-4 shrink-0 rounded border-border accent-primary"
+                    />
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </SlideOver>
     </>
   );
 }

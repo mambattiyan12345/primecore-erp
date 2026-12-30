@@ -1,16 +1,23 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { requireSession } from "@/lib/auth/session";
+import { handleApiError, TenantOwnershipError } from "@/lib/api/error-handler";
+import { recordEditLog } from "@/lib/governance/edit-log";
 import {
   buildGstr2bImsComparison,
   generateComplianceReturn,
   generateEInvoiceAndEWayJson,
 } from "@/lib/erp/compliance-export";
 
+const imsActionPatchSchema = z.object({
+  billId: z.string().min(1),
+  imsAction: z.enum(["ACCEPT", "REJECT", "PENDING"]),
+});
+
 export async function GET(req: Request) {
   try {
-    const session = await requireSession("reports:read");
+    const session = await requireSession("reports:read", { readOnly: true });
     const { searchParams } = new URL(req.url);
     const periodCode = searchParams.get("periodCode") ?? new Date().toISOString().slice(0, 7);
 
@@ -35,16 +42,14 @@ export async function GET(req: Request) {
 
     return NextResponse.json({ filings, eInvoices, eWayBills, gstr2bIms });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to load compliance records" }, { status: 500 });
+    return handleApiError(error, "Failed to load compliance records", 500);
   }
 }
 
 export async function POST(req: Request) {
   try {
-    const session = await requireSession("reports:read");
+    // Tightened RBAC: persisting compliance filings & e-Invoice IRN records requires accounting:write
+    const session = await requireSession("accounting:write");
     const body = await req.json();
 
     if (body.kind === "E_INVOICE") {
@@ -80,15 +85,48 @@ export async function POST(req: Request) {
     });
     return NextResponse.json({ filing }, { status: 201 });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
+    return handleApiError(error, "Compliance generation failed", 400);
+  }
+}
+
+export async function PATCH(req: Request) {
+  try {
+    const session = await requireSession("accounting:write");
+    const body = await req.json();
+    const input = imsActionPatchSchema.parse(body);
+
+    const existing = await prisma.vendorBill.findFirst({
+      where: { id: input.billId, organizationId: session.organizationId },
+      select: { id: true, billNumber: true, imsAction: true },
+    });
+    if (!existing) {
+      throw new TenantOwnershipError("Vendor bill not found in active organization.");
     }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.errors[0]?.message }, { status: 400 });
-    }
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Compliance generation failed" },
-      { status: 400 }
-    );
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const bill = await tx.vendorBill.update({
+        where: { id: existing.id },
+        data: { imsAction: input.imsAction },
+        select: { id: true, billNumber: true, imsAction: true },
+      });
+      await recordEditLog(
+        {
+          organizationId: session.organizationId,
+          entityType: "VendorBill",
+          entityId: bill.id,
+          action: "UPDATE",
+          previousJson: { imsAction: existing.imsAction },
+          nextJson: { imsAction: bill.imsAction },
+          reason: `Updated GSTR-2B IMS action for ${bill.billNumber} to ${bill.imsAction}`,
+          actorId: session.userId,
+        },
+        tx
+      );
+      return bill;
+    });
+
+    return NextResponse.json({ bill: updated });
+  } catch (error) {
+    return handleApiError(error, "Failed to update IMS action", 400);
   }
 }

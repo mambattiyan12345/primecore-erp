@@ -1,13 +1,15 @@
 "use client";
 
-import React, { createContext, useContext, useState, useEffect, useCallback } from "react";
-import type { ErpRole, ErpUxMode } from "@/types/auth";
+import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from "react";
+import type { CompanyLifecycleStatus, ErpRole, ErpUxMode } from "@/types/auth";
 import type { SupportedTaxRegime } from "@/types/tax";
 
 export interface FiscalYearSummary {
   id: string;
   code: string;
   isClosed: boolean;
+  startDate?: string;
+  endDate?: string;
 }
 
 interface ErpContextValue {
@@ -21,14 +23,24 @@ interface ErpContextValue {
     id: string;
     name: string;
     baseCurrencyCode: string;
+    status: CompanyLifecycleStatus;
   };
   fiscalYears: FiscalYearSummary[];
   activeFiscalYearId: string;
+  activeFiscalYear: FiscalYearSummary | null;
   setActiveFiscalYearId: (id: string) => void;
+  featureFlags: Record<string, unknown>;
+  setFeatureFlags: React.Dispatch<React.SetStateAction<Record<string, unknown>>>;
+  uiConfig: Record<string, unknown>;
+  setUiConfig: React.Dispatch<React.SetStateAction<Record<string, unknown>>>;
+  featuresDrawerOpen: boolean;
+  setFeaturesDrawerOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  featuresTab: "F11" | "F12";
+  setFeaturesTab: React.Dispatch<React.SetStateAction<"F11" | "F12">>;
   uxMode: ErpUxMode;
   setUxMode: (mode: ErpUxMode) => Promise<void>;
   activeTaxRegime: SupportedTaxRegime;
-  setActiveTaxRegime: (regime: SupportedTaxRegime) => Promise<void>;
+  setActiveTaxRegime: (regime: SupportedTaxRegime) => Promise<boolean>;
   goToOpen: boolean;
   setGoToOpen: React.Dispatch<React.SetStateAction<boolean>>;
   findOpen: boolean;
@@ -41,6 +53,8 @@ interface ErpContextValue {
   setCalcOpen: React.Dispatch<React.SetStateAction<boolean>>;
   companyModalOpen: boolean;
   setCompanyModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  shutModalOpen: boolean;
+  setShutModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
   mobileNavOpen: boolean;
   setMobileNavOpen: React.Dispatch<React.SetStateAction<boolean>>;
   botDrawerOpen: boolean;
@@ -57,6 +71,8 @@ export function ErpProvider({
   initialFiscalYears = [],
   initialUxMode,
   initialTaxRegime,
+  initialFeatureFlags = {},
+  initialUiConfig = {},
   children,
 }: {
   initialUser: ErpContextValue["user"];
@@ -64,24 +80,48 @@ export function ErpProvider({
   initialFiscalYears?: FiscalYearSummary[];
   initialUxMode: ErpUxMode;
   initialTaxRegime: SupportedTaxRegime;
+  initialFeatureFlags?: Record<string, unknown>;
+  initialUiConfig?: Record<string, unknown>;
   children: React.ReactNode;
 }) {
   const [uxMode, setUxModeState] = useState<ErpUxMode>(initialUxMode);
   const [activeTaxRegime, setActiveTaxRegimeState] =
     useState<SupportedTaxRegime>(initialTaxRegime);
-  const [fiscalYears] = useState<FiscalYearSummary[]>(initialFiscalYears);
+  const fiscalYears = initialFiscalYears;
   const [activeFiscalYearId, setActiveFiscalYearIdState] = useState<string>(
     initialFiscalYears[0]?.id ?? ""
   );
+  const [featureFlags, setFeatureFlags] = useState<Record<string, unknown>>(initialFeatureFlags);
+  const [uiConfig, setUiConfig] = useState<Record<string, unknown>>(initialUiConfig);
+
+  useEffect(() => {
+    setActiveTaxRegimeState(initialTaxRegime);
+    setFeatureFlags(initialFeatureFlags);
+    setUiConfig(initialUiConfig);
+    setActiveFiscalYearIdState((prev) =>
+      prev && initialFiscalYears.some((fy) => fy.id === prev)
+        ? prev
+        : initialFiscalYears[0]?.id ?? ""
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialOrganization.id]);
+  const [featuresDrawerOpen, setFeaturesDrawerOpen] = useState(false);
+  const [featuresTab, setFeaturesTab] = useState<"F11" | "F12">("F11");
   const [goToOpen, setGoToOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [altCOpen, setAltCOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [calcOpen, setCalcOpen] = useState(false);
   const [companyModalOpen, setCompanyModalOpen] = useState(false);
+  const [shutModalOpen, setShutModalOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [botDrawerOpen, setBotDrawerOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  const activeFiscalYear = useMemo(
+    () => fiscalYears.find((fy) => fy.id === activeFiscalYearId) ?? fiscalYears[0] ?? null,
+    [fiscalYears, activeFiscalYearId]
+  );
 
   const toggleSidebar = useCallback(() => {
     setSidebarOpen((prev) => {
@@ -121,20 +161,32 @@ export function ErpProvider({
 
   const setUxMode = useCallback(async (mode: ErpUxMode) => {
     setUxModeState(mode);
-    await fetch("/api/organization/context", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ preferredUxMode: mode }),
-    });
+    try {
+      await fetch("/api/organization/context", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preferredUxMode: mode }),
+      });
+    } catch {
+      // keep local UX mode preference
+    }
   }, []);
 
   const setActiveTaxRegime = useCallback(async (regime: SupportedTaxRegime) => {
-    setActiveTaxRegimeState(regime);
-    await fetch("/api/organization/context", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ activeTaxRegime: regime }),
-    });
+    try {
+      const res = await fetch("/api/organization/context", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ activeTaxRegime: regime }),
+      });
+      if (!res.ok) {
+        return false;
+      }
+      setActiveTaxRegimeState(regime);
+      return true;
+    } catch {
+      return false;
+    }
   }, []);
 
   useEffect(() => {
@@ -153,7 +205,16 @@ export function ErpProvider({
         organization: initialOrganization,
         fiscalYears,
         activeFiscalYearId,
+        activeFiscalYear,
         setActiveFiscalYearId,
+        featureFlags,
+        setFeatureFlags,
+        uiConfig,
+        setUiConfig,
+        featuresDrawerOpen,
+        setFeaturesDrawerOpen,
+        featuresTab,
+        setFeaturesTab,
         uxMode,
         setUxMode,
         activeTaxRegime,
@@ -170,6 +231,8 @@ export function ErpProvider({
         setCalcOpen,
         companyModalOpen,
         setCompanyModalOpen,
+        shutModalOpen,
+        setShutModalOpen,
         mobileNavOpen,
         setMobileNavOpen,
         botDrawerOpen,

@@ -23,6 +23,7 @@ import { SlideOver } from "@/components/ui/slide-over";
 import { Modal } from "@/components/ui/modal";
 import { PageHeader } from "@/components/shared/PageHeader";
 import { DataGrid } from "@/components/shared/DataGrid";
+import { AccountingAdvisorBanner } from "@/components/shared/AccountingAdvisorBanner";
 import { useErp } from "@/components/layout/ErpContext";
 import { TAX_REGIMES } from "@/lib/tax/regimes";
 import { formatCurrency, humanizeEnum } from "@/lib/ui/formatters";
@@ -45,6 +46,7 @@ interface Shift {
 
 interface PosInvoiceRow {
   id: string;
+  shiftId?: string | null;
   receiptNumber: string;
   grandTotal: string;
   taxRegime: string;
@@ -131,6 +133,25 @@ export default function PosRegisterPage() {
 
   const activeShift = useMemo(() => shifts.find((s) => s.status === "OPEN"), [shifts]);
 
+  const expectedShiftCash = useMemo(() => {
+    if (!activeShift) return undefined;
+    let total = new Decimal(activeShift.openingFloat || "0");
+    for (const inv of invoices) {
+      if (inv.shiftId && inv.shiftId !== activeShift.id) continue;
+      if (!inv.shiftId) continue;
+      for (const p of inv.payments) {
+        if (p.method === "CASH") {
+          try {
+            total = total.plus(new Decimal(p.amount || "0"));
+          } catch {
+            // ignore malformed
+          }
+        }
+      }
+    }
+    return total.toDecimalPlaces(2).toFixed(2);
+  }, [activeShift, invoices]);
+
   const computedTotal = useMemo(() => {
     return cart
       .reduce((acc, l) => {
@@ -165,6 +186,40 @@ export default function PosRegisterPage() {
   const tenderDelta = useMemo(() => {
     return new Decimal(tenderSum).minus(new Decimal(computedTotal)).toDecimalPlaces(2);
   }, [tenderSum, computedTotal]);
+
+  const posAdvisoryPayload = useMemo(
+    () => ({
+      grandTotal: computedTotal,
+      cashTender,
+      cardTender,
+      upiTender,
+      walletTender,
+      bankTender,
+      expectedCash: expectedShiftCash,
+      closingFloat: closeShiftModalOpen ? closingFloatInput : undefined,
+      lines: cart,
+    }),
+    [
+      computedTotal,
+      cashTender,
+      cardTender,
+      upiTender,
+      walletTender,
+      bankTender,
+      expectedShiftCash,
+      closeShiftModalOpen,
+      closingFloatInput,
+      cart,
+    ]
+  );
+
+  const handleApplyPosFix = useCallback((patch: Record<string, unknown>) => {
+    if (typeof patch.cashTender === "string") setCashTender(patch.cashTender);
+    if (typeof patch.cardTender === "string") setCardTender(patch.cardTender);
+    if (typeof patch.upiTender === "string") setUpiTender(patch.upiTender);
+    if (typeof patch.walletTender === "string") setWalletTender(patch.walletTender);
+    if (typeof patch.bankTender === "string") setBankTender(patch.bankTender);
+  }, []);
 
   async function handleCreateTerminal(e: React.FormEvent) {
     e.preventDefault();
@@ -397,7 +452,7 @@ export default function PosRegisterPage() {
                 variant="outline"
                 size="sm"
                 onClick={() => {
-                  setClosingFloatInput(activeShift.openingFloat);
+                  setClosingFloatInput(expectedShiftCash ?? activeShift.openingFloat);
                   setCloseShiftModalOpen(true);
                 }}
               >
@@ -484,6 +539,13 @@ export default function PosRegisterPage() {
           </Card>
         </div>
       )}
+
+      {/* Live CA & Compliance Advisor for POS Split-Tender & Sec 269ST */}
+      <AccountingAdvisorBanner
+        context="POS_SALE"
+        payload={posAdvisoryPayload}
+        onApplyFix={handleApplyPosFix}
+      />
 
       {/* Split-Pane Fast Checkout (when Shift is Open) */}
       {activeShift ? (

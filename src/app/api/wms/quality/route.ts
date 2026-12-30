@@ -8,7 +8,7 @@ import { generateDocumentNumber } from "@/lib/erp/numbering";
 
 export async function GET() {
   try {
-    const session = await requireSession("wms:operate");
+    const session = await requireSession("wms:operate", { readOnly: true });
     const [templates, rules, inspections] = await Promise.all([
       prisma.qualityTemplate.findMany({
         where: { organizationId: session.organizationId },

@@ -7,7 +7,7 @@ import { d, toDbDecimal } from "@/lib/decimal";
 
 export async function GET(req: Request) {
   try {
-    const session = await requireSession("payroll:operate");
+    const session = await requireSession("payroll:operate", { readOnly: true });
     const { searchParams } = new URL(req.url);
     const periodMonth = searchParams.get("periodMonth") ?? new Date().toISOString().slice(0, 7);
     const fiscalYear = searchParams.get("fiscalYear") ?? "FY2026-27";

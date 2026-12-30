@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { AuthError, requireSession, setSessionCookie } from "@/lib/auth/session";
+import { requireSession, setSessionCookie } from "@/lib/auth/session";
+import { handleApiError } from "@/lib/api/error-handler";
 import { decidePendingAction } from "@/lib/bot/agent";
-import type { ErpRole } from "@/types/auth";
+import type { CompanyLifecycleStatus, ErpRole } from "@/types/auth";
 
 const decisionSchema = z.object({
   decision: z.enum(["APPROVE", "REJECT"]),
@@ -24,7 +25,8 @@ export async function POST(
       session,
     });
 
-    // If user approved a `switch_company` action, update the active JWT session cookie immediately
+    // If user approved a company lifecycle action (switch, shut, reopen, or delete),
+    // update the active JWT session cookie immediately.
     if (
       result.status === "APPROVED" &&
       result.data &&
@@ -35,20 +37,13 @@ export async function POST(
         ...session,
         organizationId: result.data.switchedOrganizationId,
         role: (result.data.switchedRole as ErpRole) ?? session.role,
+        organizationStatus:
+          (result.data.switchedOrganizationStatus as CompanyLifecycleStatus) ?? "ACTIVE",
       });
     }
 
     return NextResponse.json(result);
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.errors[0]?.message }, { status: 400 });
-    }
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Failed to process action" },
-      { status: 400 }
-    );
+    return handleApiError(error, "Failed to process action", 400);
   }
 }

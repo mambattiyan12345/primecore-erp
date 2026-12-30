@@ -8,7 +8,7 @@ import { revisePersonSalary } from "@/lib/erp/people-service";
 
 export async function GET() {
   try {
-    const session = await requireSession("payroll:operate");
+    const session = await requireSession("payroll:operate", { readOnly: true });
     const [people, revisions, departments, designations, salaryStructures, costCentres] = await Promise.all([
       prisma.person.findMany({
         where: { organizationId: session.organizationId },

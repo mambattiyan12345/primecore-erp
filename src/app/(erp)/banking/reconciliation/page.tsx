@@ -53,7 +53,12 @@ export default function BankReconciliationPage() {
   const [imports, setImports] = useState<
     Array<{ id: string; fileName: string; totalLines: number; lines: StatementLineRow[] }>
   >([]);
-  const [rules, setRules] = useState<Array<{ id: string; name: string; pattern: string }>>([]);
+  const [rules, setRules] = useState<
+    Array<{ id: string; name: string; pattern: string; targetAccountId?: string }>
+  >([]);
+  const [categorizePick, setCategorizePick] = useState<Record<string, string>>({});
+  const [categorizingId, setCategorizingId] = useState<string | null>(null);
+  const [bulkCategorizing, setBulkCategorizing] = useState(false);
   const [voucherLines, setVoucherLines] = useState<
     Array<{
       id: string;
@@ -187,9 +192,10 @@ export default function BankReconciliationPage() {
 
   const handleManualMatch = useCallback(
     async (statementLineId: string, unmatch = false) => {
+      setStatusMsg(null);
       const pickedVoucherLineId = matchPick[statementLineId] ?? voucherLines[0]?.id;
       const vl = voucherLines.find((v) => v.id === pickedVoucherLineId);
-      await fetch("/api/banking/reconcile", {
+      const res = await fetch("/api/banking/reconcile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -200,10 +206,85 @@ export default function BankReconciliationPage() {
           unmatch,
         }),
       });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setStatusMsg({ type: "error", text: data.error ?? "Failed to update bank match." });
+        return;
+      }
       await load();
     },
     [matchPick, voucherLines, load]
   );
+
+  const handleQuickCategorize = useCallback(
+    async (line: StatementLineRow) => {
+      const matchedRule = rules.find((r) =>
+        line.description.toLowerCase().includes(r.pattern.toLowerCase())
+      );
+      const targetAccountId =
+        categorizePick[line.id] ?? matchedRule?.targetAccountId ?? allAccounts[0]?.id;
+      if (!targetAccountId) {
+        setStatusMsg({ type: "error", text: "Select a counter ledger account to categorize." });
+        return;
+      }
+      setCategorizingId(line.id);
+      setStatusMsg(null);
+      try {
+        const res = await fetch("/api/banking/reconcile", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            kind: "QUICK_CATEGORIZE",
+            statementLineId: line.id,
+            targetAccountId,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setStatusMsg({ type: "error", text: data.error ?? "Quick categorize failed." });
+          return;
+        }
+        const first = data.categorized?.[0];
+        setStatusMsg({
+          type: "success",
+          text: first
+            ? `Posted ${first.voucherType} voucher ${first.voucherNumber} and reconciled statement line.`
+            : "Statement line categorized and reconciled.",
+        });
+        await load();
+      } finally {
+        setCategorizingId(null);
+      }
+    },
+    [rules, categorizePick, allAccounts, load]
+  );
+
+  async function handleBulkCategorizeByRules() {
+    setBulkCategorizing(true);
+    setStatusMsg(null);
+    try {
+      const res = await fetch("/api/banking/reconcile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "BULK_CATEGORIZE_BY_RULES" }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusMsg({ type: "error", text: data.error ?? "Bulk rule categorization failed." });
+        return;
+      }
+      setStatusMsg({
+        type: "success",
+        text:
+          data.categorizedCount > 0
+            ? `Auto-categorized ${data.categorizedCount} unmatched bank line(s) via BankMatchRule into posted vouchers & reconciled them.`
+            : "No unmatched lines matched your active Bank Match Rules.",
+      });
+      await load();
+    } finally {
+      setBulkCategorizing(false);
+    }
+  }
 
   async function handleCreateRule(e: React.FormEvent) {
     e.preventDefault();
@@ -265,11 +346,17 @@ export default function BankReconciliationPage() {
 
   const handleChequeStatus = useCallback(
     async (chequeId: string, status: string) => {
-      await fetch("/api/banking/cheques", {
+      setStatusMsg(null);
+      const res = await fetch("/api/banking/cheques", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ chequeId, status }),
       });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setStatusMsg({ type: "error", text: data.error ?? "Failed to update cheque status." });
+        return;
+      }
       await load();
     },
     [load]
@@ -356,33 +443,69 @@ export default function BankReconciliationPage() {
       },
       {
         id: "reconcile",
-        header: "Voucher Match",
+        header: "Match / Quick Categorize (Zoho Feed)",
         enableSorting: false,
         meta: { align: "right" },
         cell: ({ row }) => {
           const l = row.original;
+          const matchedRule = rules.find((r) =>
+            l.description.toLowerCase().includes(r.pattern.toLowerCase())
+          );
+          const defaultCatAcc =
+            categorizePick[l.id] ?? matchedRule?.targetAccountId ?? allAccounts[0]?.id ?? "";
           return l.matchStatus === "UNMATCHED" ? (
-            <div className="flex items-center justify-end gap-1.5">
-              <Select
-                aria-label="Pick voucher line to match"
-                className="h-7 w-44 text-[11px]"
-                value={matchPick[l.id] ?? voucherLines[0]?.id ?? ""}
-                onChange={(e) => setMatchPick((m) => ({ ...m, [l.id]: e.target.value }))}
-              >
-                {voucherLines.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.voucher.voucherNumber} (Dr {v.baseDebit} / Cr {v.baseCredit})
-                  </option>
-                ))}
-              </Select>
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={voucherLines.length === 0}
-                onClick={() => handleManualMatch(l.id, false)}
-              >
-                Match
-              </Button>
+            <div className="flex flex-col items-end gap-1.5">
+              <div className="flex items-center justify-end gap-1.5">
+                <Select
+                  aria-label="Pick voucher line to match"
+                  className="h-7 w-40 text-[11px]"
+                  value={matchPick[l.id] ?? voucherLines[0]?.id ?? ""}
+                  onChange={(e) => setMatchPick((m) => ({ ...m, [l.id]: e.target.value }))}
+                >
+                  {voucherLines.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.voucher.voucherNumber} (Dr {v.baseDebit} / Cr {v.baseCredit})
+                    </option>
+                  ))}
+                </Select>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={voucherLines.length === 0}
+                  onClick={() => handleManualMatch(l.id, false)}
+                >
+                  Match
+                </Button>
+              </div>
+              <div className="flex items-center justify-end gap-1.5">
+                <Select
+                  aria-label={`Quick categorize counter ledger for ${l.description}`}
+                  className="h-7 w-40 text-[11px]"
+                  value={defaultCatAcc}
+                  onChange={(e) =>
+                    setCategorizePick((prev) => ({ ...prev, [l.id]: e.target.value }))
+                  }
+                >
+                  {allAccounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.code} — {a.name}
+                    </option>
+                  ))}
+                </Select>
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  disabled={categorizingId === l.id || !defaultCatAcc}
+                  onClick={() => handleQuickCategorize(l)}
+                  title={
+                    matchedRule
+                      ? `Rule matched: ${matchedRule.name} — posts Payment/Receipt voucher & reconciles`
+                      : "Post Payment/Receipt voucher & reconcile immediately"
+                  }
+                >
+                  {categorizingId === l.id ? "Posting..." : "Categorize"}
+                </Button>
+              </div>
             </div>
           ) : (
             <Button size="xs" variant="ghost" onClick={() => handleManualMatch(l.id, true)}>
@@ -392,7 +515,17 @@ export default function BankReconciliationPage() {
         },
       },
     ],
-    [currencyCode, matchPick, voucherLines, handleManualMatch]
+    [
+      currencyCode,
+      matchPick,
+      voucherLines,
+      handleManualMatch,
+      rules,
+      categorizePick,
+      allAccounts,
+      categorizingId,
+      handleQuickCategorize,
+    ]
   );
 
   const chequeColumns = useMemo<ColumnDef<ChequeRow, unknown>[]>(
@@ -482,6 +615,18 @@ export default function BankReconciliationPage() {
               <Wand2 className="h-3.5 w-3.5" />
               Match Rule
             </Button>
+            {unmatchedCount > 0 && rules.length > 0 && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={bulkCategorizing}
+                onClick={handleBulkCategorizeByRules}
+                title="Bulk post Payment/Receipt vouchers for unmatched lines matching your Bank Match Rules"
+              >
+                <Wand2 className="h-3.5 w-3.5" />
+                {bulkCategorizing ? "Categorizing..." : "Auto-Categorize by Rules"}
+              </Button>
+            )}
             <Button
               variant="outline"
               size="sm"

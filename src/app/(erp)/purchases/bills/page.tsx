@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Inbox, Plus, Printer, Trash2 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
@@ -9,13 +9,18 @@ import { Button } from "@/components/ui/button";
 import { SlideOver } from "@/components/ui/slide-over";
 import { TableSkeleton } from "@/components/ui/skeleton";
 import { PageHeader } from "@/components/shared/PageHeader";
+import { AccountingAdvisorBanner } from "@/components/shared/AccountingAdvisorBanner";
 import { useErp } from "@/components/layout/ErpContext";
 import { d, formatCurrency, roundMoney } from "@/lib/decimal";
+import { TAX_REGIMES } from "@/lib/tax/regimes";
 
 interface VendorOption {
   id: string;
   code: string;
   name: string;
+  taxId?: string | null;
+  msmeUdyamNumber?: string | null;
+  paymentTermsDays?: number;
 }
 
 interface PoRow {
@@ -105,7 +110,8 @@ function EmptyP2pState({ label, onOpen }: { label: string; onOpen: () => void })
 }
 
 export default function P2pBillsPage() {
-  const { organization } = useErp();
+  const { organization, activeTaxRegime } = useErp();
+  const regimeMeta = TAX_REGIMES[activeTaxRegime];
   const [vendors, setVendors] = useState<VendorOption[]>([]);
   const [requisitions, setRequisitions] = useState<ReqRow[]>([]);
   const [rfqs, setRfqs] = useState<RfqRow[]>([]);
@@ -123,11 +129,26 @@ export default function P2pBillsPage() {
   const [tab, setTab] = useState<P2pTab>("BILLS");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [vendorId, setVendorId] = useState("");
+  const [vendorInvoiceRef, setVendorInvoiceRef] = useState("");
+  const [billDate, setBillDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [dueDate, setDueDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [selectedPoId, setSelectedPoId] = useState("");
   const [selectedGrnId, setSelectedGrnId] = useState("");
+  const defaultTaxRate = String(
+    regimeMeta.defaultRates.includes(18) ? 18 : regimeMeta.defaultRates[1] ?? 0
+  );
   const [lines, setLines] = useState([
-    { itemCode: "", description: "", quantity: "1", unitPrice: "0", taxRatePct: "18" },
+    { itemCode: "", hsnSacCode: "", description: "", quantity: "1", unitPrice: "0", taxRatePct: defaultTaxRate },
   ]);
+  const [isInterState, setIsInterState] = useState(false);
+  const [isReverseCharge, setIsReverseCharge] = useState(false);
+  const [isItcBlocked17_5, setIsItcBlocked17_5] = useState(false);
+  const [blockedItcCategory, setBlockedItcCategory] = useState("");
+  const [tdsSection, setTdsSection] = useState("");
+  const [tdsRatePct, setTdsRatePct] = useState("");
+  const [vendorPan, setVendorPan] = useState("");
+  const [msmeCategory, setMsmeCategory] = useState<"MICRO" | "SMALL" | "MEDIUM" | "TRADER">("MICRO");
+  const [hasWrittenAgreement, setHasWrittenAgreement] = useState(false);
   const [overrideVariance, setOverrideVariance] = useState(false);
 
   const [rfqTitle, setRfqTitle] = useState("");
@@ -207,6 +228,60 @@ export default function P2pBillsPage() {
     };
   }, [lines]);
 
+  const selectedVendor = useMemo(
+    () => vendors.find((v) => v.id === vendorId) ?? null,
+    [vendors, vendorId]
+  );
+
+  const vendorBillAdvisoryPayload = useMemo(
+    () => ({
+      vendorId,
+      sellerGstin: selectedVendor?.taxId ?? null,
+      vendorName: selectedVendor?.name ?? null,
+      vendorPan: vendorPan || null,
+      vendorInvoiceRef: vendorInvoiceRef || null,
+      billDate,
+      dueDate,
+      isInterState,
+      isReverseCharge,
+      isItcBlocked17_5,
+      blockedItcCategory: blockedItcCategory || null,
+      tdsSection: tdsSection || "",
+      tdsRatePct: tdsRatePct || null,
+      msmeUdyamNumber: selectedVendor?.msmeUdyamNumber ?? null,
+      msmeCategory,
+      hasWrittenAgreement,
+      lines,
+      subtotal: lineSummary.subtotal,
+      taxTotal: lineSummary.tax,
+      grandTotal: lineSummary.total,
+    }),
+    [
+      vendorId,
+      selectedVendor,
+      vendorPan,
+      vendorInvoiceRef,
+      billDate,
+      dueDate,
+      isInterState,
+      isReverseCharge,
+      isItcBlocked17_5,
+      blockedItcCategory,
+      tdsSection,
+      tdsRatePct,
+      msmeCategory,
+      hasWrittenAgreement,
+      lines,
+      lineSummary,
+    ]
+  );
+
+  const handleApplyBillAdvisorFix = useCallback((patch: Record<string, unknown>) => {
+    if (typeof patch.isItcBlocked17_5 === "boolean") setIsItcBlocked17_5(patch.isItcBlocked17_5);
+    if (typeof patch.blockedItcCategory === "string") setBlockedItcCategory(patch.blockedItcCategory);
+    if (typeof patch.dueDate === "string") setDueDate(patch.dueDate);
+  }, []);
+
   async function createStep(kind: "REQUISITION" | "RFQ" | "PO" | "GRN" | "BILL" | "DEBIT_NOTE") {
     setError(null);
     setSubmitting(true);
@@ -271,12 +346,22 @@ export default function P2pBillsPage() {
         payload = {
           kind: "BILL",
           vendorId,
+          vendorInvoiceRef: vendorInvoiceRef.trim() || undefined,
           purchaseOrderId: selectedPoId || null,
           grnId: selectedGrnId || null,
-          billDate: today,
-          dueDate: today,
+          billDate,
+          dueDate,
           currencyCode: organization.baseCurrencyCode,
           exchangeRate: "1",
+          isInterState,
+          isReverseCharge,
+          isItcBlocked17_5,
+          blockedItcCategory: isItcBlocked17_5 && blockedItcCategory ? blockedItcCategory : undefined,
+          tdsSection: tdsSection || undefined,
+          tdsRatePct: tdsRatePct.trim() || undefined,
+          vendorPan: vendorPan.trim() || undefined,
+          msmeCategory,
+          hasWrittenAgreement,
           overrideVariance,
           expenseAccountId,
           inputTaxAccountId,
@@ -306,7 +391,15 @@ export default function P2pBillsPage() {
         DEBIT_NOTE: "DEBIT_NOTES",
       };
       setTab(tabMap[kind]);
-      setLines([{ itemCode: "", description: "", quantity: "1", unitPrice: "0", taxRatePct: "18" }]);
+      setLines([
+        { itemCode: "", hsnSacCode: "", description: "", quantity: "1", unitPrice: "0", taxRatePct: defaultTaxRate },
+      ]);
+      setVendorInvoiceRef("");
+      setIsReverseCharge(false);
+      setIsItcBlocked17_5(false);
+      setBlockedItcCategory("");
+      setTdsSection("");
+      setTdsRatePct("");
       setDrawerOpen(false);
       await load();
     } finally {
@@ -336,17 +429,24 @@ export default function P2pBillsPage() {
   }
 
   async function handleAwardRfq(rfqId: string, awardVendorId: string) {
-    await fetch("/api/purchases/documents", {
+    setError(null);
+    const res = await fetch("/api/purchases/documents", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ kind: "RFQ_AWARD", rfqId, vendorId: awardVendorId }),
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setError(data.error ?? "Failed to award RFQ.");
+      return;
+    }
     setTab("POS");
     await load();
   }
 
   async function handleAddLandedCost(grnId: string) {
-    await fetch("/api/purchases/documents", {
+    setError(null);
+    const res = await fetch("/api/purchases/documents", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -356,6 +456,11 @@ export default function P2pBillsPage() {
         amount: landedAmt,
       }),
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setError(data.error ?? "Failed to allocate landed cost.");
+      return;
+    }
     await load();
   }
 
@@ -396,6 +501,13 @@ export default function P2pBillsPage() {
           {error}
         </div>
       )}
+
+      <AccountingAdvisorBanner
+        context="VENDOR_BILL"
+        payload={vendorBillAdvisoryPayload}
+        enableServerEnrichment={!drawerOpen}
+        onApplyFix={handleApplyBillAdvisorFix}
+      />
 
       <div className="flex flex-wrap items-center gap-1.5 border-b border-border pb-3">
         {tabs.map((t) => {
@@ -775,7 +887,13 @@ export default function P2pBillsPage() {
             </div>
           )}
 
-          <div className="grid gap-4 sm:grid-cols-2">
+          <AccountingAdvisorBanner
+            context="VENDOR_BILL"
+            payload={vendorBillAdvisoryPayload}
+            onApplyFix={handleApplyBillAdvisorFix}
+          />
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field label="Vendor" htmlFor="p2p-vendor" required>
               <Select
                 id="p2p-vendor"
@@ -785,9 +903,37 @@ export default function P2pBillsPage() {
                 {vendors.map((v) => (
                   <option key={v.id} value={v.id}>
                     {v.code} — {v.name}
+                    {v.msmeUdyamNumber ? " [MSME]" : ""}
                   </option>
                 ))}
               </Select>
+            </Field>
+            <Field label="Vendor Invoice Reference #" htmlFor="p2p-vref">
+              <Input
+                id="p2p-vref"
+                value={vendorInvoiceRef}
+                onChange={(e) => setVendorInvoiceRef(e.target.value)}
+                placeholder="e.g. SUPP/26-27/0412"
+                className="font-mono"
+              />
+            </Field>
+            <Field label="Bill Date" htmlFor="p2p-bill-date">
+              <Input
+                id="p2p-bill-date"
+                type="date"
+                value={billDate}
+                onChange={(e) => setBillDate(e.target.value)}
+                className="font-mono tabular-nums"
+              />
+            </Field>
+            <Field label="Due Date (MSME 43B(h) checked)" htmlFor="p2p-due-date">
+              <Input
+                id="p2p-due-date"
+                type="date"
+                value={dueDate}
+                onChange={(e) => setDueDate(e.target.value)}
+                className="font-mono tabular-nums"
+              />
             </Field>
             <Field label="RFQ Title (for RFQs)" htmlFor="p2p-rfq-title">
               <Input
@@ -837,7 +983,7 @@ export default function P2pBillsPage() {
                 onClick={() =>
                   setLines((p) => [
                     ...p,
-                    { itemCode: "", description: "", quantity: "1", unitPrice: "0", taxRatePct: "18" },
+                    { itemCode: "", hsnSacCode: "", description: "", quantity: "1", unitPrice: "0", taxRatePct: defaultTaxRate },
                   ])
                 }
               >
@@ -847,10 +993,11 @@ export default function P2pBillsPage() {
             </div>
 
             <div className="hidden grid-cols-12 gap-2 border-b border-border pb-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground sm:grid">
-              <div className="col-span-2">SKU</div>
-              <div className="col-span-5">Description</div>
+              <div className="col-span-2">SKU / {regimeMeta.itemCodeLabel}</div>
+              <div className="col-span-4">Description</div>
               <div className="col-span-2 text-right">Qty</div>
               <div className="col-span-2 text-right">Unit Cost</div>
+              <div className="col-span-1 text-right">Tax %</div>
               <div className="col-span-1" />
             </div>
 
@@ -858,22 +1005,22 @@ export default function P2pBillsPage() {
               <div key={idx} className="grid grid-cols-1 items-center gap-2 rounded-md border border-border/60 p-2.5 sm:grid-cols-12 sm:border-0 sm:p-0">
                 <div className="space-y-1 sm:col-span-2 sm:space-y-0">
                   <span className="block text-[11px] font-medium text-muted-foreground sm:hidden">
-                    SKU
+                    {regimeMeta.itemCodeLabel}
                   </span>
                   <Input
-                    aria-label={`Line ${idx + 1} SKU`}
-                    placeholder="Optional"
-                    value={line.itemCode}
+                    aria-label={`Line ${idx + 1} ${regimeMeta.itemCodeLabel}`}
+                    placeholder="HSN/SAC"
+                    value={line.hsnSacCode}
                     onChange={(e) => {
                       const val = e.target.value;
                       setLines((prev) =>
-                        prev.map((row, i) => (i === idx ? { ...row, itemCode: val } : row))
+                        prev.map((row, i) => (i === idx ? { ...row, hsnSacCode: val, itemCode: val } : row))
                       );
                     }}
                     className="font-mono"
                   />
                 </div>
-                <div className="space-y-1 sm:col-span-5 sm:space-y-0">
+                <div className="space-y-1 sm:col-span-4 sm:space-y-0">
                   <span className="block text-[11px] font-medium text-muted-foreground sm:hidden">
                     Description
                   </span>
@@ -923,6 +1070,23 @@ export default function P2pBillsPage() {
                     className="text-right font-mono tabular-nums"
                   />
                 </div>
+                <div className="space-y-1 sm:col-span-1 sm:space-y-0">
+                  <span className="block text-[11px] font-medium text-muted-foreground sm:hidden">
+                    Tax %
+                  </span>
+                  <Input
+                    aria-label={`Line ${idx + 1} Tax %`}
+                    placeholder="18"
+                    value={line.taxRatePct}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setLines((prev) =>
+                        prev.map((row, i) => (i === idx ? { ...row, taxRatePct: val } : row))
+                      );
+                    }}
+                    className="text-right font-mono tabular-nums"
+                  />
+                </div>
                 <div className="flex justify-end sm:col-span-1">
                   <Button
                     type="button"
@@ -947,7 +1111,7 @@ export default function P2pBillsPage() {
                 </span>
               </div>
               <div className="flex justify-between text-muted-foreground">
-                <span>Estimated Tax (18%)</span>
+                <span>Estimated Tax</span>
                 <span className="font-mono tabular-nums">
                   {formatCurrency(lineSummary.tax, organization.baseCurrencyCode)}
                 </span>
@@ -959,6 +1123,136 @@ export default function P2pBillsPage() {
                 </span>
               </div>
             </div>
+          </div>
+
+          {/* Statutory AP Controls: AP TDS, Sec 17(5) Blocked ITC, Inward RCM & MSME 43B(h) */}
+          <div className="space-y-3 rounded-lg border border-border bg-muted/20 p-3.5">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Statutory Tax, TDS &amp; MSME Controls ({regimeMeta.shortLabel})
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4 text-xs text-foreground">
+              {activeTaxRegime === "INDIA_GST" && (
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={isInterState}
+                    onChange={(e) => setIsInterState(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-input accent-primary"
+                  />
+                  <span>Inter-State Purchase (IGST)</span>
+                </label>
+              )}
+              <label className="flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={isReverseCharge}
+                  onChange={(e) => setIsReverseCharge(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-input accent-primary"
+                />
+                <span>Inward RCM (Sec 9(3)/9(4) — GL 2105)</span>
+              </label>
+              {activeTaxRegime === "INDIA_GST" && (
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={isItcBlocked17_5}
+                    onChange={(e) => setIsItcBlocked17_5(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-input accent-primary"
+                  />
+                  <span>Sec 17(5) Blocked ITC (GL 6400)</span>
+                </label>
+              )}
+            </div>
+
+            {activeTaxRegime === "INDIA_GST" && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label="AP TDS Section (Excl. GST -> GL 2157)" htmlFor="p2p-tds-sec">
+                  <Select
+                    id="p2p-tds-sec"
+                    value={tdsSection}
+                    onChange={(e) => setTdsSection(e.target.value)}
+                  >
+                    <option value="">No AP TDS Deduction</option>
+                    <option value="194C_IND">194C — Contractor Ind/HUF (1%)</option>
+                    <option value="194C_OTH">194C — Contractor Company/Firm (2%)</option>
+                    <option value="194J_TECH">194J(a) — Technical Services (2%)</option>
+                    <option value="194J_PROF">194J(b) — Professional Fees (10%)</option>
+                    <option value="194H">194H — Commission / Brokerage (2%)</option>
+                    <option value="194I_PM">194I(a) — Plant/Machinery Rent (2%)</option>
+                    <option value="194I_LAND">194I(b) — Land/Building Rent (10%)</option>
+                    <option value="194Q">194Q — Purchase of Goods &gt; 50L (0.1%)</option>
+                  </Select>
+                </Field>
+
+                <Field label="Vendor PAN (Prevents Sec 206AA 20%)" htmlFor="p2p-vendor-pan">
+                  <Input
+                    id="p2p-vendor-pan"
+                    value={vendorPan}
+                    onChange={(e) => setVendorPan(e.target.value.toUpperCase())}
+                    placeholder="Auto-derived from GSTIN if blank"
+                    className="font-mono uppercase"
+                  />
+                </Field>
+
+                {isItcBlocked17_5 && (
+                  <Field label="Sec 17(5) Blocked Category" htmlFor="p2p-blocked-cat">
+                    <Select
+                      id="p2p-blocked-cat"
+                      value={blockedItcCategory}
+                      onChange={(e) => setBlockedItcCategory(e.target.value)}
+                    >
+                      <option value="">General Sec 17(5)</option>
+                      <option value="MOTOR_VEHICLE">Motor Vehicles (&lt;=13 seats)</option>
+                      <option value="FOOD_BEVERAGE_CATERING">Food, Beverages &amp; Catering</option>
+                      <option value="CLUB_HEALTH_FITNESS">Club / Health / Fitness</option>
+                      <option value="TRAVEL_BENEFITS_EMPLOYEES">Employee Travel Benefits</option>
+                      <option value="PERSONAL_CONSUMPTION">Personal Consumption</option>
+                      <option value="WORKS_CONTRACT_IMMOVABLE">Works Contract (Immovable)</option>
+                      <option value="LOST_STOLEN_WRITTEN_OFF">Lost / Stolen / Written Off Goods</option>
+                      <option value="FREE_SAMPLES_GIFTS">Free Samples / Gifts</option>
+                    </Select>
+                  </Field>
+                )}
+
+                {tdsSection && (
+                  <Field label="TDS Rate % Override (Optional)" htmlFor="p2p-tds-rate">
+                    <Input
+                      id="p2p-tds-rate"
+                      value={tdsRatePct}
+                      onChange={(e) => setTdsRatePct(e.target.value)}
+                      placeholder="Default statutory rate"
+                      className="text-right font-mono tabular-nums"
+                    />
+                  </Field>
+                )}
+
+                <Field label="MSME Category (Sec 43B(h))" htmlFor="p2p-msme-cat">
+                  <Select
+                    id="p2p-msme-cat"
+                    value={msmeCategory}
+                    onChange={(e) =>
+                      setMsmeCategory(e.target.value as "MICRO" | "SMALL" | "MEDIUM" | "TRADER")
+                    }
+                  >
+                    <option value="MICRO">Micro Enterprise (43B(h) 15/45d)</option>
+                    <option value="SMALL">Small Enterprise (43B(h) 15/45d)</option>
+                    <option value="MEDIUM">Medium Enterprise (Exempt 43B(h))</option>
+                    <option value="TRADER">Pure Trader (Exempt 43B(h))</option>
+                  </Select>
+                </Field>
+
+                <label className="mt-5 flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={hasWrittenAgreement}
+                    onChange={(e) => setHasWrittenAgreement(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-input accent-primary"
+                  />
+                  <span>Written Credit Agreement (45-day MSME cap vs 15-day)</span>
+                </label>
+              </div>
+            )}
           </div>
 
           <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">

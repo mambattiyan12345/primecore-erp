@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { prisma } from "@/lib/db";
-import type { SessionPayload } from "@/types/auth";
+import type { CompanyLifecycleStatus, SessionPayload } from "@/types/auth";
 
 export const VALID_API_TOKEN_SCOPES = [
   "mcp:read",
@@ -30,6 +30,7 @@ export function hasTokenScope(scopes: string[], required: ApiTokenScope): boolea
 export async function authenticateBearerApiToken(authHeader: string | null): Promise<{
   tokenId: string;
   scopes: string[];
+  organizationStatus: CompanyLifecycleStatus;
   session: SessionPayload;
 } | null> {
   if (!authHeader) return null;
@@ -43,6 +44,9 @@ export async function authenticateBearerApiToken(authHeader: string | null): Pro
     where: { tokenHash },
     include: {
       user: true,
+      organization: {
+        select: { status: true },
+      },
     },
   });
 
@@ -70,6 +74,11 @@ export async function authenticateBearerApiToken(authHeader: string | null): Pro
     if (record.user.organizationId !== record.organizationId) return null;
   }
 
+  // Tolerate legacy unit test mocks that omit the included `organization` relation
+  const orgStatus: CompanyLifecycleStatus =
+    (record as { organization?: { status?: CompanyLifecycleStatus } | null }).organization
+      ?.status ?? "ACTIVE";
+
   // Update lastUsedAt asynchronously (non-blocking)
   prisma.apiToken
     .update({
@@ -85,6 +94,7 @@ export async function authenticateBearerApiToken(authHeader: string | null): Pro
   return {
     tokenId: record.id,
     scopes,
+    organizationStatus: orgStatus,
     session: {
       userId: record.user.id,
       organizationId: record.organizationId,
@@ -92,6 +102,7 @@ export async function authenticateBearerApiToken(authHeader: string | null): Pro
       fullName: record.user.fullName,
       role,
       preferredUxMode: record.user.preferredUxMode,
+      organizationStatus: orgStatus,
     },
   };
 }

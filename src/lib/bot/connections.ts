@@ -204,6 +204,33 @@ export class DeterministicToolConnection implements ConnectionStrategy {
       };
     }
 
+    // 2b) Dedicated CA / Tax / Legal What-to-Do & What-Not-to-Do Accounting Advisory
+    if (
+      /\b(what\s+to\s+do|what\s+not\s+to\s+do|accounting\s*advis|tax\s*advis|compliance\s*advis|ca\s*advis|advisory\s*check|fy\s*close\s*(check|readiness)|statutory\s*advis)\b/i.test(
+        lower
+      )
+    ) {
+      const inferredContext = /\b(payroll|epf|esi|gratuity|24q|salary|fica|paye)\b/i.test(lower)
+        ? "PAYROLL_RUN"
+        : /\b(company|shut|delete|archive|gstin|tan|lut|lifecycle)\b/i.test(lower)
+          ? "COMPANY_LIFECYCLE"
+          : /\b(vendor\s*bill|17\(5\)|43b\(h\)|msme|rcm|tds|26q)\b/i.test(lower)
+            ? "VENDOR_BILL"
+            : /\b(sales\s*invoice|e-?way|b2cl|retainer|bill\s*of\s*supply)\b/i.test(lower)
+              ? "SALES_INVOICE"
+              : /\b(pos|269st|tender|till)\b/i.test(lower)
+                ? "POS_SALE"
+                : /\b(voucher|40a\(3\)|narration|reversal)\b/i.test(lower)
+                  ? "VOUCHER"
+                  : "FISCAL_YEAR_CLOSE";
+      return {
+        mode: "DETERMINISTIC",
+        toolCalls: [{ toolName: "get_accounting_advisory", args: { context: inferredContext } }],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 110,
+      };
+    }
+
     // 3) CFO Executive Brief / Company Health / Advisory / Guidance / Analytics
     if (
       /\b(cfo|health\s*score|executive\s*brief|analytics\s*report|guide\s*me|guidance|advis|company\s*health|how\s+is\s+(my|our|the)\s+company|business\s*health|financial\s*overview|insights?)\b/i.test(
@@ -218,13 +245,155 @@ export class DeterministicToolConnection implements ConnectionStrategy {
       };
     }
 
-    // 4) Switch or list/create companies
+    // 4) Switch, shut, reopen, archive, split, delete, list, or create companies
     if (/\b(list|show|all|my)\b.*\b(compan|org|workspace)/i.test(lower)) {
       return {
         mode: "DETERMINISTIC",
         toolCalls: [{ toolName: "list_companies", args: {} }],
         estimatedInputTokens: inputTokens,
         estimatedOutputTokens: 60,
+      };
+    }
+    if (/\b(shut|unload|close)\b.*\b(company|org)\b/i.test(lower)) {
+      const target = extractQuotedOrAfter(q, /(?:shut|unload|close)\s+(?:company\s+)?["']?([A-Za-z0-9 &.,'-]{2,60})["']?/i);
+      return {
+        mode: "DETERMINISTIC",
+        toolCalls: [
+          {
+            toolName: "shut_company",
+            args:
+              target && !/^(this|current|active|my|the)$/i.test(target)
+                ? { target_organization_id: target }
+                : {},
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 60,
+      };
+    }
+    if (/\b(re-?open|restore|reactivate)\b.*\b(company|org)\b/i.test(lower)) {
+      const target = extractQuotedOrAfter(q, /(?:re-?open|restore|reactivate)\s+(?:company\s+)?["']?([A-Za-z0-9 &.,'-]{2,60})["']?/i);
+      if (target && !/^(this|a|the)$/i.test(target)) {
+        return {
+          mode: "DETERMINISTIC",
+          toolCalls: [{ toolName: "reopen_company", args: { target_organization_id: target } }],
+          estimatedInputTokens: inputTokens,
+          estimatedOutputTokens: 60,
+        };
+      }
+      return {
+        mode: "DETERMINISTIC",
+        replyText: "Select which shut company to re-open:",
+        toolCalls: [],
+        followUpBlocks: [
+          {
+            type: "follow_up_form",
+            formId: `reopen_company_${Date.now()}`,
+            title: "Re-open Company",
+            description: "Restore a SHUT company back to ACTIVE status.",
+            toolName: "reopen_company",
+            fields: [
+              {
+                name: "target_organization_id",
+                label: "Company to Re-open",
+                type: "select",
+                required: true,
+                options: ctx.companies.map((c) => ({
+                  value: c.organizationId,
+                  label: `${c.name} (${c.status ?? "ACTIVE"})`,
+                })),
+              },
+            ],
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 70,
+      };
+    }
+    if (/\barchive\b.*\b(company|org)\b/i.test(lower)) {
+      const target = extractQuotedOrAfter(q, /archive\s+(?:company\s+)?["']?([A-Za-z0-9 &.,'-]{2,60})["']?/i);
+      return {
+        mode: "DETERMINISTIC",
+        toolCalls: [
+          {
+            toolName: "archive_company",
+            args:
+              target && !/^(this|current|active|my|the)$/i.test(target)
+                ? { target_organization_id: target }
+                : {},
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 60,
+      };
+    }
+    if (/\bsplit\b.*\b(company|financial\s*year|fiscal\s*year|fy)\b/i.test(lower)) {
+      const dateMatch = q.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+      if (dateMatch) {
+        return {
+          mode: "DETERMINISTIC",
+          toolCalls: [{ toolName: "split_company_fy", args: { split_date: dateMatch[1] } }],
+          estimatedInputTokens: inputTokens,
+          estimatedOutputTokens: 70,
+        };
+      }
+      return {
+        mode: "DETERMINISTIC",
+        replyText: "Provide the Financial Year split date to run TallyPrime Alt+Y pre-split verification & opening TB carry-forward:",
+        toolCalls: [],
+        followUpBlocks: [
+          {
+            type: "follow_up_form",
+            formId: `split_company_fy_${Date.now()}`,
+            title: "Split Company Data by Financial Year (Alt+Y)",
+            description: `Verifies balanced Trial Balance & folds closing P&L into Retained Earnings (3100) for ${ctx.organization.name}.`,
+            toolName: "split_company_fy",
+            fields: [
+              { name: "split_date", label: "Split From Date", type: "date", required: true, defaultValue: `${new Date().getUTCFullYear()}-04-01` },
+              { name: "new_company_name", label: "New Company Name (Optional)", type: "text", placeholder: `${ctx.organization.name} (Next FY)` },
+            ],
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 80,
+      };
+    }
+    if (/\bdelete\b.*\b(company|org)\b/i.test(lower)) {
+      return {
+        mode: "DETERMINISTIC",
+        replyText:
+          "Permanent hard-delete is permitted ONLY for empty/sandbox companies (0 posted vouchers) by an OWNER. Companies with posted books should be Shut (Ctrl+F3) or Archived into the Statutory Vault (MCA Sec 128(5) & GST Sec 36).",
+        toolCalls: [],
+        followUpBlocks: [
+          {
+            type: "follow_up_form",
+            formId: `delete_company_${Date.now()}`,
+            title: "Safe Delete Empty/Sandbox Company",
+            description: "Checks posted vouchers & user fallback safety before staging deletion.",
+            toolName: "delete_company",
+            fields: [
+              {
+                name: "target_organization_id",
+                label: "Company to Delete",
+                type: "select",
+                required: true,
+                options: ctx.companies.map((c) => ({
+                  value: c.organizationId,
+                  label: `${c.name} (${c.status ?? "ACTIVE"} • ${c.role})`,
+                })),
+              },
+              {
+                name: "confirm_company_name",
+                label: "Type Exact Company Name to Confirm",
+                type: "text",
+                required: true,
+                placeholder: "Exact company name",
+              },
+            ],
+          },
+        ],
+        estimatedInputTokens: inputTokens,
+        estimatedOutputTokens: 80,
       };
     }
     if (/\bswitch\b.*\b(company|org|to)\b/i.test(lower)) {

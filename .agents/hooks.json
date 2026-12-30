@@ -1,0 +1,24 @@
+{
+  "primecore-advisory-watcher": {
+    "enabled": true,
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ../scripts/hooks/advisory-watcher.mjs post-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ../scripts/hooks/advisory-watcher.mjs pre-invocation",
+        "timeout": 5
+      }
+    ]
+  }
+}

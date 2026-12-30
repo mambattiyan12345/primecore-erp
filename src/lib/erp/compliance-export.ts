@@ -191,6 +191,7 @@ export async function buildGstr2bImsComparison(organizationId: string, periodCod
       msme43BhWarning: msme.warning,
       gstr2bStatus,
       imsSuggestedAction,
+      imsAction: b.imsAction ?? null,
     };
   });
 }

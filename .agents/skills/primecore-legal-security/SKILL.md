@@ -26,6 +26,14 @@ This skill codifies the mandatory security, tenant-isolation, MCA audit-trail, s
 3. **Explicit RBAC & Privilege Hierarchy**:
    - Every API route handler AND every SSR print page (`src/app/print/**`) MUST enforce explicit permission checks (`requireSession("<permission>")` or `hasPermission(session.role, "<permission>")`). In particular, payroll prints (`payslip`, `payroll-register`) require `payroll:operate`; tax-regime and company-profile changes (`activeTaxRegime`, `UPDATE_PROFILE`) require `org:manage`; anomaly resolution/scans require `accounting:write`.
    - Role hierarchy (`src/app/api/users/route.ts`): `ADMIN` MUST NEVER create, promote to, deactivate, or modify an `OWNER` account. Prevent self-deactivation and demoting/deactivating the last active `OWNER`. Always sync `OrganizationMembership.role` atomically inside `$transaction` when updating `User.role`.
+4. **Company Lifecycle Safety (§1.5 — `SHUT`, `ARCHIVED`, Cascade-Safe Delete & Multi-Company Users)**:
+   - **`423 Locked` Enforcement on Non-Active Companies**: `requireSession()` (`src/lib/auth/session.ts`) AND `/api/mcp` (`src/app/api/mcp/route.ts`) MUST enforce `Organization.status` globally — throwing `423 Locked` on all write permissions (`*:write`, `*:post`, `*:operate`, `locks:manage`, `users:manage`, `approvals:*`, `budgets:manage`, `assets:manage`, `forex:revalue`, `mcp:stage_write`, `mcp:commit`) whenever `status !== "ACTIVE"`, while permitting read-only access on `ARCHIVED` statutory vaults and explicit `org:manage` lifecycle actions (`REOPEN`, `RESTORE`, `SWITCH`, `DELETE`).
+   - **Cascade-Safe Company Deletion**: Because `User.organization` uses `onDelete: Cascade` in Prisma, `safeDeleteCompany()` MUST:
+     1. Require `OWNER`-only membership and exact typed company-name confirmation.
+     2. Block permanent hard-delete whenever `postedVouchers > 0` (Companies Act 2013 Sec 128(5) 8-year & GST Act Sec 36 6-year statutory retention — direct owners to **Shut (`Ctrl+F3`)** or **Archive**).
+     3. Atomically reassign EVERY `User` whose `User.organizationId === targetOrganizationId` to another `ACTIVE` `OrganizationMembership` inside the same `$transaction` (blocking deletion if ANY affected user has no fallback active company so ZERO users are ever cascade-deleted).
+     4. Record a permanent tombstone `EditLog` in the actor's fallback organization.
+   - **Multi-Company Source of Truth**: User listings, membership lookups, and last-`OWNER` checks (`/api/users`) MUST query `OrganizationMembership` (NOT `User.organizationId`), because a user's `User.organizationId` moves whenever they switch companies.
 
 ---
 
@@ -65,8 +73,8 @@ This skill codifies the mandatory security, tenant-isolation, MCA audit-trail, s
 2. **Upload & URL XSS Defense (`src/app/api/documents/route.ts`, `src/app/api/organization/companies/route.ts`)**:
    - Enforce an explicit safe MIME allowlist (`application/pdf`, `image/png`, `image/jpeg`, `image/webp`, `text/csv`, `text/plain`, `application/json`, `application/xml`, Office docs). Strictly reject `text/html`, `image/svg+xml`, JavaScript MIME types, `javascript:`/`vbscript:` URLs, and `.svg` logos.
    - Require `https://`-only for `externalUrl` and `logoUrl` (blocking localhost/private/metadata hosts) and validate `dataUrl` base64 MIME matches declared `mimeType`.
-3. **Spreadsheet Formula Injection & Export Headers (`src/lib/bot/exporter.ts`, `src/app/api/bot/export/route.ts`)**:
-   - Neutralize leading `=`, `+`, `@`, `\t`, `\r`, and non-numeric leading `-` (prefixing `'`) across CSV headers, CSV cells, AND XLSX inline string cells/banners/headers.
+3. **Spreadsheet Formula Injection & Export Headers (`src/lib/bot/exporter.ts`, `src/app/api/bot/export/route.ts`, client-side CSV exports)**:
+   - Neutralize leading `=`, `+`, `@`, `\t`, `\r`, and non-numeric leading `-` (prefixing `'`) across **BOTH** server-side exports (CSV headers, CSV cells, XLSX inline strings/banners/headers in `exporter.ts`) **AND** client-side browser CSV downloads (e.g., `reports/suite`, `payroll/runs` Bank/ESIC/24Q files).
    - Set `X-Content-Type-Options: nosniff` on all file downloads, and attach strict sandbox `Content-Security-Policy` (`default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; frame-ancestors 'none'`) + `X-Frame-Options: DENY` + `Referrer-Policy: no-referrer` on inline HTML exports.
    - Disable XML external entity expansion (`processEntities: false`) in XML importers.
 4. **Security Headers (`next.config.ts`, `src/middleware.ts`)**:

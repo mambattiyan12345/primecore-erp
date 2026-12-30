@@ -10,7 +10,7 @@ import { createProductionOrder } from "@/lib/erp/production-service";
 
 export async function GET() {
   try {
-    const session = await requireSession("manufacturing:operate");
+    const session = await requireSession("manufacturing:operate", { readOnly: true });
     const runs = await prisma.mrpRun.findMany({
       where: { organizationId: session.organizationId },
       include: {

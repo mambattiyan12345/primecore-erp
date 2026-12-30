@@ -21,7 +21,7 @@ const createItemSchema = z.object({
 
 export async function GET() {
   try {
-    const session = await requireSession("wms:operate");
+    const session = await requireSession("wms:operate", { readOnly: true });
     const [items, uoms, categories, conversions, priceLists, entries] = await Promise.all([
       prisma.item.findMany({
         where: { organizationId: session.organizationId },

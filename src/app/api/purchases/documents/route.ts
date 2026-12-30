@@ -1,9 +1,11 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { requireSession } from "@/lib/auth/session";
+import { handleApiError, TenantOwnershipError } from "@/lib/api/error-handler";
 import { d, toDbDecimal } from "@/lib/decimal";
 import { generateDocumentNumber } from "@/lib/erp/numbering";
+import { recordEditLog } from "@/lib/governance/edit-log";
 import {
   createAndPostVendorBill,
   createDebitNote,
@@ -12,6 +14,35 @@ import {
   createPurchaseRequisition,
   recordVendorPayment,
 } from "@/lib/erp/p2p-service";
+
+const tdsSectionEnum = z
+  .enum([
+    "194C_IND",
+    "194C_OTH",
+    "194J_TECH",
+    "194J_PROF",
+    "194H",
+    "194I_PM",
+    "194I_LAND",
+    "194Q",
+  ])
+  .optional();
+
+const blockedItcCategoryEnum = z
+  .enum([
+    "MOTOR_VEHICLE",
+    "FOOD_BEVERAGE_CATERING",
+    "CLUB_HEALTH_FITNESS",
+    "TRAVEL_BENEFITS_EMPLOYEES",
+    "WORKS_CONTRACT_IMMOVABLE",
+    "PERSONAL_CONSUMPTION",
+    "LOST_STOLEN_WRITTEN_OFF",
+    "FREE_SAMPLES_GIFTS",
+  ])
+  .nullable()
+  .optional();
+
+const msmeCategoryEnum = z.enum(["MICRO", "SMALL", "MEDIUM", "TRADER"]).optional();
 
 const lineSchema = z.object({
   itemCode: z.string().nullable().optional(),
@@ -24,7 +55,7 @@ const lineSchema = z.object({
 
 export async function GET() {
   try {
-    const session = await requireSession("purchases:read");
+    const session = await requireSession("purchases:read", { readOnly: true });
     const [
       requisitions,
       rfqs,
@@ -101,10 +132,7 @@ export async function GET() {
       landedCosts,
     });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to fetch P2P documents" }, { status: 500 });
+    return handleApiError(error, "Failed to fetch P2P documents", 500);
   }
 }
 
@@ -156,30 +184,51 @@ export async function POST(req: Request) {
         lines: z.array(lineSchema).min(1),
       });
       const input = schema.parse(body);
-      const rfqNumber = await prisma.$transaction((tx) =>
-        generateDocumentNumber(session.organizationId, "RFQ", "RFQ", tx)
-      );
-      const rfq = await prisma.requestForQuote.create({
-        data: {
-          organizationId: session.organizationId,
-          rfqNumber,
-          title: input.title,
-          requiredByDate: new Date(input.requiredByDate),
-          invites: {
-            create: input.vendorIds.map((vendorId) => ({ vendorId })),
+      const uniqueVendorIds = Array.from(new Set(input.vendorIds));
+      const ownedVendorsCount = await prisma.party.count({
+        where: { organizationId: session.organizationId, id: { in: uniqueVendorIds } },
+      });
+      if (ownedVendorsCount !== uniqueVendorIds.length) {
+        throw new TenantOwnershipError("One or more vendor IDs do not belong to the active organization.");
+      }
+
+      const rfq = await prisma.$transaction(async (tx) => {
+        const rfqNumber = await generateDocumentNumber(session.organizationId, "RFQ", "RFQ", tx);
+        const created = await tx.requestForQuote.create({
+          data: {
+            organizationId: session.organizationId,
+            rfqNumber,
+            title: input.title,
+            requiredByDate: new Date(input.requiredByDate),
+            invites: {
+              create: uniqueVendorIds.map((vendorId) => ({ vendorId })),
+            },
+            quoteLines: {
+              create: input.lines.map((l) => ({
+                vendorId: uniqueVendorIds[0],
+                itemCode: l.itemCode ?? null,
+                description: l.description,
+                quantity: toDbDecimal(l.quantity),
+                unitPrice: toDbDecimal(l.unitPrice),
+                taxRatePct: toDbDecimal(l.taxRatePct, 4),
+              })),
+            },
           },
-          quoteLines: {
-            create: input.lines.map((l) => ({
-              vendorId: input.vendorIds[0],
-              itemCode: l.itemCode ?? null,
-              description: l.description,
-              quantity: toDbDecimal(l.quantity),
-              unitPrice: toDbDecimal(l.unitPrice),
-              taxRatePct: toDbDecimal(l.taxRatePct, 4),
-            })),
+          include: { invites: true, quoteLines: true },
+        });
+        await recordEditLog(
+          {
+            organizationId: session.organizationId,
+            entityType: "RequestForQuote",
+            entityId: created.id,
+            action: "CREATE",
+            nextJson: { rfqNumber: created.rfqNumber, title: created.title, vendorCount: uniqueVendorIds.length },
+            reason: `Created RFQ ${created.rfqNumber}`,
+            actorId: session.userId,
           },
-        },
-        include: { invites: true, quoteLines: true },
+          tx
+        );
+        return created;
       });
       return NextResponse.json({ rfq }, { status: 201 });
     }
@@ -193,25 +242,69 @@ export async function POST(req: Request) {
         leadTimeDays: z.coerce.number().int().positive().default(7),
       });
       const input = schema.parse(body);
-      await prisma.rfqVendorInvite.updateMany({
-        where: { rfqId: input.rfqId, vendorId: input.vendorId },
-        data: {
-          quotedTotal: toDbDecimal(input.quotedTotal),
-          score: toDbDecimal(input.score, 2),
-          leadTimeDays: input.leadTimeDays,
-          status: "QUOTED",
-        },
+      const [rfq, vendor] = await Promise.all([
+        prisma.requestForQuote.findFirst({
+          where: { id: input.rfqId, organizationId: session.organizationId },
+          select: { id: true, rfqNumber: true },
+        }),
+        prisma.party.findFirst({
+          where: { id: input.vendorId, organizationId: session.organizationId },
+          select: { id: true, name: true },
+        }),
+      ]);
+      if (!rfq) {
+        throw new TenantOwnershipError("RFQ does not exist in the active organization.");
+      }
+      if (!vendor) {
+        throw new TenantOwnershipError("Vendor does not exist in the active organization.");
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        const updated = await tx.rfqVendorInvite.updateMany({
+          where: { rfqId: rfq.id, vendorId: vendor.id },
+          data: {
+            quotedTotal: toDbDecimal(input.quotedTotal),
+            score: toDbDecimal(input.score, 2),
+            leadTimeDays: input.leadTimeDays,
+            status: "QUOTED",
+          },
+        });
+        if (updated.count === 0) {
+          throw new Error("Vendor is not invited to this RFQ.");
+        }
+        await recordEditLog(
+          {
+            organizationId: session.organizationId,
+            entityType: "RequestForQuote",
+            entityId: rfq.id,
+            action: "UPDATE",
+            nextJson: { vendorId: vendor.id, quotedTotal: input.quotedTotal, score: input.score },
+            reason: `Recorded RFQ bid for ${rfq.rfqNumber} from ${vendor.name}`,
+            actorId: session.userId,
+          },
+          tx
+        );
+        return updated;
       });
-      return NextResponse.json({ updated: true });
+      return NextResponse.json({ updated: result.count > 0 });
     }
 
     if (kind === "RFQ_AWARD") {
       const schema = z.object({ rfqId: z.string().min(1), vendorId: z.string().min(1) });
       const input = schema.parse(body);
-      const rfq = await prisma.requestForQuote.findFirstOrThrow({
+      const rfq = await prisma.requestForQuote.findFirst({
         where: { id: input.rfqId, organizationId: session.organizationId },
-        include: { quoteLines: true },
+        include: { invites: true, quoteLines: true },
       });
+      if (!rfq) {
+        throw new TenantOwnershipError("RFQ does not exist in the active organization.");
+      }
+      if (rfq.status === "AWARDED") {
+        return NextResponse.json({ error: `RFQ ${rfq.rfqNumber} has already been awarded.` }, { status: 409 });
+      }
+      if (!rfq.invites.some((inv) => inv.vendorId === input.vendorId)) {
+        return NextResponse.json({ error: "Selected vendor was not invited to this RFQ." }, { status: 400 });
+      }
       const po = await createPurchaseOrder({
         organizationId: session.organizationId,
         vendorId: input.vendorId,
@@ -242,14 +335,37 @@ export async function POST(req: Request) {
         allocationMode: z.enum(["VALUE", "QUANTITY"]).default("VALUE"),
       });
       const input = schema.parse(body);
-      const landed = await prisma.landedCostAllocation.create({
-        data: {
-          organizationId: session.organizationId,
-          grnId: input.grnId,
-          costLabel: input.costLabel,
-          amount: toDbDecimal(input.amount),
-          allocationMode: input.allocationMode,
-        },
+      const grn = await prisma.goodsReceiptNote.findFirst({
+        where: { id: input.grnId, organizationId: session.organizationId },
+        select: { id: true, grnNumber: true },
+      });
+      if (!grn) {
+        throw new TenantOwnershipError("Goods Receipt Note does not exist in the active organization.");
+      }
+
+      const landed = await prisma.$transaction(async (tx) => {
+        const created = await tx.landedCostAllocation.create({
+          data: {
+            organizationId: session.organizationId,
+            grnId: grn.id,
+            costLabel: input.costLabel,
+            amount: toDbDecimal(input.amount),
+            allocationMode: input.allocationMode,
+          },
+        });
+        await recordEditLog(
+          {
+            organizationId: session.organizationId,
+            entityType: "LandedCostAllocation",
+            entityId: created.id,
+            action: "CREATE",
+            nextJson: created,
+            reason: `Allocated landed cost "${input.costLabel}" (${input.amount}) on ${grn.grnNumber}`,
+            actorId: session.userId,
+          },
+          tx
+        );
+        return created;
       });
       return NextResponse.json({ landedCost: landed }, { status: 201 });
     }
@@ -309,6 +425,15 @@ export async function POST(req: Request) {
         currencyCode: z.string().default("INR"),
         exchangeRate: z.string().default("1"),
         isInterState: z.boolean().optional(),
+        isReverseCharge: z.boolean().optional(),
+        isItcBlocked17_5: z.boolean().optional(),
+        blockedItcCategory: blockedItcCategoryEnum,
+        tdsSection: tdsSectionEnum,
+        tdsRatePct: z.string().optional(),
+        vendorPan: z.string().optional(),
+        msmeCategory: msmeCategoryEnum,
+        hasWrittenAgreement: z.boolean().optional(),
+        writtenAgreementDays: z.coerce.number().int().min(1).max(180).nullable().optional(),
         overrideVariance: z.boolean().optional(),
         costCentreId: z.string().nullable().optional(),
         expenseAccountId: z.string().min(1),
@@ -371,15 +496,6 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ error: "Unsupported P2P document kind" }, { status: 400 });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.errors[0]?.message }, { status: 400 });
-    }
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "P2P operation failed" },
-      { status: 400 }
-    );
+    return handleApiError(error, "P2P operation failed", 400);
   }
 }

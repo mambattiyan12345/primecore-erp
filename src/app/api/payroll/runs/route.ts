@@ -12,7 +12,7 @@ import {
 
 export async function GET() {
   try {
-    const session = await requireSession("payroll:operate");
+    const session = await requireSession("payroll:operate", { readOnly: true });
     const [runs, salaryComponents, people] = await Promise.all([
       prisma.payrollRun.findMany({
         where: { organizationId: session.organizationId },

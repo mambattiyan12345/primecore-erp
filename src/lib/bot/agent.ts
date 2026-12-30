@@ -1,6 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
 import { hasPermission } from "@/lib/auth/rbac";
+import { AuthError } from "@/lib/auth/session";
 import { recordEditLog } from "@/lib/governance/edit-log";
 import {
   evaluateCompanyMatch,
@@ -29,6 +30,13 @@ export const DEFAULT_SERVERLESS_BUDGET: BudgetConfig = {
 };
 
 const PENDING_ACTION_TTL_MS = 30 * 60 * 1000; // 30 minutes
+
+const LIFECYCLE_NON_ACTIVE_ALLOWED_TOOLS = new Set([
+  "reopen_company",
+  "switch_company",
+  "create_company",
+  "delete_company",
+]);
 
 export interface AgentTurnResult {
   sessionId: string;
@@ -385,10 +393,11 @@ export class ErpAgent {
 
       // WRITE TOOL -> ASK_USER -> mandatory multi-company guard + dry-run preview + BotPendingAction staging
       if (decision.decision === "ASK_USER" && toolDef.kind === "WRITE" && toolDef.dryRun) {
-        // Pause for company confirmation if cross-company mismatch/ambiguity detected and not a switch_company tool
+        // Pause for company confirmation if cross-company mismatch/ambiguity detected and not a company-lifecycle switch/create tool
         if (
           call.toolName !== "switch_company" &&
           call.toolName !== "create_company" &&
+          call.toolName !== "reopen_company" &&
           companyMatch.requiresConfirmation &&
           !confirmedCompanyId
         ) {
@@ -409,6 +418,15 @@ export class ErpAgent {
         try {
           // Bind execution context to the explicitly confirmed target company (never silently fall back to active org!)
           const targetCompany = confirmedTargetCompany ?? ctx.organization;
+          if (
+            targetCompany.status &&
+            targetCompany.status !== "ACTIVE" &&
+            !LIFECYCLE_NON_ACTIVE_ALLOWED_TOOLS.has(toolDef.name)
+          ) {
+            throw new Error(
+              `Company "${targetCompany.name}" is currently ${targetCompany.status}. Write actions are locked (423). Re-open or restore the company first.`
+            );
+          }
           const writeCtx: BotExecutionContext =
             targetCompany.organizationId === ctx.organization.organizationId
               ? ctx
@@ -681,6 +699,25 @@ export async function decidePendingAction(params: {
     throw new Error(errMsg);
   }
 
+  // Enforce Organization.status (423 Locked) at commit time so actions staged BEFORE
+  // Shut (Ctrl+F3) or Archive cannot commit into a locked company.
+  const liveTargetStatus = targetCompany.status ?? "ACTIVE";
+  if (
+    liveTargetStatus !== "ACTIVE" &&
+    !LIFECYCLE_NON_ACTIVE_ALLOWED_TOOLS.has(pending.toolName)
+  ) {
+    await prisma.botPendingAction
+      .update({
+        where: { id: pending.id },
+        data: { decidedAt: null },
+      })
+      .catch(() => null);
+    throw new AuthError(
+      `Company "${targetCompany.name}" is currently ${liveTargetStatus}. Committing writes is locked (423). Re-open or restore the company first.`,
+      423
+    );
+  }
+
   const ctx: BotExecutionContext = {
     session: {
       ...params.session,
@@ -696,6 +733,24 @@ export async function decidePendingAction(params: {
   try {
     const result = await toolDef.commit((pending.argsJson ?? {}) as Record<string, unknown>, ctx);
 
+    const deletedOrganizationId =
+      result.data && typeof result.data.deletedOrganizationId === "string"
+        ? result.data.deletedOrganizationId
+        : null;
+
+    // Self-delete guard: when `delete_company` deletes the org that owned this BotPendingAction,
+    // Postgres cascade-deletes BotPendingAction/BotSession/BotMessage cleanly and safeDeleteCompany
+    // already wrote the permanent tombstone EditLog into the actor's fallback org.
+    if (deletedOrganizationId && deletedOrganizationId === pending.organizationId) {
+      return {
+        status: "APPROVED" as const,
+        pendingAction: null,
+        summary: result.summary,
+        data: result.data,
+        resultHref: result.resultHref,
+      };
+    }
+
     const updated = await prisma.botPendingAction.update({
       where: { id: pending.id },
       data: {
@@ -705,8 +760,13 @@ export async function decidePendingAction(params: {
       },
     });
 
+    const editLogOrgId =
+      deletedOrganizationId && deletedOrganizationId === targetCompany.organizationId
+        ? pending.organizationId
+        : targetCompany.organizationId;
+
     await recordEditLog({
-      organizationId: targetCompany.organizationId,
+      organizationId: editLogOrgId,
       entityType: "BotPendingAction",
       entityId: pending.id,
       action: "APPROVE",
@@ -735,14 +795,16 @@ export async function decidePendingAction(params: {
     };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : "Commit failed";
-    await prisma.botPendingAction.update({
-      where: { id: pending.id },
-      data: {
-        status: "FAILED",
-        errorMessage: errMsg,
-        decidedAt: new Date(),
-      },
-    });
+    await prisma.botPendingAction
+      .update({
+        where: { id: pending.id },
+        data: {
+          status: "FAILED",
+          errorMessage: errMsg,
+          decidedAt: new Date(),
+        },
+      })
+      .catch(() => null);
     throw new Error(errMsg);
   }
 }

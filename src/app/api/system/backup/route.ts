@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { requireSession } from "@/lib/auth/session";
+import { assertActiveOrganizationForMutation, requireSession } from "@/lib/auth/session";
 import { handleApiError } from "@/lib/api/error-handler";
 import {
   exportOrganizationBackup,
@@ -28,6 +28,9 @@ export async function POST(req: Request) {
     const body = await req.json();
 
     if (body.kind === "RESTORE_VERIFY" || body.kind === "RESTORE_APPLY") {
+      if (body.kind === "RESTORE_APPLY") {
+        assertActiveOrganizationForMutation(session.organizationStatus, "Backup restore writes");
+      }
       const schema = z.object({
         backupJsonString: z.string().min(10),
         expectedChecksum: z.string().optional(),

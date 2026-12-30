@@ -5,7 +5,7 @@ import { AuthError, requireSession } from "@/lib/auth/session";
 
 export async function GET() {
   try {
-    const session = await requireSession("wms:operate");
+    const session = await requireSession("wms:operate", { readOnly: true });
     const godowns = await prisma.godown.findMany({
       where: { organizationId: session.organizationId },
       include: {

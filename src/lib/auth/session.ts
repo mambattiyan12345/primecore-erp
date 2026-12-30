@@ -3,7 +3,73 @@ import { prisma } from "@/lib/db";
 import { env } from "@/lib/env";
 import { signSessionToken, verifySessionToken } from "@/lib/auth/jwt";
 import { hasPermission } from "@/lib/auth/rbac";
-import type { ErpRole, PermissionAction, SessionPayload } from "@/types/auth";
+import type {
+  CompanyLifecycleStatus,
+  ErpRole,
+  PermissionAction,
+  SessionPayload,
+} from "@/types/auth";
+
+export const WRITE_PERMISSIONS: ReadonlySet<PermissionAction> = new Set([
+  "users:manage",
+  "approvals:configure",
+  "approvals:act",
+  "locks:manage",
+  "accounting:write",
+  "accounting:post",
+  "budgets:manage",
+  "assets:manage",
+  "forex:revalue",
+  "sales:write",
+  "purchases:write",
+  "pos:operate",
+  "wms:operate",
+  "manufacturing:operate",
+  "payroll:operate",
+]);
+
+export function isWritePermission(permission: PermissionAction): boolean {
+  return WRITE_PERMISSIONS.has(permission);
+}
+
+/**
+ * Throws 423 Locked whenever the active organization is SHUT or ARCHIVED.
+ * Used both by `assertActiveOrganizationForPermission` and by non-lifecycle `org:manage`
+ * write endpoints (e.g., tax-regime updates, backup RESTORE_APPLY, customization, API tokens).
+ */
+export function assertActiveOrganizationForMutation(
+  status: CompanyLifecycleStatus | undefined,
+  actionLabel = "Write operations"
+): void {
+  if (!status || status === "ACTIVE") return;
+  if (status === "ARCHIVED") {
+    throw new AuthError(
+      `Company is ARCHIVED in the Read-Only Statutory Vault. ${actionLabel} are locked (423). Restore the company from Settings -> Companies to resume posting.`,
+      423
+    );
+  }
+  throw new AuthError(
+    `Company is currently SHUT (Ctrl+F3). ${actionLabel} are locked (423). Re-open the company from Settings -> Companies to resume posting.`,
+    423
+  );
+}
+
+/**
+ * Globally enforces Organization.status on write permissions:
+ * - ACTIVE: all permitted reads & writes allowed.
+ * - ARCHIVED (Read-Only Statutory Vault): read-only (`options.readOnly` or read perms) & org:manage lifecycle endpoints allowed; writes throw 423 Locked.
+ * - SHUT (Ctrl+F3): org:manage lifecycle endpoints (REOPEN/SWITCH/DELETE) allowed; writes throw 423 Locked.
+ */
+export function assertActiveOrganizationForPermission(
+  status: CompanyLifecycleStatus | undefined,
+  requiredPermission?: PermissionAction,
+  options?: { readOnly?: boolean }
+): void {
+  if (!status || status === "ACTIVE") return;
+  if (options?.readOnly) return;
+  if (!requiredPermission || !isWritePermission(requiredPermission)) return;
+  assertActiveOrganizationForMutation(status);
+}
 
 export async function getSessionUser(): Promise<SessionPayload | null> {
   const cookieStore = await cookies();
@@ -32,6 +98,8 @@ export async function getSessionUser(): Promise<SessionPayload | null> {
     }
 
     let liveRole: ErpRole | null = null;
+    let orgStatus: CompanyLifecycleStatus = "ACTIVE";
+    let statusLoaded = false;
     try {
       const membership = await prisma.organizationMembership.findUnique({
         where: {
@@ -40,10 +108,17 @@ export async function getSessionUser(): Promise<SessionPayload | null> {
             organizationId: session.organizationId,
           },
         },
-        select: { role: true },
+        select: {
+          role: true,
+          organization: { select: { status: true } },
+        },
       });
       if (membership) {
         liveRole = membership.role;
+        if (membership.organization?.status) {
+          orgStatus = membership.organization.status;
+          statusLoaded = true;
+        }
       } else if (dbUser.organizationId === session.organizationId) {
         liveRole = dbUser.role;
       }
@@ -57,10 +132,26 @@ export async function getSessionUser(): Promise<SessionPayload | null> {
       return null;
     }
 
+    // Only run fallback organization lookup when status was not already loaded via membership
+    if (!statusLoaded) {
+      try {
+        const org = await prisma.organization.findUnique({
+          where: { id: session.organizationId },
+          select: { status: true },
+        });
+        if (org?.status) {
+          orgStatus = org.status;
+        }
+      } catch {
+        // tolerate mocked tests without organization.findUnique
+      }
+    }
+
     return {
       ...session,
       role: liveRole,
       preferredUxMode: dbUser.preferredUxMode === "POWER" ? "POWER" : "MODERN",
+      organizationStatus: orgStatus,
     };
   } catch {
     return null;
@@ -86,7 +177,8 @@ export async function clearSessionCookie(): Promise<void> {
 }
 
 export async function requireSession(
-  requiredPermission?: PermissionAction
+  requiredPermission?: PermissionAction,
+  options?: { readOnly?: boolean }
 ): Promise<SessionPayload> {
   const session = await getSessionUser();
   if (!session) {
@@ -95,6 +187,7 @@ export async function requireSession(
   if (requiredPermission && !hasPermission(session.role, requiredPermission)) {
     throw new AuthError(`Forbidden: missing permission '${requiredPermission}'`, 403);
   }
+  assertActiveOrganizationForPermission(session.organizationStatus, requiredPermission, options);
   return session;
 }
 

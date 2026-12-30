@@ -19,8 +19,10 @@ import { Button } from "@/components/ui/button";
 import { SlideOver } from "@/components/ui/slide-over";
 import { KpiSkeletonGrid, Skeleton } from "@/components/ui/skeleton";
 import { PageHeader } from "@/components/shared/PageHeader";
+import { AccountingAdvisorBanner } from "@/components/shared/AccountingAdvisorBanner";
 import { useErp } from "@/components/layout/ErpContext";
 import { TAX_REGIMES } from "@/lib/tax/regimes";
+import { buildSafeCsv } from "@/lib/ui/csv-safety";
 import {
   formatCurrency,
   humanizeEnum,
@@ -134,8 +136,15 @@ export default function PayrollRunsPage() {
     setSubmitting(true);
     try {
       const salExp = accounts.find((a) => a.code === "6000")?.id ?? accounts[0]?.id;
-      const statPay = accounts.find((a) => a.code === "2100")?.id ?? accounts[0]?.id;
-      const bankAcc = accounts.find((a) => a.code === "1010")?.id ?? accounts[0]?.id;
+      // Route statutory payroll payables to 2150 (never 2100 Output GST) and net salaries to 2300 (never 1010 Bank on accrual)
+      const statPay =
+        accounts.find((a) => a.code === "2150")?.id ??
+        accounts.find((a) => a.code === "2100")?.id ??
+        accounts[0]?.id;
+      const salaryPayableAcc =
+        accounts.find((a) => a.code === "2300")?.id ??
+        accounts.find((a) => a.code === "1010")?.id ??
+        accounts[0]?.id;
 
       const res = await fetch("/api/payroll/runs", {
         method: "POST",
@@ -145,7 +154,7 @@ export default function PayrollRunsPage() {
           payDate: new Date().toISOString().slice(0, 10),
           salaryExpenseAccountId: salExp,
           statutoryPayableAccountId: statPay,
-          salaryPayableOrBankAccountId: bankAcc,
+          salaryPayableOrBankAccountId: salaryPayableAcc,
           runType,
           ...(targetPersonId ? { personId: targetPersonId } : {}),
           ...(bonusAmount ? { bonusAmount } : {}),
@@ -272,14 +281,18 @@ export default function PayrollRunsPage() {
   }
 
   function handleDownloadBankCsv(run: PayrollRunRow) {
-    const rows = [
-      "EmployeeCode,FullName,WorkerType,BankAccount,IFSC,NetPayable",
-      ...run.payslips.map(
-        (ps) =>
-          `${ps.person.employeeCode},"${ps.person.fullName}",${ps.person.workerType},${ps.person.bankAccountNumber ?? ""},${ps.person.ifscCode ?? ""},${ps.netPayable}`
-      ),
-    ];
-    downloadFile(`bank_salary_advice_${run.runNumber}.csv`, rows.join("\n"));
+    const csv = buildSafeCsv(
+      ["EmployeeCode", "FullName", "WorkerType", "BankAccount", "IFSC", "NetPayable"],
+      run.payslips.map((ps) => [
+        ps.person.employeeCode,
+        ps.person.fullName,
+        ps.person.workerType,
+        ps.person.bankAccountNumber ?? "",
+        ps.person.ifscCode ?? "",
+        ps.netPayable,
+      ])
+    );
+    downloadFile(`bank_salary_advice_${run.runNumber}.csv`, csv);
   }
 
   function handleDownloadEpfEcr(run: PayrollRunRow) {
@@ -303,25 +316,33 @@ export default function PayrollRunsPage() {
   }
 
   function handleDownloadEsicCsv(run: PayrollRunRow) {
-    const rows = [
-      "EmployeeCode,ESINumber,FullName,GrossWages,EmployeeESI,EmployerESI",
-      ...run.payslips.map(
-        (ps) =>
-          `${ps.person.employeeCode},${ps.person.esiNumber ?? ""},"${ps.person.fullName}",${ps.grossEarnings},${ps.employeeEsi},${ps.employerEsi}`
-      ),
-    ];
-    downloadFile(`esic_challan_${run.runNumber}.csv`, rows.join("\n"));
+    const csv = buildSafeCsv(
+      ["EmployeeCode", "ESINumber", "FullName", "GrossWages", "EmployeeESI", "EmployerESI"],
+      run.payslips.map((ps) => [
+        ps.person.employeeCode,
+        ps.person.esiNumber ?? "",
+        ps.person.fullName,
+        ps.grossEarnings,
+        ps.employeeEsi,
+        ps.employerEsi,
+      ])
+    );
+    downloadFile(`esic_challan_${run.runNumber}.csv`, csv);
   }
 
   function handleDownload24QCsv(run: PayrollRunRow) {
-    const rows = [
-      "EmployeeCode,PAN,FullName,Section,GrossPaid,TaxDeducted",
-      ...run.payslips.map(
-        (ps) =>
-          `${ps.person.employeeCode},${ps.person.pan ?? "PANNOTAVBL"},"${ps.person.fullName}",${ps.person.workerType === "CONTRACTOR" ? "194C/J" : "192"},${ps.grossEarnings},${ps.tdsWithheld}`
-      ),
-    ];
-    downloadFile(`form24q_tds_${run.runNumber}.csv`, rows.join("\n"));
+    const csv = buildSafeCsv(
+      ["EmployeeCode", "PAN", "FullName", "Section", "GrossPaid", "TaxDeducted"],
+      run.payslips.map((ps) => [
+        ps.person.employeeCode,
+        ps.person.pan ?? "PANNOTAVBL",
+        ps.person.fullName,
+        ps.person.workerType === "CONTRACTOR" ? "194C/J" : "192",
+        ps.grossEarnings,
+        ps.tdsWithheld,
+      ])
+    );
+    downloadFile(`form24q_tds_${run.runNumber}.csv`, csv);
   }
 
   const totalNetPaid = useMemo(
@@ -403,6 +424,29 @@ export default function PayrollRunsPage() {
           {error}
         </div>
       )}
+
+      <AccountingAdvisorBanner
+        context="PAYROLL_RUN"
+        payload={{
+          periodMonth,
+          runType,
+          personId: targetPersonId || undefined,
+          statutoryPayableCode:
+            accounts.length > 0
+              ? accounts.find((a) => a.code === "2150")?.code ??
+                accounts.find((a) => a.code === "2100")?.code ??
+                accounts[0]?.code ??
+                "2150"
+              : "2150",
+          salaryPayableCode:
+            accounts.length > 0
+              ? accounts.find((a) => a.code === "2300")?.code ??
+                accounts.find((a) => a.code === "1010")?.code ??
+                accounts[0]?.code ??
+                "2300"
+              : "2300",
+        }}
+      />
 
       {loading ? (
         <KpiSkeletonGrid count={4} />

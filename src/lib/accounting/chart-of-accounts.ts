@@ -46,6 +46,7 @@ export const TALLY_28_GROUPS: DefaultAccountGroupSpec[] = [
     accounts: [
       { code: "2200", name: "Unearned / Deferred Subscription Revenue", openingSide: "CR" },
       { code: "2210", name: "Goods Received Not Invoiced (GRNI Clearing)", openingSide: "CR" },
+      { code: "2220", name: "Customer Advances / Retainer Liability", openingSide: "CR" },
       { code: "2300", name: "Net Salaries & Contractor Payable", openingSide: "CR" },
     ],
   },

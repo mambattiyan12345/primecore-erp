@@ -441,8 +441,22 @@ export async function createAndPostVendorBill(params: {
       throw new Error("TDS deducted cannot exceed vendor bill payable amount");
     }
 
-    // If ITC is blocked u/s 17(5), tax is capitalized/expensed into expenseAccountId rather than ITC receivable
-    const expenseDebit = isBlocked17_5 ? roundMoney(billSubtotal.plus(billTaxTotal), 2) : billSubtotal;
+    // If ITC is blocked u/s 17(5), route tax to dedicated GL 6400 (Ineligible Input Tax Expense)
+    // falling back to capitalizing/expensing into expenseAccountId if GL 6400 is absent.
+    const blockedItcAccId =
+      isBlocked17_5 && billTaxTotal.gt(0)
+        ? (
+            await tx.ledgerAccount.findFirst({
+              where: { organizationId: params.organizationId, code: "6400" },
+              select: { id: true },
+            })
+          )?.id ?? null
+        : null;
+
+    const expenseDebit =
+      isBlocked17_5 && !blockedItcAccId
+        ? roundMoney(billSubtotal.plus(billTaxTotal), 2)
+        : billSubtotal;
     const itcDebit = isBlocked17_5 ? d(0) : billTaxTotal;
 
     const voucherLines: Array<{
@@ -459,9 +473,10 @@ export async function createAndPostVendorBill(params: {
         partyRef: vendor.id,
         debitAmount: toDbDecimal(expenseDebit),
         creditAmount: "0.0000",
-        narration: isBlocked17_5
-          ? `Purchase/Expense incl. Sec 17(5) Ineligible ITC for ${billNumber} (${vendor.name})`
-          : `Purchase/Expense for ${billNumber} (${vendor.name})`,
+        narration:
+          isBlocked17_5 && !blockedItcAccId
+            ? `Purchase/Expense incl. Sec 17(5) Ineligible ITC for ${billNumber} (${vendor.name})`
+            : `Purchase/Expense for ${billNumber} (${vendor.name})`,
       },
       {
         accountId: vendor.payableAccountId ?? params.payableAccountId,
@@ -472,6 +487,17 @@ export async function createAndPostVendorBill(params: {
         narration: `AP Payable for ${billNumber} (${vendor.name})`,
       },
     ];
+
+    if (isBlocked17_5 && blockedItcAccId && billTaxTotal.gt(0)) {
+      voucherLines.push({
+        accountId: blockedItcAccId,
+        costCentreId: params.costCentreId ?? null,
+        partyRef: vendor.id,
+        debitAmount: toDbDecimal(billTaxTotal),
+        creditAmount: "0.0000",
+        narration: `Sec 17(5) Blocked ITC Expense (GSTR-3B 4(B)(1)) for ${billNumber}`,
+      });
+    }
 
     if (itcDebit.gt(0)) {
       voucherLines.push({
@@ -491,11 +517,18 @@ export async function createAndPostVendorBill(params: {
         params.rcmOutputTaxAccountId ??
         (
           await tx.ledgerAccount.findFirst({
+            where: { organizationId: params.organizationId, code: "2105" },
+          })
+        )?.id ??
+        (
+          await tx.ledgerAccount.findFirst({
             where: { organizationId: params.organizationId, code: "2100" },
           })
         )?.id;
       if (!rcmPayableAcc) {
-        throw new Error("Output/RCM Tax Payable ledger (2100) is required to post Reverse Charge bill");
+        throw new Error(
+          "RCM Output Tax Payable ledger (2105 / 2100) is required to post Reverse Charge bill"
+        );
       }
       voucherLines.push({
         accountId: rcmPayableAcc,
@@ -503,13 +536,18 @@ export async function createAndPostVendorBill(params: {
         partyRef: vendor.id,
         debitAmount: "0.0000",
         creditAmount: toDbDecimal(billTaxTotal),
-        narration: `Reverse Charge GST Payable in Cash (GSTR-3B 3.1(d)) for ${billNumber}`,
+        narration: `Reverse Charge GST Payable in Cash (GL 2105 • GSTR-3B 3.1(d)) for ${billNumber}`,
       });
     }
 
     if (tdsAmount.gt(0)) {
       const tdsAcc =
         params.tdsPayableAccountId ??
+        (
+          await tx.ledgerAccount.findFirst({
+            where: { organizationId: params.organizationId, code: "2157" },
+          })
+        )?.id ??
         (
           await tx.ledgerAccount.findFirst({
             where: { organizationId: params.organizationId, code: "2150" },
@@ -521,7 +559,9 @@ export async function createAndPostVendorBill(params: {
           })
         )?.id;
       if (!tdsAcc) {
-        throw new Error("Statutory TDS Payable ledger (2150) is required to post AP TDS deduction");
+        throw new Error(
+          "Statutory Vendor TDS Payable ledger (2157 / 2150) is required to post AP TDS deduction"
+        );
       }
       voucherLines.push({
         accountId: tdsAcc,
@@ -529,7 +569,7 @@ export async function createAndPostVendorBill(params: {
         partyRef: vendor.id,
         debitAmount: "0.0000",
         creditAmount: toDbDecimal(tdsAmount),
-        narration: `AP TDS Deducted (${tdsResult?.reason ?? params.tdsSection}) on ${billNumber}`,
+        narration: `AP TDS Deducted (${tdsResult?.reason ?? params.tdsSection} • GL 2157) on ${billNumber}`,
       });
     }
 

@@ -11,7 +11,7 @@ import {
 
 export async function GET() {
   try {
-    const session = await requireSession("wms:operate");
+    const session = await requireSession("wms:operate", { readOnly: true });
     const [putaways, picklists, shipments, transfers, stockCounts, batches, serials, entries] =
       await Promise.all([
         prisma.putawayTask.findMany({

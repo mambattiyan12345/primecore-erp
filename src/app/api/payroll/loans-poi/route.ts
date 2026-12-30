@@ -8,7 +8,7 @@ import { disburseEmployeeLoan } from "@/lib/erp/people-service";
 
 export async function GET() {
   try {
-    const session = await requireSession("payroll:operate");
+    const session = await requireSession("payroll:operate", { readOnly: true });
     const [loans, declarations] = await Promise.all([
       prisma.loanAdvance.findMany({
         where: { organizationId: session.organizationId },

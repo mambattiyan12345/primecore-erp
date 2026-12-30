@@ -7,12 +7,16 @@ import { useErp } from "@/components/layout/ErpContext";
 import { ModernSidebar, TopBar, isNavItemActive } from "@/components/layout/TopBar";
 import { PowerCommandBar } from "@/components/layout/PowerCommandBar";
 import { PrimeBotDrawer } from "@/components/bot/PrimeBotDrawer";
+import { CompanyShutLobby } from "@/components/layout/CompanyShutLobby";
 import { GATEWAY_SECTIONS } from "@/lib/erp/report-catalog";
 import { cn } from "@/lib/utils";
+import { Archive } from "lucide-react";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const { uxMode, setAltCOpen, sidebarOpen } = useErp();
+  const { uxMode, setAltCOpen, sidebarOpen, organization } = useErp();
   const pathname = usePathname();
+  const isCompaniesManager = pathname === "/settings/companies";
+  const showShutLobby = organization.status === "SHUT" && !isCompaniesManager;
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
@@ -24,10 +28,31 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <main
           className={cn(
             "erp-scroll min-w-0 flex-1 overflow-y-auto",
-            uxMode === "POWER" ? "p-3.5 md:p-5" : "p-4 md:p-6"
+            uxMode === "POWER" ? "p-3.5 pb-12 md:p-5 md:pb-12" : "p-4 md:p-6"
           )}
         >
-          <div className="mx-auto w-full max-w-[1440px]">{children}</div>
+          <div className="mx-auto w-full max-w-[1440px]">
+            {organization.status === "ARCHIVED" && (
+              <div
+                role="status"
+                className="no-print mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/60 px-3.5 py-2 text-xs text-foreground"
+              >
+                <div className="flex items-center gap-2">
+                  <Archive className="h-3.5 w-3.5 shrink-0 text-primary" />
+                  <span>
+                    <strong>Read-Only Statutory Vault:</strong> &ldquo;{organization.name}&rdquo; is archived. Financial reports, audit logs, and backups remain accessible; all write operations are locked (423).
+                  </span>
+                </div>
+                <Link
+                  href="/settings/companies"
+                  className="font-medium text-primary underline-offset-2 hover:underline"
+                >
+                  Manage / Restore →
+                </Link>
+              </div>
+            )}
+            {showShutLobby ? <CompanyShutLobby /> : children}
+          </div>
         </main>
 
         {/* Right-Hand Gateway Panel in Power Mode (Unified Design Dialect, Independent Scroll) */}

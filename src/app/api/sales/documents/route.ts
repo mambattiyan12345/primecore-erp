@@ -1,8 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { requireSession } from "@/lib/auth/session";
+import { handleApiError } from "@/lib/api/error-handler";
 import {
+  applyRetainerToInvoice,
   createAndPostSalesInvoice,
   createCreditNote,
   createDeliveryChallan,
@@ -10,6 +12,29 @@ import {
   createSalesQuote,
   recordCustomerPayment,
 } from "@/lib/erp/o2c-service";
+import type { IndiaGstSupplyType } from "@/lib/tax/india-gst";
+
+const supplyTypeEnum = z
+  .enum([
+    "AUTO",
+    "B2B",
+    "B2CL",
+    "B2CS",
+    "B2C",
+    "EXPWP",
+    "EXPWOP",
+    "SEZWP",
+    "SEZWOP",
+    "DEEMED_EXPORT",
+    "EXEMPT",
+    "NIL_RATED",
+    "NON_GST",
+  ])
+  .optional()
+  .transform((val): IndiaGstSupplyType | "B2C" | undefined => {
+    if (!val || val === "AUTO") return undefined;
+    return val;
+  });
 
 const lineSchema = z.object({
   itemCode: z.string().nullable().optional(),
@@ -22,7 +47,7 @@ const lineSchema = z.object({
 
 export async function GET() {
   try {
-    const session = await requireSession("sales:read");
+    const session = await requireSession("sales:read", { readOnly: true });
     const [quotes, orders, challans, invoices, creditNotes, payments] = await Promise.all([
       prisma.salesQuote.findMany({
         where: { organizationId: session.organizationId },
@@ -64,10 +89,7 @@ export async function GET() {
 
     return NextResponse.json({ quotes, orders, challans, invoices, creditNotes, payments });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to fetch O2C documents" }, { status: 500 });
+    return handleApiError(error, "Failed to fetch O2C documents", 500);
   }
 }
 
@@ -84,6 +106,7 @@ export async function POST(req: Request) {
         currencyCode: z.string().default("INR"),
         exchangeRate: z.string().default("1"),
         isInterState: z.boolean().optional(),
+        supplyType: supplyTypeEnum,
         lines: z.array(lineSchema).min(1),
       });
       const input = schema.parse(body);
@@ -103,6 +126,7 @@ export async function POST(req: Request) {
         currencyCode: z.string().default("INR"),
         exchangeRate: z.string().default("1"),
         isInterState: z.boolean().optional(),
+        supplyType: supplyTypeEnum,
         lines: z.array(lineSchema).min(1),
       });
       const input = schema.parse(body);
@@ -143,15 +167,18 @@ export async function POST(req: Request) {
       const schema = z.object({
         customerId: z.string().min(1),
         salesOrderId: z.string().optional(),
+        invoiceKind: z.enum(["STANDARD", "RETAINER", "PROGRESS"]).optional(),
         invoiceDate: z.string().min(1),
-        dueDate: z.string().min(1),
+        dueDate: z.string().optional(),
         currencyCode: z.string().default("INR"),
         exchangeRate: z.string().default("1"),
         isInterState: z.boolean().optional(),
         isReverseCharge: z.boolean().optional(),
+        supplyType: supplyTypeEnum,
         costCentreId: z.string().nullable().optional(),
         receivableAccountId: z.string().min(1),
         revenueAccountId: z.string().min(1),
+        retainerLiabilityAccountId: z.string().optional(),
         outputTaxAccountId: z.string().min(1),
         lines: z.array(lineSchema).min(1),
       });
@@ -164,6 +191,24 @@ export async function POST(req: Request) {
       return NextResponse.json({ invoice }, { status: 201 });
     }
 
+    if (kind === "APPLY_RETAINER") {
+      const schema = z.object({
+        retainerInvoiceId: z.string().min(1),
+        targetInvoiceId: z.string().min(1),
+        amountToApply: z.string().min(1),
+        applyDate: z.string().default(() => new Date().toISOString().slice(0, 10)),
+        receivableAccountId: z.string().optional(),
+        retainerLiabilityAccountId: z.string().optional(),
+      });
+      const input = schema.parse(body);
+      const applied = await applyRetainerToInvoice({
+        organizationId: session.organizationId,
+        ...input,
+        actorId: session.userId,
+      });
+      return NextResponse.json(applied, { status: 201 });
+    }
+
     if (kind === "CREDIT_NOTE") {
       const schema = z.object({
         customerId: z.string().min(1),
@@ -171,6 +216,9 @@ export async function POST(req: Request) {
         noteDate: z.string().min(1),
         currencyCode: z.string().default("INR"),
         exchangeRate: z.string().default("1"),
+        isInterState: z.boolean().optional(),
+        isReverseCharge: z.boolean().optional(),
+        supplyType: supplyTypeEnum,
         reason: z.string().optional(),
         receivableAccountId: z.string().min(1),
         revenueAccountId: z.string().min(1),
@@ -210,15 +258,6 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ error: "Unsupported O2C document kind" }, { status: 400 });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.errors[0]?.message }, { status: 400 });
-    }
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "O2C operation failed" },
-      { status: 400 }
-    );
+    return handleApiError(error, "O2C operation failed", 400);
   }
 }

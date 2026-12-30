@@ -11,7 +11,7 @@ import {
 
 export async function GET() {
   try {
-    const session = await requireSession("manufacturing:operate");
+    const session = await requireSession("manufacturing:operate", { readOnly: true });
     const [orders, jobCards, journals] = await Promise.all([
       prisma.productionOrder.findMany({
         where: { organizationId: session.organizationId },

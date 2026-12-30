@@ -5,8 +5,21 @@ import { recordEditLog } from "@/lib/governance/edit-log";
 import { createRecordLock, releaseRecordLock } from "@/lib/governance/record-lock";
 import { processApprovalDecision } from "@/lib/governance/approval-engine";
 import { createAndPostVoucher } from "@/lib/accounting/voucher-engine";
-import { seedDefaultCoa } from "@/lib/accounting/chart-of-accounts";
 import { runForexRevaluation } from "@/lib/accounting/forex-engine";
+import {
+  archiveCompany,
+  createCompanyWithSetup,
+  getCompanyDeleteImpact,
+  reopenCompany,
+  restoreArchivedCompany,
+  safeDeleteCompany,
+  shutCompany,
+  validateCompanyTaxIdentifiers,
+} from "@/lib/erp/company-lifecycle";
+import {
+  splitCompanyByFiscalYear,
+  verifyCompanyDataBeforeSplit,
+} from "@/lib/accounting/fy-split-service";
 import { createSalesQuote, createAndPostSalesInvoice, recordCustomerPayment } from "@/lib/erp/o2c-service";
 import { createPurchaseOrder, createAndPostVendorBill, recordVendorPayment } from "@/lib/erp/p2p-service";
 import { checkoutPosSale, closePosShift, openPosShift } from "@/lib/erp/pos-service";
@@ -617,6 +630,9 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
       if (!["INDIA_GST", "US_SALES_TAX", "UK_EU_VAT", "GLOBAL_CUSTOM"].includes(regime)) {
         throw new Error(`Invalid tax_regime "${regime}".`);
       }
+      const validatedIds = validateCompanyTaxIdentifiers({
+        gstin: args.gstin ? String(args.gstin) : null,
+      });
       return {
         actionSummary: `Create new company "${name}" (${currency}, ${regime}) with full Chart of Accounts`,
         headline: `Create Company: ${name}`,
@@ -624,10 +640,15 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
           { label: "Company Name", value: name },
           { label: "Base Currency", value: currency },
           { label: "Tax Regime", value: regime },
-          { label: "Tax ID / GSTIN", value: String(args.gstin ?? "—") },
-          { label: "Provisioning", value: "Auto-seeds Fiscal Year, 12 Periods & 28-group COA" },
+          { label: "Tax ID / GSTIN", value: validatedIds.gstin ?? "—" },
+          { label: "Provisioning", value: "Auto-seeds Fiscal Year, 12 Periods & 28-group COA (incl. 2220 Retainers)" },
         ],
-        resolvedArgs: { name, base_currency_code: currency, tax_regime: regime, gstin: args.gstin ?? null },
+        resolvedArgs: {
+          name,
+          base_currency_code: currency,
+          tax_regime: regime,
+          gstin: validatedIds.gstin,
+        },
         checks: {
           rbacOk: rbac.ok,
           rbacPermission: rbac.perm,
@@ -638,87 +659,443 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
       };
     },
     async commit(args, ctx) {
-      if (!hasPermission(ctx.session.role, "org:manage")) {
-        throw new Error("Forbidden: missing permission 'org:manage'.");
-      }
       const name = String(args.name);
       const currency = String(args.base_currency_code ?? "INR").toUpperCase();
       const regime = String(args.tax_regime ?? "INDIA_GST").toUpperCase() as TaxRegime;
       const gstin = args.gstin ? String(args.gstin) : null;
 
-      const created = await prisma.$transaction(
-        async (tx) => {
-          const org = await tx.organization.create({
-            data: {
-              name,
-              legalName: name,
-              baseCurrencyCode: currency,
-              activeTaxRegime: regime,
-              gstin,
-              defaultUxMode: ctx.session.preferredUxMode,
-            },
-          });
-          await tx.organizationMembership.create({
-            data: { userId: ctx.session.userId, organizationId: org.id, role: "OWNER", isDefault: false },
-          });
-          await tx.organizationMembership.upsert({
-            where: {
-              userId_organizationId: { userId: ctx.session.userId, organizationId: ctx.organization.organizationId },
-            },
-            create: {
-              userId: ctx.session.userId,
-              organizationId: ctx.organization.organizationId,
-              role: ctx.session.role,
-              isDefault: true,
-            },
-            update: {},
-          });
-          const now = new Date();
-          const fyYear = now.getUTCMonth() < 3 ? now.getUTCFullYear() - 1 : now.getUTCFullYear();
-          const fy = await tx.fiscalYear.create({
-            data: {
-              organizationId: org.id,
-              code: `FY${fyYear}-${String((fyYear + 1) % 100).padStart(2, "0")}`,
-              startDate: new Date(Date.UTC(fyYear, 3, 1)),
-              endDate: new Date(Date.UTC(fyYear + 1, 2, 31, 23, 59, 59, 999)),
-            },
-          });
-          for (let i = 0; i < 12; i++) {
-            const y = i < 9 ? fyYear : fyYear + 1;
-            const m = (i + 3) % 12;
-            const start = new Date(Date.UTC(y, m, 1));
-            const end = new Date(Date.UTC(y, m + 1, 0, 23, 59, 59, 999));
-            await tx.accountingPeriod.create({
-              data: {
-                fiscalYearId: fy.id,
-                name: start.toLocaleString("en-US", { month: "short", year: "numeric", timeZone: "UTC" }),
-                periodIndex: i + 1,
-                startDate: start,
-                endDate: end,
-              },
-            });
-          }
-          await seedDefaultCoa(tx, org.id, currency);
-          await recordEditLog(
-            {
-              organizationId: org.id,
-              entityType: "Organization",
-              entityId: org.id,
-              action: "CREATE",
-              nextJson: { name, currency, regime },
-              reason: `[PrimeBot] Created company ${name}`,
-              actorId: ctx.session.userId,
-            },
-            tx
-          );
-          return org;
-        },
-        { maxWait: 15000, timeout: 30000 }
+      const created = await createCompanyWithSetup({
+        actorId: ctx.session.userId,
+        actorRole: ctx.session.role,
+        currentOrganizationId: ctx.organization.organizationId,
+        preferredUxMode: ctx.session.preferredUxMode,
+        name,
+        baseCurrencyCode: currency,
+        activeTaxRegime: regime,
+        gstin,
+        switchImmediately: false,
+      });
+      return {
+        summary: `Created company "${created.organization.name}" (${created.organization.baseCurrencyCode}, ${created.organization.activeTaxRegime}, ${created.fiscalYearCode}) with full Chart of Accounts.`,
+        data: { organization: created.organization, fiscalYearCode: created.fiscalYearCode },
+        resultHref: "/settings/companies",
+      };
+    },
+  },
+  {
+    name: "shut_company",
+    domain: "company",
+    description:
+      "Shut (unload) a company cleanly without losing any data (TallyPrime Ctrl+F3). Switches to another open active company if available.",
+    kind: "WRITE",
+    requiredPermission: "org:manage",
+    parameters: {
+      target_organization_id: {
+        type: "string",
+        description: "Optional Organization ID or company name to shut (defaults to active company)",
+      },
+      reason: { type: "string", description: "Optional reason recorded in EditLog" },
+    },
+    async dryRun(args, ctx): Promise<ToolDryRunPreview> {
+      const rbac = checkRbac(ctx, "org:manage");
+      const ref = String(args.target_organization_id ?? "").trim();
+      const target = ref
+        ? ctx.companies.find(
+            (c) =>
+              c.organizationId === ref ||
+              c.name.toLowerCase() === ref.toLowerCase() ||
+              c.name.toLowerCase().includes(ref.toLowerCase())
+          )
+        : ctx.organization;
+      if (!target) {
+        throw new Error(`No accessible company matching "${ref}" found in your memberships.`);
+      }
+      const fallback = ctx.companies.find(
+        (c) => c.organizationId !== target.organizationId && (c.status ?? "ACTIVE") === "ACTIVE"
       );
       return {
-        summary: `Created company "${created.name}" (${created.baseCurrencyCode}, ${created.activeTaxRegime}) with full Chart of Accounts.`,
-        data: { organization: created },
+        actionSummary: `Shut company "${target.name}" (Ctrl+F3) cleanly with zero data loss`,
+        headline: `Shut Company: ${target.name}`,
+        warnings: fallback
+          ? [`Active session will switch cleanly to "${fallback.name}".`]
+          : [
+              "No other ACTIVE company is open; you will enter the Tally-style Company Shut lobby without logging out.",
+            ],
+        details: [
+          { label: "Target Company", value: `${target.name} (${target.baseCurrencyCode})` },
+          { label: "Current Status", value: target.status ?? "ACTIVE" },
+          { label: "Data Preserved", value: "100% — Vouchers, Ledgers, Masters & EditLog intact" },
+          { label: "Reason", value: String(args.reason ?? "Shut Company (Ctrl+F3)") },
+        ],
+        resolvedArgs: {
+          target_organization_id: target.organizationId,
+          reason: args.reason ? String(args.reason) : "Shut Company (Ctrl+F3) via PrimeBot",
+        },
+        checks: {
+          rbacOk: rbac.ok && (target.role === "OWNER" || target.role === "ADMIN"),
+          rbacPermission: rbac.perm,
+          periodLockOk: true,
+          tenantOwnershipOk: true,
+          companyMatched: true,
+        },
+      };
+    },
+    async commit(args, ctx) {
+      const targetId = String(args.target_organization_id || ctx.organization.organizationId);
+      const res = await shutCompany({
+        actorId: ctx.session.userId,
+        currentOrganizationId: ctx.session.organizationId,
+        targetOrganizationId: targetId,
+        reason: args.reason ? String(args.reason) : undefined,
+      });
+      return {
+        summary: res.switchedToOrganizationName
+          ? `Shut company "${res.organization.name}" cleanly and switched active workspace to "${res.switchedToOrganizationName}".`
+          : `Shut company "${res.organization.name}" cleanly. Re-open any company from Settings -> Companies.`,
+        data: {
+          organization: res.organization,
+          switchedOrganizationId: res.switchedToOrganizationId ?? res.organization.id,
+          switchedRole: res.switchedToRole ?? ctx.session.role,
+          switchedOrganizationStatus: res.switchedToOrganizationId ? "ACTIVE" : "SHUT",
+          requiresSessionRefresh: targetId === ctx.session.organizationId,
+        },
+        resultHref: "/settings/companies",
+      };
+    },
+  },
+  {
+    name: "reopen_company",
+    domain: "company",
+    description: "Re-open a previously SHUT company (or restore an ARCHIVED company) back to ACTIVE status.",
+    kind: "WRITE",
+    requiredPermission: "org:manage",
+    parameters: {
+      target_organization_id: {
+        type: "string",
+        description: "Organization ID or company name to re-open",
+        required: true,
+      },
+      switch_immediately: {
+        type: "boolean",
+        description: "Whether to switch active workspace to the reopened company (default true)",
+      },
+    },
+    async dryRun(args, ctx): Promise<ToolDryRunPreview> {
+      const rbac = checkRbac(ctx, "org:manage");
+      const ref = String(args.target_organization_id ?? "").trim();
+      const target = ctx.companies.find(
+        (c) =>
+          c.organizationId === ref ||
+          c.name.toLowerCase() === ref.toLowerCase() ||
+          c.name.toLowerCase().includes(ref.toLowerCase())
+      );
+      if (!target) {
+        throw new Error(`No accessible company matching "${ref}" found in your memberships.`);
+      }
+      const switchNow = args.switch_immediately === undefined ? true : isTruthyFlag(args.switch_immediately);
+      return {
+        actionSummary: `Re-open company "${target.name}" back to ACTIVE status`,
+        headline: `Re-open Company: ${target.name}`,
+        details: [
+          { label: "Target Company", value: `${target.name} (${target.baseCurrencyCode})` },
+          { label: "Current Status", value: target.status ?? "SHUT" },
+          { label: "Switch Immediately", value: switchNow ? "Yes" : "No" },
+        ],
+        resolvedArgs: {
+          target_organization_id: target.organizationId,
+          switch_immediately: switchNow,
+        },
+        checks: {
+          rbacOk: rbac.ok && (target.role === "OWNER" || target.role === "ADMIN"),
+          rbacPermission: rbac.perm,
+          periodLockOk: true,
+          tenantOwnershipOk: true,
+          companyMatched: true,
+        },
+      };
+    },
+    async commit(args, ctx) {
+      const targetId = String(args.target_organization_id);
+      const switchNow = args.switch_immediately === undefined ? true : isTruthyFlag(args.switch_immediately);
+      const targetCandidate = ctx.companies.find((c) => c.organizationId === targetId);
+      const isArchived = targetCandidate?.status === "ARCHIVED";
+      const res = isArchived
+        ? await restoreArchivedCompany({
+            actorId: ctx.session.userId,
+            targetOrganizationId: targetId,
+            switchImmediately: switchNow,
+          })
+        : await reopenCompany({
+            actorId: ctx.session.userId,
+            targetOrganizationId: targetId,
+            switchImmediately: switchNow,
+          });
+      const verb = isArchived ? "Restored" : "Re-opened";
+      return {
+        summary: `${verb} "${res.organization.name}" to ACTIVE status${switchNow ? " and switched active workspace." : "."}`,
+        data: {
+          organization: res.organization,
+          switchedOrganizationId: res.organization.id,
+          switchedRole: res.role,
+          switchedOrganizationStatus: "ACTIVE",
+          requiresSessionRefresh: switchNow,
+        },
         resultHref: "/dashboard",
+      };
+    },
+  },
+  {
+    name: "archive_company",
+    domain: "company",
+    description:
+      "Archive a company into the Read-Only Statutory Vault (locks all writes with 423 while preserving financial reports, EditLog & backups per MCA Sec 128(5) & GST Sec 36).",
+    kind: "WRITE",
+    requiredPermission: "org:manage",
+    parameters: {
+      target_organization_id: {
+        type: "string",
+        description: "Optional Organization ID or company name to archive (defaults to active company)",
+      },
+      reason: { type: "string", description: "Reason for archiving into the Statutory Vault" },
+    },
+    async dryRun(args, ctx): Promise<ToolDryRunPreview> {
+      const rbac = checkRbac(ctx, "org:manage");
+      const ref = String(args.target_organization_id ?? "").trim();
+      const target = ref
+        ? ctx.companies.find(
+            (c) =>
+              c.organizationId === ref ||
+              c.name.toLowerCase() === ref.toLowerCase() ||
+              c.name.toLowerCase().includes(ref.toLowerCase())
+          )
+        : ctx.organization;
+      if (!target) {
+        throw new Error(`No accessible company matching "${ref}" found in your memberships.`);
+      }
+      return {
+        actionSummary: `Archive "${target.name}" into Read-Only Statutory Vault`,
+        headline: `Archive Company Vault: ${target.name}`,
+        warnings: [
+          "All posting/mutation endpoints & MCP writes will return 423 Locked until restored.",
+          "Financial statements, GST/TDS reports, EditLog & AES-256-GCM backups remain readable for statutory audits.",
+        ],
+        details: [
+          { label: "Target Company", value: `${target.name} (${target.baseCurrencyCode})` },
+          { label: "Retention Alignment", value: "Companies Act Sec 128(5) (8 yrs) & GST Sec 36 (6 yrs)" },
+          { label: "Reason", value: String(args.reason ?? "Statutory Vault Archive") },
+        ],
+        resolvedArgs: {
+          target_organization_id: target.organizationId,
+          reason: args.reason ? String(args.reason) : "Archived into Statutory Vault via PrimeBot",
+        },
+        checks: {
+          rbacOk: rbac.ok && (target.role === "OWNER" || target.role === "ADMIN"),
+          rbacPermission: rbac.perm,
+          periodLockOk: true,
+          tenantOwnershipOk: true,
+          companyMatched: true,
+        },
+      };
+    },
+    async commit(args, ctx) {
+      const targetId = String(args.target_organization_id || ctx.organization.organizationId);
+      const res = await archiveCompany({
+        actorId: ctx.session.userId,
+        targetOrganizationId: targetId,
+        reason: args.reason ? String(args.reason) : undefined,
+      });
+      return {
+        summary: `Archived "${res.organization.name}" into Read-Only Statutory Vault. All writes are now locked (423).`,
+        data: {
+          organization: res.organization,
+          switchedOrganizationId: res.organization.id,
+          switchedRole: ctx.session.role,
+          switchedOrganizationStatus: "ARCHIVED",
+          requiresSessionRefresh: targetId === ctx.session.organizationId,
+        },
+        resultHref: "/settings/companies",
+      };
+    },
+  },
+  {
+    name: "split_company_fy",
+    domain: "company",
+    description:
+      "Split active company data by Financial Year (TallyPrime Alt+Y): runs pre-split verification, folds closing P&L into Retained Earnings (3100), and carries forward balanced BS opening balances & masters into a new company.",
+    kind: "WRITE",
+    requiredPermission: "org:manage",
+    parameters: {
+      split_date: {
+        type: "string",
+        description: "Split start date in YYYY-MM-DD format (e.g. 2026-04-01)",
+        required: true,
+      },
+      new_company_name: {
+        type: "string",
+        description: "Optional display name for the split child company",
+      },
+      carry_forward_masters: {
+        type: "boolean",
+        description: "Copy Parties, Items, Godowns, Cost Centres, Tax Configs (default true)",
+      },
+    },
+    async dryRun(args, ctx): Promise<ToolDryRunPreview> {
+      const rbac = checkRbac(ctx, "org:manage");
+      const splitDateStr = String(args.split_date ?? "").trim();
+      const parsedDate = new Date(splitDateStr);
+      if (!splitDateStr || Number.isNaN(parsedDate.getTime())) {
+        throw new Error("Provide a valid split_date in YYYY-MM-DD format (e.g. 2026-04-01).");
+      }
+      const verification = await verifyCompanyDataBeforeSplit({
+        organizationId: ctx.organization.organizationId,
+        splitDate: parsedDate,
+        actorId: ctx.session.userId,
+      });
+      const carryMasters =
+        args.carry_forward_masters === undefined ? true : isTruthyFlag(args.carry_forward_masters);
+      const newName =
+        String(args.new_company_name ?? "").trim() ||
+        `${ctx.organization.name} (From ${verification.splitDate})`;
+
+      return {
+        actionSummary: `Split "${ctx.organization.name}" from ${verification.splitDate} into "${newName}"`,
+        headline: `FY Data Split (Alt+Y): ${ctx.organization.name}`,
+        warnings: [...verification.errors, ...verification.warnings],
+        details: [
+          { label: "Source Company", value: ctx.organization.name },
+          { label: "New Split Company", value: newName },
+          { label: "Split Date", value: verification.splitDate },
+          { label: "Closing TB Cutoff", value: verification.cutoffAsOfDate },
+          {
+            label: "Pre-Split Verification",
+            value: verification.canSplit ? "PASSED (Balanced TB)" : "BLOCKED — Errors Found",
+          },
+          {
+            label: "Net Profit Folded into 3100",
+            value: `${ctx.organization.baseCurrencyCode} ${verification.stats.retainedEarningsCarryForward}`,
+          },
+          { label: "Carry Forward Masters", value: carryMasters ? "Yes" : "No" },
+        ],
+        resolvedArgs: {
+          split_date: verification.splitDate,
+          new_company_name: newName,
+          carry_forward_masters: carryMasters,
+        },
+        checks: {
+          rbacOk: rbac.ok,
+          rbacPermission: rbac.perm,
+          periodLockOk: verification.canSplit,
+          tenantOwnershipOk: true,
+          companyMatched: true,
+        },
+      };
+    },
+    async commit(args, ctx) {
+      const splitDate = new Date(String(args.split_date));
+      const res = await splitCompanyByFiscalYear({
+        organizationId: ctx.organization.organizationId,
+        actorId: ctx.session.userId,
+        actorRole: ctx.session.role,
+        splitDate,
+        newCompanyName: args.new_company_name ? String(args.new_company_name) : undefined,
+        carryForwardMasters:
+          args.carry_forward_masters === undefined ? true : isTruthyFlag(args.carry_forward_masters),
+      });
+      return {
+        summary: `Split "${ctx.organization.name}" into "${res.newOrganization.name}" (${res.fiscalYearCode}). Opening TB balanced (Dr ${res.openingSummary.totalOpeningDebit} = Cr ${res.openingSummary.totalOpeningCredit}); Net Profit ${res.openingSummary.netProfitFoldedIntoRetainedEarnings} folded into Retained Earnings.`,
+        data: {
+          newOrganization: res.newOrganization,
+          openingSummary: res.openingSummary,
+        },
+        resultHref: "/settings/companies",
+      };
+    },
+  },
+  {
+    name: "delete_company",
+    domain: "company",
+    description:
+      "Safely hard-delete an EMPTY/SANDBOX company (0 posted vouchers only; OWNER-only). Automatically reassigns all users to fallback ACTIVE companies so zero users are cascade-deleted. Live companies with posted vouchers are blocked per MCA Sec 128(5) & GST Sec 36.",
+    kind: "WRITE",
+    requiredPermission: "org:manage",
+    parameters: {
+      target_organization_id: {
+        type: "string",
+        description: "Organization ID or company name to permanently delete",
+        required: true,
+      },
+      confirm_company_name: {
+        type: "string",
+        description: "Exact company name typed as confirmation",
+        required: true,
+      },
+    },
+    async dryRun(args, ctx): Promise<ToolDryRunPreview> {
+      const ref = String(args.target_organization_id ?? "").trim();
+      const target = ctx.companies.find(
+        (c) =>
+          c.organizationId === ref ||
+          c.name.toLowerCase() === ref.toLowerCase() ||
+          c.name.toLowerCase().includes(ref.toLowerCase())
+      );
+      if (!target) {
+        throw new Error(`No accessible company matching "${ref}" found in your memberships.`);
+      }
+      const confirmName = String(args.confirm_company_name ?? "").trim();
+      const impact = await getCompanyDeleteImpact({
+        actorId: ctx.session.userId,
+        targetOrganizationId: target.organizationId,
+      });
+      const nameMatches = confirmName.toLowerCase() === impact.name.trim().toLowerCase();
+      const warnings = [...impact.blockingReasons];
+      if (!nameMatches) {
+        warnings.push(`confirm_company_name must match exact company name "${impact.name}".`);
+      }
+
+      return {
+        actionSummary: `Permanently delete empty/sandbox company "${impact.name}" (0 posted vouchers)`,
+        headline: `Safe Delete Company: ${impact.name}`,
+        warnings,
+        details: [
+          { label: "Target Company", value: impact.name },
+          { label: "Posted Vouchers", value: String(impact.counts.postedVouchers) },
+          { label: "Total Vouchers / EditLogs", value: `${impact.counts.totalVouchers} / ${impact.counts.editLogs}` },
+          { label: "Affected Users to Reassign", value: String(impact.affectedUsers.length) },
+          { label: "Stranded Users (Blockers)", value: String(impact.strandedUsersCount) },
+          { label: "Eligibility", value: impact.canHardDelete && nameMatches ? "ELIGIBLE (Empty Sandbox)" : "BLOCKED" },
+        ],
+        resolvedArgs: {
+          target_organization_id: impact.organizationId,
+          confirm_company_name: confirmName,
+        },
+        checks: {
+          rbacOk: impact.isOwner,
+          rbacPermission: "org:manage",
+          periodLockOk: impact.canHardDelete && nameMatches,
+          tenantOwnershipOk: true,
+          companyMatched: true,
+        },
+      };
+    },
+    async commit(args, ctx) {
+      const res = await safeDeleteCompany({
+        actorId: ctx.session.userId,
+        currentOrganizationId: ctx.session.organizationId,
+        targetOrganizationId: String(args.target_organization_id),
+        confirmCompanyName: String(args.confirm_company_name ?? ""),
+      });
+      return {
+        summary: `Permanently deleted empty/sandbox company "${res.deletedOrganizationName}". Safely reassigned ${res.reassignedUserCount} user(s) and recorded statutory tombstone EditLog in "${res.fallbackOrganizationName}".`,
+        data: {
+          deletedOrganizationId: res.deletedOrganizationId,
+          deletedOrganizationName: res.deletedOrganizationName,
+          reassignedUserCount: res.reassignedUserCount,
+          switchedOrganizationId: res.fallbackOrganizationId,
+          switchedRole: res.fallbackRole,
+          switchedOrganizationStatus: "ACTIVE",
+          requiresSessionRefresh: res.switchedSession,
+        },
+        resultHref: "/settings/companies",
       };
     },
   },

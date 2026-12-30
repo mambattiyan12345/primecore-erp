@@ -21,6 +21,7 @@ import {
 interface Gstr2bRow {
   billId: string;
   billNumber: string;
+  vendorInvoiceRef?: string;
   vendorName: string;
   vendorGstin: string;
   billDate: string;
@@ -28,6 +29,7 @@ interface Gstr2bRow {
   itcAmount: string;
   gstr2bStatus: string;
   imsSuggestedAction: string;
+  imsAction?: string | null;
 }
 
 export default function CompliancePage() {
@@ -67,6 +69,7 @@ export default function CompliancePage() {
   >([]);
   const [gstr2bIms, setGstr2bIms] = useState<Gstr2bRow[]>([]);
   const [imsActions, setImsActions] = useState<Record<string, string>>({});
+  const [savingImsId, setSavingImsId] = useState<string | null>(null);
   const [invoices, setInvoices] = useState<Array<{ id: string; invoiceNumber: string }>>([]);
   const [salesInvoiceId, setSalesInvoiceId] = useState("");
   const [vehicleNumber, setVehicleNumber] = useState("MH12AB1234");
@@ -91,7 +94,13 @@ export default function CompliancePage() {
         setFilings(cd.filings ?? []);
         setEInvoices(cd.eInvoices ?? []);
         setEWayBills(cd.eWayBills ?? []);
-        setGstr2bIms(cd.gstr2bIms ?? []);
+        const rows: Gstr2bRow[] = cd.gstr2bIms ?? [];
+        setGstr2bIms(rows);
+        const persisted: Record<string, string> = {};
+        for (const r of rows) {
+          if (r.imsAction) persisted[r.billId] = r.imsAction;
+        }
+        setImsActions(persisted);
       }
       if (sRes.ok) {
         const sd = await sRes.json();
@@ -176,6 +185,58 @@ export default function CompliancePage() {
     }
   }
 
+  async function handleImsActionChange(billId: string, billNumber: string, nextAction: string) {
+    const prevAction = imsActions[billId];
+    setImsActions((prev) => ({ ...prev, [billId]: nextAction }));
+    setSavingImsId(billId);
+    setError(null);
+    try {
+      const res = await fetch("/api/reports/compliance", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ billId, imsAction: nextAction }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setImsActions((prev) => {
+          const copy = { ...prev };
+          if (prevAction) copy[billId] = prevAction;
+          else delete copy[billId];
+          return copy;
+        });
+        setError(data.error ?? `Failed to save IMS action for ${billNumber}`);
+        return;
+      }
+      setMessage(`Saved IMS action (${humanizeEnum(nextAction)}) for ${billNumber} with MCA EditLog.`);
+    } catch {
+      setError("Network error while saving IMS action.");
+    } finally {
+      setSavingImsId(null);
+    }
+  }
+
+  function handleExportImsJson() {
+    const payload = {
+      schema: "GSTN_IMS_ACTIONS_V1",
+      organization: organization.name,
+      periodCode,
+      generatedAt: new Date().toISOString(),
+      invoices: gstr2bIms.map((r) => ({
+        billId: r.billId,
+        billNumber: r.billNumber,
+        supplierInvoiceRef: r.vendorInvoiceRef ?? r.billNumber,
+        supplierName: r.vendorName,
+        supplierGstin: r.vendorGstin,
+        invoiceDate: r.billDate,
+        taxableValue: r.taxableAmount,
+        eligibleItc: r.itcAmount,
+        gstr2bStatus: r.gstr2bStatus,
+        imsAction: imsActions[r.billId] ?? r.imsAction ?? r.imsSuggestedAction,
+      })),
+    };
+    downloadBlob(`gstn_ims_actions_${periodCode}.json`, JSON.stringify(payload, null, 2));
+  }
+
   const totalItc = useMemo(
     () => gstr2bIms.reduce((sum, r) => sum + (Number(r.itcAmount) || 0), 0),
     [gstr2bIms]
@@ -254,13 +315,17 @@ export default function CompliancePage() {
       enableSorting: false,
       meta: { align: "right" },
       cell: ({ row }) => {
-        const action = imsActions[row.original.billId] ?? row.original.imsSuggestedAction;
+        const action =
+          imsActions[row.original.billId] ??
+          row.original.imsAction ??
+          row.original.imsSuggestedAction;
         return (
           <Select
             aria-label={`IMS action for ${row.original.billNumber}`}
             value={action}
+            disabled={savingImsId === row.original.billId}
             onChange={(e) =>
-              setImsActions((prev) => ({ ...prev, [row.original.billId]: e.target.value }))
+              handleImsActionChange(row.original.billId, row.original.billNumber, e.target.value)
             }
             className="ml-auto h-7 w-28 text-xs"
           >
@@ -377,8 +442,20 @@ export default function CompliancePage() {
       )}
 
       <div className="space-y-2">
-        <div className="text-xs font-semibold text-foreground">
-          GSTR-2B ITC Reconciliation &amp; IMS Actions ({periodCode})
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs font-semibold text-foreground">
+            GSTR-2B ITC Reconciliation &amp; IMS Actions ({periodCode})
+          </div>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={gstr2bIms.length === 0}
+            onClick={handleExportImsJson}
+          >
+            <Download className="h-3 w-3" />
+            Export IMS JSON
+          </Button>
         </div>
         <DataGrid
           columns={gstr2bColumns}

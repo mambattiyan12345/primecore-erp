@@ -8,6 +8,7 @@ export interface SuiteReportParams {
   report: string;
   itemId?: string;
   voucherType?: string;
+  basisMode?: "POSTED_ONLY" | "ALL";
 }
 
 const VALID_VOUCHER_TYPES = new Set<string>([
@@ -74,6 +75,15 @@ function aggregateStockByItem(
 
 export async function buildSuiteReport(params: SuiteReportParams) {
   const { organizationId, report, itemId, voucherType } = params;
+  const basisMode: "POSTED_ONLY" | "ALL" = params.basisMode === "ALL" ? "ALL" : "POSTED_ONLY";
+  const voucherStatusWhere =
+    basisMode === "POSTED_ONLY"
+      ? { status: "POSTED" as const }
+      : { status: { not: "CANCELLED" as const } };
+  const docStatusWhere =
+    basisMode === "POSTED_ONLY"
+      ? { status: { in: ["POSTED" as const, "PARTIAL" as const, "PAID" as const] } }
+      : { status: { not: "CANCELLED" as const } };
 
   switch (report) {
     case "statistics": {
@@ -100,7 +110,7 @@ export async function buildSuiteReport(params: SuiteReportParams) {
         prisma.workCenter.count({ where: { organizationId } }),
         prisma.voucher.groupBy({
           by: ["voucherType", "status"],
-          where: { organizationId },
+          where: { organizationId, ...voucherStatusWhere },
           _count: { _all: true },
           _sum: { totalBaseDebit: true },
         }),
@@ -108,6 +118,7 @@ export async function buildSuiteReport(params: SuiteReportParams) {
 
       return {
         report,
+        basisMode,
         title: "Master and Voucher Statistics",
         masters: [
           { type: "Account Groups", count: accountGroups, href: "/accounting/coa" },
@@ -132,7 +143,7 @@ export async function buildSuiteReport(params: SuiteReportParams) {
     case "sales-dashboard": {
       const [invoices, orders, posInvoices] = await Promise.all([
         prisma.salesInvoice.findMany({
-          where: { organizationId },
+          where: { organizationId, ...docStatusWhere },
           include: { customer: true },
           orderBy: { invoiceDate: "desc" },
         }),
@@ -201,7 +212,7 @@ export async function buildSuiteReport(params: SuiteReportParams) {
     case "purchase-dashboard": {
       const [bills, pos] = await Promise.all([
         prisma.vendorBill.findMany({
-          where: { organizationId },
+          where: { organizationId, ...docStatusWhere },
           include: { vendor: true },
           orderBy: { billDate: "desc" },
         }),
@@ -500,12 +511,13 @@ export async function buildSuiteReport(params: SuiteReportParams) {
       const now = Date.now();
       if (report === "bills-receivable") {
         const list = await prisma.salesInvoice.findMany({
-          where: { organizationId, balanceDue: { gt: 0 } },
+          where: { organizationId, balanceDue: { gt: 0 }, ...docStatusWhere },
           include: { customer: true },
           orderBy: { dueDate: "asc" },
         });
         return {
           report,
+          basisMode,
           title: "Bills Receivable (Outstanding Invoices)",
           rows: list.map((i) => ({
             number: i.invoiceNumber,
@@ -521,12 +533,13 @@ export async function buildSuiteReport(params: SuiteReportParams) {
         };
       }
       const list = await prisma.vendorBill.findMany({
-        where: { organizationId, balanceDue: { gt: 0 } },
+        where: { organizationId, balanceDue: { gt: 0 }, ...docStatusWhere },
         include: { vendor: true },
         orderBy: { dueDate: "asc" },
       });
       return {
         report,
+        basisMode,
         title: "Bills Payable (Outstanding Vendor Bills)",
         rows: list.map((b) => ({
           number: b.billNumber,
@@ -649,13 +662,14 @@ export async function buildSuiteReport(params: SuiteReportParams) {
     case "registers": {
       const vType = voucherType && VALID_VOUCHER_TYPES.has(voucherType) ? (voucherType as VoucherType) : undefined;
       const vouchers = await prisma.voucher.findMany({
-        where: { organizationId, ...(vType ? { voucherType: vType } : {}) },
+        where: { organizationId, ...voucherStatusWhere, ...(vType ? { voucherType: vType } : {}) },
         orderBy: { postingDate: "desc" },
         take: 100,
       });
       const total = vouchers.reduce((acc, v) => acc.plus(d(v.totalBaseDebit.toString())), d(0));
       return {
         report,
+        basisMode,
         title: `${vType ?? "All"} Voucher Register`,
         voucherType: vType ?? "ALL",
         totalAmountBase: toMoneyString(total),
@@ -808,7 +822,7 @@ export async function buildSuiteReport(params: SuiteReportParams) {
       const [centres, lines, budgets] = await Promise.all([
         prisma.costCentre.findMany({ where: { organizationId }, include: { category: true } }),
         prisma.voucherLine.findMany({
-          where: { voucher: { organizationId, status: "POSTED" }, costCentreId: { not: null } },
+          where: { voucher: { organizationId, ...voucherStatusWhere }, costCentreId: { not: null } },
           select: { costCentreId: true, baseDebit: true, baseCredit: true },
         }),
         prisma.budget.findMany({
@@ -940,7 +954,7 @@ export async function buildSuiteReport(params: SuiteReportParams) {
     case "audit-tools": {
       const [vouchers, cheques, loans, relatedParties] = await Promise.all([
         prisma.voucher.findMany({
-          where: { organizationId, status: { not: "CANCELLED" } },
+          where: { organizationId, ...voucherStatusWhere },
           include: { lines: { include: { account: { select: { name: true, code: true } } } } },
           orderBy: { postingDate: "desc" },
           take: 200,

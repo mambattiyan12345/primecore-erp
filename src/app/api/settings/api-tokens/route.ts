@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { assertActiveOrganizationForMutation, AuthError, requireSession } from "@/lib/auth/session";
 import { recordEditLog } from "@/lib/governance/edit-log";
 import { generateRawApiToken, VALID_API_TOKEN_SCOPES } from "@/lib/bot/api-token";
 
@@ -43,6 +43,7 @@ export async function GET() {
 export async function POST(req: Request) {
   try {
     const session = await requireSession("org:manage");
+    assertActiveOrganizationForMutation(session.organizationStatus, "API token issuance");
     const body = await req.json();
     const input = createTokenSchema.parse(body);
 
@@ -97,6 +98,7 @@ export async function POST(req: Request) {
 export async function DELETE(req: Request) {
   try {
     const session = await requireSession("org:manage");
+    assertActiveOrganizationForMutation(session.organizationStatus, "API token revocation");
     const { searchParams } = new URL(req.url);
     const id = searchParams.get("id");
     if (!id) {

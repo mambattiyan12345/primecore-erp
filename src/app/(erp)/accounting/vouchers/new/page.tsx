@@ -3,12 +3,13 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Decimal from "decimal.js";
-import { CheckCircle2, AlertCircle, Plus, Trash2 } from "lucide-react";
+import { CheckCircle2, AlertCircle, Plus, RotateCcw, Trash2 } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, Input, Select, Badge } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { PageHeader } from "@/components/shared/PageHeader";
+import { AccountingAdvisorBanner } from "@/components/shared/AccountingAdvisorBanner";
 import { useErp } from "@/components/layout/ErpContext";
 import { buildTaxSnapshot } from "@/lib/tax/snapshot";
 import { TAX_REGIMES } from "@/lib/tax/regimes";
@@ -18,6 +19,8 @@ interface AccountOption {
   id: string;
   code: string;
   name: string;
+  isBankOrCash?: boolean;
+  group?: { nature?: string };
 }
 
 interface CostCentreOption {
@@ -67,6 +70,7 @@ function VoucherFormInner() {
   const [loadingVoucher, setLoadingVoucher] = useState(Boolean(editId));
 
   const [voucherNumber, setVoucherNumber] = useState<string | null>(null);
+  const [voucherStatus, setVoucherStatus] = useState<string | null>(null);
   const [voucherType, setVoucherType] = useState(urlType ?? "JOURNAL");
   const [entryMode, setEntryMode] = useState<"STANDARD" | "OPTIONAL" | "MEMORANDUM" | "REVERSING" | "POST_DATED">("STANDARD");
   const [postingDate, setPostingDate] = useState(new Date().toISOString().slice(0, 10));
@@ -80,6 +84,7 @@ function VoucherFormInner() {
     { accountId: "", costCentreId: "", debitAmount: "1000.00", creditAmount: "0", narration: "" },
     { accountId: "", costCentreId: "", debitAmount: "0", creditAmount: "1000.00", narration: "" },
   ]);
+  const [originalPostedLines, setOriginalPostedLines] = useState<EditableLine[] | null>(null);
 
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -142,6 +147,7 @@ function VoucherFormInner() {
         if (!active || !d.voucher) return;
         const v = d.voucher;
         setVoucherNumber(v.voucherNumber);
+        setVoucherStatus(v.status ?? null);
         setVoucherType(v.voucherType);
         setEntryMode(v.entryMode ?? "STANDARD");
         setPostingDate(v.postingDate.slice(0, 10));
@@ -149,23 +155,23 @@ function VoucherFormInner() {
         setExchangeRate(v.exchangeRate);
         setNarration(v.narration ?? "");
         if (Array.isArray(v.lines) && v.lines.length >= 2) {
-          setLines(
-            v.lines.map(
-              (l: {
-                account: { id: string };
-                costCentre: { id: string } | null;
-                debitAmount: string;
-                creditAmount: string;
-                narration: string | null;
-              }) => ({
-                accountId: l.account.id,
-                costCentreId: l.costCentre?.id ?? "",
-                debitAmount: Number(l.debitAmount).toFixed(2),
-                creditAmount: Number(l.creditAmount).toFixed(2),
-                narration: l.narration ?? "",
-              })
-            )
+          const mappedLines: EditableLine[] = v.lines.map(
+            (l: {
+              account: { id: string };
+              costCentre: { id: string } | null;
+              debitAmount: string;
+              creditAmount: string;
+              narration: string | null;
+            }) => ({
+              accountId: l.account.id,
+              costCentreId: l.costCentre?.id ?? "",
+              debitAmount: new Decimal(l.debitAmount || "0").toFixed(2),
+              creditAmount: new Decimal(l.creditAmount || "0").toFixed(2),
+              narration: l.narration ?? "",
+            })
           );
+          setLines(mappedLines);
+          setOriginalPostedLines(mappedLines);
         }
       })
       .catch(() => {
@@ -286,6 +292,97 @@ function VoucherFormInner() {
     }
   }, [editId, postingDate, narration, entryMode, lines, voucherType, currencyCode, exchangeRate, taxPreview, router]);
 
+  const [reversing, setReversing] = useState(false);
+
+  const handleCreateReversalVoucher = useCallback(async () => {
+    const sourceLines = originalPostedLines && originalPostedLines.length >= 2 ? originalPostedLines : lines;
+    if (!editId || sourceLines.length < 2) return;
+    setError(null);
+    setReversing(true);
+    try {
+      const reversedLines = sourceLines.map((l) => ({
+        accountId: l.accountId,
+        costCentreId: l.costCentreId || null,
+        debitAmount: l.creditAmount || "0",
+        creditAmount: l.debitAmount || "0",
+        narration: l.narration
+          ? `Reversal: ${l.narration}`
+          : `Reversal of ${voucherNumber ?? editId}`,
+      }));
+      const res = await fetch("/api/accounting/vouchers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          voucherType: "JOURNAL",
+          entryMode: "STANDARD",
+          postingDate: new Date().toISOString().slice(0, 10),
+          referenceNumber: voucherNumber ?? undefined,
+          currencyCode,
+          exchangeRate,
+          narration: `Reversal of ${voucherNumber ?? editId}${narration ? ` — ${narration}` : ""}`,
+          postImmediately: true,
+          lines: reversedLines,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error ?? "Failed to create reversal voucher");
+        return;
+      }
+      router.push("/accounting/vouchers");
+      router.refresh();
+    } catch {
+      setError("Network error creating reversal voucher");
+    } finally {
+      setReversing(false);
+    }
+  }, [editId, originalPostedLines, lines, voucherNumber, currencyCode, exchangeRate, narration, router]);
+
+  const accountMap = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
+
+  const advisoryPayload = useMemo(
+    () => ({
+      voucherType,
+      entryMode,
+      postingDate,
+      narration,
+      voucherStatus: voucherStatus ?? undefined,
+      isEditingExisting: Boolean(editId),
+      lines: lines.map((l) => {
+        const acc = accountMap.get(l.accountId);
+        return {
+          accountId: l.accountId,
+          accountCode: acc?.code,
+          accountName: acc?.name,
+          nature: acc?.group?.nature,
+          isBankOrCash: acc?.isBankOrCash,
+          debitAmount: l.debitAmount || "0",
+          creditAmount: l.creditAmount || "0",
+        };
+      }),
+    }),
+    [voucherType, entryMode, postingDate, narration, voucherStatus, editId, lines, accountMap]
+  );
+
+  const handleApplyAdvisorFix = useCallback(
+    (patch: Record<string, unknown>) => {
+      if (patch.action === "CREATE_REVERSAL") {
+        void handleCreateReversalVoucher();
+        return;
+      }
+      if (typeof patch.voucherType === "string" && !editId) {
+        setVoucherType(patch.voucherType);
+      }
+      if (typeof patch.entryMode === "string") {
+        setEntryMode(patch.entryMode as typeof entryMode);
+      }
+      if (typeof patch.narration === "string") {
+        setNarration(patch.narration);
+      }
+    },
+    [editId, handleCreateReversalVoucher]
+  );
+
   const allLinesHaveAccount = useMemo(
     () => lines.every((l) => Boolean(l.accountId)),
     [lines]
@@ -358,6 +455,18 @@ function VoucherFormInner() {
         description="Enter moves to next field · Ctrl+A accepts · Ctrl+L Optional · Ctrl+T Post-Dated · Alt+R repeats narration."
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            {editId && voucherStatus === "POSTED" && (
+              <Button
+                type="button"
+                size="sm"
+                variant="default"
+                disabled={reversing || isHydrating}
+                onClick={handleCreateReversalVoucher}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                {reversing ? "Reversing..." : "Create Reversal Voucher"}
+              </Button>
+            )}
             {entryMode !== "STANDARD" && (
               <Badge variant="warning" dot>
                 {entryMode
@@ -380,6 +489,13 @@ function VoucherFormInner() {
             </Badge>
           </div>
         }
+      />
+
+      {/* Live CA, Tax & Legal Advisory Banner */}
+      <AccountingAdvisorBanner
+        context="VOUCHER"
+        payload={advisoryPayload}
+        onApplyFix={handleApplyAdvisorFix}
       />
 
       {/* Uniformly Aligned Header Card */}
@@ -715,6 +831,17 @@ function VoucherFormInner() {
         <Button type="button" variant="outline" onClick={() => router.back()}>
           Cancel
         </Button>
+        {editId && voucherStatus === "POSTED" && (
+          <Button
+            type="button"
+            variant="secondary"
+            disabled={reversing || isHydrating}
+            onClick={handleCreateReversalVoucher}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            {reversing ? "Creating Reversal..." : "Create Reversal Voucher"}
+          </Button>
+        )}
         <Button type="button" disabled={!canSubmit} onClick={submitVoucher}>
           {submitting
             ? "Saving..."

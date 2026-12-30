@@ -1,14 +1,16 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { Inbox, Plus, Printer, Trash2 } from "lucide-react";
+import { Bell, Inbox, Layers, Plus, Printer, Trash2 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Field, Input, Select, Badge } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { SlideOver } from "@/components/ui/slide-over";
+import { Modal } from "@/components/ui/modal";
 import { TableSkeleton } from "@/components/ui/skeleton";
 import { PageHeader } from "@/components/shared/PageHeader";
+import { AccountingAdvisorBanner } from "@/components/shared/AccountingAdvisorBanner";
 import { useErp } from "@/components/layout/ErpContext";
 import { d, formatCurrency, roundMoney } from "@/lib/decimal";
 import { TAX_REGIMES } from "@/lib/tax/regimes";
@@ -17,6 +19,10 @@ interface PartyOption {
   id: string;
   code: string;
   name: string;
+  taxId?: string | null;
+  placeOfSupply?: string | null;
+  paymentTermsDays?: number;
+  creditLimit?: string;
 }
 
 interface AccountOption {
@@ -40,6 +46,10 @@ interface SalesDocRow {
   orderNumber?: string;
   challanNumber?: string;
   invoiceNumber?: string;
+  invoiceKind?: "STANDARD" | "RETAINER" | "PROGRESS";
+  invoiceDate?: string;
+  dueDate?: string;
+  subtotal?: string;
   creditNoteNumber?: string;
   receiptNumber?: string;
   customerId?: string;
@@ -47,9 +57,22 @@ interface SalesDocRow {
   balanceDue?: string;
   amountReceived?: string;
   status: string;
+  taxSnapshotJson?: {
+    supplyType?: string;
+    isReverseCharge?: boolean;
+    retainerAppliedTotal?: string;
+    dunningHistory?: Array<{ sentAt?: string }>;
+  } | null;
   customer: { id: string; name: string };
   voucher?: { voucherNumber: string } | null;
   lines?: DocLine[];
+}
+
+function addDaysIso(dateIso: string, days: number): string {
+  const dt = new Date(`${dateIso.slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(dt.getTime())) return dateIso;
+  dt.setUTCDate(dt.getUTCDate() + Math.max(0, Math.trunc(days)));
+  return dt.toISOString().slice(0, 10);
 }
 
 type O2cTab = "INVOICES" | "QUOTES" | "ORDERS" | "CHALLANS" | "CREDIT_NOTES" | "PAYMENTS";
@@ -131,6 +154,11 @@ export default function O2cInvoicesPage() {
   const [tab, setTab] = useState<O2cTab>("INVOICES");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [docKind, setDocKind] = useState<DocKind>("INVOICE");
+  const [invoiceKind, setInvoiceKind] = useState<"STANDARD" | "RETAINER" | "PROGRESS">("STANDARD");
+  const [invoiceDate, setInvoiceDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [dueDate, setDueDate] = useState(() => addDaysIso(new Date().toISOString().slice(0, 10), 30));
+  const [supplyType, setSupplyType] = useState<string>("AUTO");
+  const [isReverseCharge, setIsReverseCharge] = useState(false);
   const [customerId, setCustomerId] = useState("");
   const [lines, setLines] = useState<DocLine[]>([
     {
@@ -145,10 +173,19 @@ export default function O2cInvoicesPage() {
 
   const [receivableAccountId, setReceivableAccountId] = useState("");
   const [revenueAccountId, setRevenueAccountId] = useState("");
+  const [retainerLiabilityAccountId, setRetainerLiabilityAccountId] = useState("");
   const [outputTaxAccountId, setOutputTaxAccountId] = useState("");
   const [bankAccountId, setBankAccountId] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [remindingId, setRemindingId] = useState<string | null>(null);
+
+  // Apply Retainer modal state
+  const [applyTargetInvoice, setApplyTargetInvoice] = useState<SalesDocRow | null>(null);
+  const [selectedRetainerId, setSelectedRetainerId] = useState("");
+  const [retainerApplyAmount, setRetainerApplyAmount] = useState("");
+  const [applyingRetainer, setApplyingRetainer] = useState(false);
 
   async function load() {
     setLoading(true);
@@ -169,6 +206,10 @@ export default function O2cInvoicesPage() {
         const findCode = (c: string) => accs.find((a) => a.code === c)?.id ?? accs[0]?.id ?? "";
         if (!receivableAccountId) setReceivableAccountId(findCode("1100"));
         if (!revenueAccountId) setRevenueAccountId(findCode("4000"));
+        if (!retainerLiabilityAccountId) {
+          const acc2220 = accs.find((a) => a.code === "2220")?.id ?? "";
+          setRetainerLiabilityAccountId(acc2220);
+        }
         if (!outputTaxAccountId) setOutputTaxAccountId(findCode("2100"));
         if (!bankAccountId) setBankAccountId(findCode("1010"));
       }
@@ -191,6 +232,32 @@ export default function O2cInvoicesPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Honor ?kind=RETAINER from TopBar Global Quick-Create (+)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("kind") === "RETAINER") {
+      setDocKind("INVOICE");
+      setInvoiceKind("RETAINER");
+      setDrawerOpen(true);
+      window.history.replaceState({}, "", "/sales/invoices");
+    }
+  }, []);
+
+  const selectedCustomer = useMemo(
+    () => customers.find((c) => c.id === customerId) ?? null,
+    [customers, customerId]
+  );
+
+  // Auto-compute dueDate whenever customer or invoiceDate changes
+  useEffect(() => {
+    const terms = selectedCustomer?.paymentTermsDays ?? 30;
+    setDueDate(addDaysIso(invoiceDate, terms));
+  }, [selectedCustomer?.id, selectedCustomer?.paymentTermsDays, invoiceDate]);
+
+  const isZeroTaxSupply = ["EXPWOP", "SEZWOP", "EXEMPT", "NIL_RATED", "NON_GST"].includes(
+    supplyType
+  );
+
   const lineSummary = useMemo(() => {
     const safeD = (v: string) => {
       try {
@@ -204,7 +271,7 @@ export default function O2cInvoicesPage() {
     for (const l of lines) {
       const qty = safeD(l.quantity);
       const price = safeD(l.unitPrice);
-      const rate = safeD(l.taxRatePct);
+      const rate = isZeroTaxSupply || isReverseCharge ? d(0) : safeD(l.taxRatePct);
       const lineSub = qty.times(price);
       subtotal = subtotal.plus(lineSub);
       if (docKind !== "CHALLAN") {
@@ -218,7 +285,63 @@ export default function O2cInvoicesPage() {
       tax: taxRounded.toFixed(2),
       total: subRounded.plus(taxRounded).toFixed(2),
     };
-  }, [lines, docKind]);
+  }, [lines, docKind, isZeroTaxSupply, isReverseCharge]);
+
+  const salesAdvisoryPayload = useMemo(
+    () => ({
+      docKind,
+      invoiceKind,
+      customerId,
+      buyerGstin: selectedCustomer?.taxId ?? null,
+      buyerName: selectedCustomer?.name ?? null,
+      placeOfSupply: selectedCustomer?.placeOfSupply ?? null,
+      isInterState,
+      isReverseCharge,
+      supplyType: supplyType === "AUTO" ? undefined : supplyType,
+      invoiceDate,
+      dueDate,
+      paymentTermsDays: selectedCustomer?.paymentTermsDays,
+      creditLimit: selectedCustomer?.creditLimit,
+      lines,
+      subtotal: lineSummary.subtotal,
+      taxTotal: lineSummary.tax,
+      grandTotal: lineSummary.total,
+    }),
+    [
+      docKind,
+      invoiceKind,
+      customerId,
+      selectedCustomer,
+      isInterState,
+      isReverseCharge,
+      supplyType,
+      invoiceDate,
+      dueDate,
+      lines,
+      lineSummary,
+    ]
+  );
+
+  const handleApplySalesAdvisorFix = useCallback((patch: Record<string, unknown>) => {
+    if (typeof patch.isInterState === "boolean") setIsInterState(patch.isInterState);
+    if (typeof patch.supplyType === "string") setSupplyType(patch.supplyType);
+  }, []);
+
+  const availableRetainersByCustomer = useMemo(() => {
+    const map = new Map<string, Array<{ inv: SalesDocRow; remaining: string }>>();
+    for (const inv of invoices) {
+      if (inv.invoiceKind !== "RETAINER" || inv.status === "CANCELLED") continue;
+      const applied = d(inv.taxSnapshotJson?.retainerAppliedTotal ?? "0");
+      const sub = d(inv.subtotal ?? inv.grandTotal ?? "0");
+      const rem = roundMoney(sub.minus(applied), 2);
+      if (rem.gt(0)) {
+        const list = map.get(inv.customer.id) ?? [];
+        list.push({ inv, remaining: rem.toFixed(2) });
+        map.set(inv.customer.id, list);
+      }
+    }
+    return map;
+  }, [invoices]);
 
   function openNewDrawer(preferredKind?: DocKind) {
     setError(null);
@@ -237,13 +360,17 @@ export default function O2cInvoicesPage() {
           ? {
               kind: "INVOICE",
               customerId,
-              invoiceDate: today,
-              dueDate: today,
+              invoiceKind,
+              invoiceDate,
+              dueDate,
               currencyCode: organization.baseCurrencyCode,
               exchangeRate: "1",
               isInterState,
+              isReverseCharge,
+              supplyType: activeTaxRegime === "INDIA_GST" && supplyType !== "AUTO" ? supplyType : undefined,
               receivableAccountId,
               revenueAccountId,
+              retainerLiabilityAccountId: retainerLiabilityAccountId || undefined,
               outputTaxAccountId,
               lines,
             }
@@ -254,6 +381,9 @@ export default function O2cInvoicesPage() {
               noteDate: today,
               currencyCode: organization.baseCurrencyCode,
               exchangeRate: "1",
+              isInterState,
+              isReverseCharge,
+              supplyType: activeTaxRegime === "INDIA_GST" && supplyType !== "AUTO" ? supplyType : undefined,
               receivableAccountId,
               revenueAccountId,
               outputTaxAccountId,
@@ -278,6 +408,7 @@ export default function O2cInvoicesPage() {
               currencyCode: organization.baseCurrencyCode,
               exchangeRate: "1",
               isInterState,
+              supplyType: activeTaxRegime === "INDIA_GST" && supplyType !== "AUTO" ? supplyType : undefined,
               lines,
             }
           : {
@@ -287,6 +418,7 @@ export default function O2cInvoicesPage() {
               currencyCode: organization.baseCurrencyCode,
               exchangeRate: "1",
               isInterState,
+              supplyType: activeTaxRegime === "INDIA_GST" && supplyType !== "AUTO" ? supplyType : undefined,
               lines,
             };
 
@@ -387,7 +519,6 @@ export default function O2cInvoicesPage() {
         customerId: o.customer.id,
         salesOrderId: o.id,
         invoiceDate: today,
-        dueDate: today,
         currencyCode: organization.baseCurrencyCode,
         exchangeRate: "1",
         receivableAccountId,
@@ -407,6 +538,7 @@ export default function O2cInvoicesPage() {
 
   async function handleCollectPayment(inv: SalesDocRow) {
     setError(null);
+    setNotice(null);
     const res = await fetch("/api/sales/documents", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -426,7 +558,78 @@ export default function O2cInvoicesPage() {
       setError(data.error ?? "Failed to record receipt");
       return;
     }
+    setNotice(`Recorded payment for ${inv.invoiceNumber}.`);
     await load();
+  }
+
+  async function handleSendReminder(inv: SalesDocRow) {
+    setError(null);
+    setNotice(null);
+    setRemindingId(inv.id);
+    try {
+      const res = await fetch("/api/sales/dunning", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "SEND_REMINDER", invoiceId: inv.id }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error ?? "Failed to send payment reminder.");
+        return;
+      }
+      setNotice(
+        `Reminder #${data.reminder.reminderCount} logged for ${data.reminder.invoiceNumber} (${data.reminder.customerName}).`
+      );
+      await load();
+    } finally {
+      setRemindingId(null);
+    }
+  }
+
+  function openApplyRetainerModal(inv: SalesDocRow) {
+    const options = availableRetainersByCustomer.get(inv.customer.id) ?? [];
+    if (options.length === 0) return;
+    setApplyTargetInvoice(inv);
+    setSelectedRetainerId(options[0].inv.id);
+    const maxApply = d(options[0].remaining).lt(d(inv.balanceDue ?? "0"))
+      ? options[0].remaining
+      : d(inv.balanceDue ?? "0").toFixed(2);
+    setRetainerApplyAmount(maxApply);
+  }
+
+  async function handleApplyRetainerSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!applyTargetInvoice || !selectedRetainerId) return;
+    setApplyingRetainer(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/sales/documents", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "APPLY_RETAINER",
+          retainerInvoiceId: selectedRetainerId,
+          targetInvoiceId: applyTargetInvoice.id,
+          amountToApply: retainerApplyAmount,
+          applyDate: new Date().toISOString().slice(0, 10),
+          receivableAccountId: receivableAccountId || undefined,
+          retainerLiabilityAccountId: retainerLiabilityAccountId || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error ?? "Failed to apply retainer.");
+        return;
+      }
+      setApplyTargetInvoice(null);
+      setNotice(
+        `Applied retainer (${formatCurrency(data.appliedAmount, organization.baseCurrencyCode)}) to ${applyTargetInvoice.invoiceNumber} via Dr 2220 / Cr AR journal voucher.`
+      );
+      await load();
+    } finally {
+      setApplyingRetainer(false);
+    }
   }
 
   const tabs: Array<{ key: O2cTab; label: string; count: number }> = [
@@ -442,12 +645,31 @@ export default function O2cInvoicesPage() {
     <div className="space-y-5">
       <PageHeader
         title="Sales & Order-to-Cash"
-        description={`${regimeMeta.label} · Auto-posts Sales, Credit Note, and Receipt vouchers to the general ledger.`}
+        description={`${regimeMeta.label} · Tax Invoices, Retainer Invoices (2220), Export LUT, Bill of Supply, Outward RCM & Automated Payment Reminders.`}
         actions={
-          <Button size="sm" onClick={() => openNewDrawer()}>
-            <Plus className="h-3.5 w-3.5" />
-            New {DOC_KIND_LABEL[TAB_TO_DOC_KIND[tab]]}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setInvoiceKind("RETAINER");
+                openNewDrawer("INVOICE");
+              }}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              New Retainer Invoice
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => {
+                setInvoiceKind("STANDARD");
+                openNewDrawer();
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              New {DOC_KIND_LABEL[TAB_TO_DOC_KIND[tab]]}
+            </Button>
+          </div>
         }
       />
 
@@ -459,6 +681,22 @@ export default function O2cInvoicesPage() {
           {error}
         </div>
       )}
+
+      {notice && (
+        <div
+          role="status"
+          className="rounded-md border border-emerald-600/25 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300"
+        >
+          {notice}
+        </div>
+      )}
+
+      <AccountingAdvisorBanner
+        context="SALES_INVOICE"
+        payload={salesAdvisoryPayload}
+        enableServerEnrichment={!drawerOpen}
+        onApplyFix={handleApplySalesAdvisorFix}
+      />
 
       {/* Segmented Pipeline Tabs with Live Record Counts */}
       <div className="flex flex-wrap items-center gap-1.5 border-b border-border pb-3">
@@ -516,10 +754,31 @@ export default function O2cInvoicesPage() {
                     <tbody className="divide-y divide-border/70">
                       {invoices.map((inv) => {
                         const due = Number(inv.balanceDue ?? 0);
+                        const isRetainer = inv.invoiceKind === "RETAINER";
+                        const custRetainers = availableRetainersByCustomer.get(inv.customer.id) ?? [];
+                        const todayIso = new Date().toISOString().slice(0, 10);
+                        const isOverdue =
+                          !isRetainer &&
+                          due > 0 &&
+                          Boolean(inv.dueDate && inv.dueDate.slice(0, 10) < todayIso);
+                        const reminderCount = inv.taxSnapshotJson?.dunningHistory?.length ?? 0;
+                        const invSupply = inv.taxSnapshotJson?.supplyType;
+                        const invRcm = Boolean(inv.taxSnapshotJson?.isReverseCharge);
                         return (
                           <tr key={inv.id} className="transition-colors hover:bg-muted/40">
                             <td className="px-4 py-3 font-mono font-semibold text-foreground">
-                              {inv.invoiceNumber}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span>{inv.invoiceNumber}</span>
+                                {isRetainer && <Badge variant="secondary">Retainer</Badge>}
+                                {invSupply && !["B2B", "B2CS"].includes(invSupply) && (
+                                  <Badge variant="outline">
+                                    {["EXPWOP", "EXPWP", "SEZWP", "SEZWOP", "B2CL"].includes(invSupply)
+                                      ? invSupply
+                                      : humanizeStatus(invSupply)}
+                                  </Badge>
+                                )}
+                                {invRcm && <Badge variant="warning">RCM</Badge>}
+                              </div>
                             </td>
                             <td className="px-4 py-3 font-medium text-foreground">
                               {inv.customer.name}
@@ -540,12 +799,41 @@ export default function O2cInvoicesPage() {
                               {formatCurrency(inv.balanceDue ?? "0", organization.baseCurrencyCode)}
                             </td>
                             <td className="px-4 py-3">
-                              <Badge variant={statusVariant(inv.status)} dot>
-                                {humanizeStatus(inv.status)}
+                              <Badge variant={statusVariant(isOverdue ? "OVERDUE" : inv.status)} dot>
+                                {isOverdue ? "Overdue" : humanizeStatus(inv.status)}
                               </Badge>
                             </td>
                             <td className="px-4 py-3 text-right">
-                              <div className="inline-flex items-center justify-end gap-1.5">
+                              <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                {!isRetainer && due > 0 && custRetainers.length > 0 && (
+                                  <Button
+                                    size="xs"
+                                    variant="secondary"
+                                    onClick={() => openApplyRetainerModal(inv)}
+                                  >
+                                    Apply Retainer
+                                  </Button>
+                                )}
+                                {due > 0 && !isRetainer && (
+                                  <Button
+                                    size="xs"
+                                    variant="outline"
+                                    disabled={remindingId === inv.id}
+                                    onClick={() => handleSendReminder(inv)}
+                                    title={
+                                      reminderCount > 0
+                                        ? `${reminderCount} reminder(s) previously sent`
+                                        : "Send payment reminder (Zoho Dunning)"
+                                    }
+                                  >
+                                    <Bell className="h-3 w-3" />
+                                    {remindingId === inv.id
+                                      ? "Sending..."
+                                      : reminderCount > 0
+                                        ? `Remind (${reminderCount})`
+                                        : "Send Reminder"}
+                                  </Button>
+                                )}
                                 {due > 0 && (
                                   <Button
                                     size="xs"
@@ -824,7 +1112,13 @@ export default function O2cInvoicesPage() {
             </div>
           )}
 
-          <div className="grid gap-4 sm:grid-cols-2">
+          <AccountingAdvisorBanner
+            context="SALES_INVOICE"
+            payload={salesAdvisoryPayload}
+            onApplyFix={handleApplySalesAdvisorFix}
+          />
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field label="Document Type" htmlFor="o2c-kind" required>
               <Select
                 id="o2c-kind"
@@ -848,22 +1142,99 @@ export default function O2cInvoicesPage() {
                 {customers.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.code} — {c.name}
+                    {c.paymentTermsDays ? ` (Net ${c.paymentTermsDays}d)` : ""}
                   </option>
                 ))}
               </Select>
             </Field>
+
+            {docKind === "INVOICE" && (
+              <>
+                <Field label="Invoice Classification" htmlFor="o2c-inv-kind">
+                  <Select
+                    id="o2c-inv-kind"
+                    value={invoiceKind}
+                    onChange={(e) =>
+                      setInvoiceKind(e.target.value as "STANDARD" | "RETAINER" | "PROGRESS")
+                    }
+                  >
+                    <option value="STANDARD">Standard Tax Invoice (Cr Revenue 4000)</option>
+                    <option value="RETAINER">Retainer / Advance Invoice (Cr Liability 2220)</option>
+                    <option value="PROGRESS">Progress / Milestone Invoice</option>
+                  </Select>
+                </Field>
+
+                {activeTaxRegime === "INDIA_GST" && (
+                  <Field label="GST Supply Type (GSTR-1 / Print Header)" htmlFor="o2c-supply-type">
+                    <Select
+                      id="o2c-supply-type"
+                      value={supplyType}
+                      onChange={(e) => setSupplyType(e.target.value)}
+                    >
+                      <option value="AUTO">Auto-Detect (B2B / B2CL &gt; 1L / B2CS)</option>
+                      <option value="B2B">B2B — Regular Taxable Supply</option>
+                      <option value="B2C">B2C — Unregistered Consumer (Auto B2CL / B2CS)</option>
+                      <option value="EXPWOP">EXPWOP — Export Under LUT (0% IGST)</option>
+                      <option value="EXPWP">EXPWP — Export With Payment of IGST</option>
+                      <option value="SEZWOP">SEZWOP — SEZ Supply Under LUT (0% IGST)</option>
+                      <option value="SEZWP">SEZWP — SEZ Supply With IGST</option>
+                      <option value="EXEMPT">EXEMPT — Exempt Supply (Bill of Supply)</option>
+                      <option value="NIL_RATED">NIL_RATED — Nil-Rated Supply (Bill of Supply)</option>
+                    </Select>
+                  </Field>
+                )}
+
+                <Field label="Invoice Date" htmlFor="o2c-inv-date">
+                  <Input
+                    id="o2c-inv-date"
+                    type="date"
+                    value={invoiceDate}
+                    onChange={(e) => setInvoiceDate(e.target.value)}
+                    className="font-mono tabular-nums"
+                  />
+                </Field>
+
+                <Field
+                  label={`Due Date (Auto: Net ${selectedCustomer?.paymentTermsDays ?? 30}d)`}
+                  htmlFor="o2c-due-date"
+                >
+                  <Input
+                    id="o2c-due-date"
+                    type="date"
+                    value={dueDate}
+                    onChange={(e) => setDueDate(e.target.value)}
+                    className="font-mono tabular-nums"
+                  />
+                </Field>
+              </>
+            )}
           </div>
 
-          {activeTaxRegime === "INDIA_GST" && (
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
-              <input
-                type="checkbox"
-                checked={isInterState}
-                onChange={(e) => setIsInterState(e.target.checked)}
-                className="h-3.5 w-3.5 rounded border-input accent-primary"
-              />
-              <span>Inter-State Supply (Apply IGST instead of CGST + SGST)</span>
-            </label>
+          {(activeTaxRegime === "INDIA_GST" || activeTaxRegime === "UK_EU_VAT") && (
+            <div className="flex flex-wrap items-center gap-5 text-xs text-foreground">
+              {activeTaxRegime === "INDIA_GST" && (
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={isInterState}
+                    onChange={(e) => setIsInterState(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-input accent-primary"
+                  />
+                  <span>Inter-State Supply (IGST)</span>
+                </label>
+              )}
+              {docKind === "INVOICE" && (
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={isReverseCharge}
+                    onChange={(e) => setIsReverseCharge(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-input accent-primary"
+                  />
+                  <span>Outward Reverse Charge (RCM — Recipient Pays Tax)</span>
+                </label>
+              )}
+            </div>
           )}
 
           <div className="space-y-2.5">
@@ -1032,6 +1403,76 @@ export default function O2cInvoicesPage() {
           </div>
         </form>
       </SlideOver>
+
+      {/* Apply Customer Retainer Liability (2220) to Final Invoice Modal */}
+      <Modal
+        open={Boolean(applyTargetInvoice)}
+        onClose={() => setApplyTargetInvoice(null)}
+        title={`Apply Retainer to ${applyTargetInvoice?.invoiceNumber ?? ""}`}
+        description="Posts Dr 2220 Customer Advances / Retainer Liability -> Cr Accounts Receivable and reduces invoice balance."
+      >
+        {applyTargetInvoice && (
+          <form onSubmit={handleApplyRetainerSubmit} className="space-y-4">
+            <Field label="Source Retainer Invoice" htmlFor="apply-ret-select" required>
+              <Select
+                id="apply-ret-select"
+                value={selectedRetainerId}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setSelectedRetainerId(nextId);
+                  const found = (
+                    availableRetainersByCustomer.get(applyTargetInvoice.customer.id) ?? []
+                  ).find((r) => r.inv.id === nextId);
+                  if (found) {
+                    const maxVal = d(found.remaining).lt(d(applyTargetInvoice.balanceDue ?? "0"))
+                      ? found.remaining
+                      : d(applyTargetInvoice.balanceDue ?? "0").toFixed(2);
+                    setRetainerApplyAmount(maxVal);
+                  }
+                }}
+              >
+                {(availableRetainersByCustomer.get(applyTargetInvoice.customer.id) ?? []).map(
+                  ({ inv, remaining }) => (
+                    <option key={inv.id} value={inv.id}>
+                      {inv.invoiceNumber} — Unapplied:{" "}
+                      {formatCurrency(remaining, organization.baseCurrencyCode)}
+                    </option>
+                  )
+                )}
+              </Select>
+            </Field>
+            <Field
+              label={`Amount to Apply (Max Balance Due: ${formatCurrency(
+                applyTargetInvoice.balanceDue ?? "0",
+                organization.baseCurrencyCode
+              )})`}
+              htmlFor="apply-ret-amount"
+              required
+            >
+              <Input
+                id="apply-ret-amount"
+                value={retainerApplyAmount}
+                onChange={(e) => setRetainerApplyAmount(e.target.value)}
+                className="text-right font-mono tabular-nums"
+                required
+              />
+            </Field>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setApplyTargetInvoice(null)}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" size="sm" disabled={applyingRetainer}>
+                {applyingRetainer ? "Applying..." : "Apply Retainer (Dr 2220 / Cr AR)"}
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
     </div>
   );
 }

@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { SlideOver } from "@/components/ui/slide-over";
 import { Skeleton } from "@/components/ui/skeleton";
 import { PageHeader } from "@/components/shared/PageHeader";
+import { AccountingAdvisorBanner } from "@/components/shared/AccountingAdvisorBanner";
 import {
   formatDateShort,
   formatDateTimeShort,
@@ -78,6 +79,8 @@ export default function LockingAuditPage() {
   const [fyCode, setFyCode] = useState("FY2027-28");
   const [fyStart, setFyStart] = useState("2027-04-01");
   const [fyEnd, setFyEnd] = useState("2028-03-31");
+  const [expandedFyId, setExpandedFyId] = useState<string | null>(null);
+  const [fyActionBusy, setFyActionBusy] = useState<string | null>(null);
 
   const [legalName, setLegalName] = useState("");
   const [gstin, setGstin] = useState("");
@@ -155,11 +158,12 @@ export default function LockingAuditPage() {
           templatePrefsJson: { watermarkText, footerTerms },
         }),
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setProfileNotice("Organization profile & print template preferences saved.");
       } else {
         setProfileError(true);
-        setProfileNotice("Failed to save profile.");
+        setProfileNotice(data.error ?? "Failed to save profile.");
       }
       await load();
     } finally {
@@ -169,13 +173,22 @@ export default function LockingAuditPage() {
 
   async function handleCreateFy(e: React.FormEvent) {
     e.preventDefault();
+    setProfileNotice(null);
+    setProfileError(false);
     setSubmitting(true);
     try {
-      await fetch("/api/organization/fiscal-years", {
+      const res = await fetch("/api/organization/fiscal-years", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code: fyCode, startDate: fyStart, endDate: fyEnd }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setProfileError(true);
+        setProfileNotice(data.error ?? "Failed to create fiscal year.");
+        return;
+      }
+      setProfileNotice(`Created fiscal year ${fyCode} with monthly periods.`);
       setFyDrawerOpen(false);
       await load();
     } finally {
@@ -185,9 +198,11 @@ export default function LockingAuditPage() {
 
   async function handleLock(e: React.FormEvent) {
     e.preventDefault();
+    setProfileNotice(null);
+    setProfileError(false);
     setSubmitting(true);
     try {
-      await fetch("/api/governance/locks", {
+      const res = await fetch("/api/governance/locks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -199,6 +214,13 @@ export default function LockingAuditPage() {
           reason,
         }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setProfileError(true);
+        setProfileNotice(data.error ?? "Failed to apply lock.");
+        return;
+      }
+      setProfileNotice(`Applied ${humanizeEnum(scopeType)} lock with MCA EditLog entry.`);
       setLockDrawerOpen(false);
       await load();
     } finally {
@@ -207,12 +229,72 @@ export default function LockingAuditPage() {
   }
 
   async function handleUnlock(lockId: string) {
-    await fetch("/api/governance/locks", {
+    setProfileNotice(null);
+    setProfileError(false);
+    const res = await fetch("/api/governance/locks", {
       method: "DELETE",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ lockId, reason: "Reopened by authorized administrator" }),
     });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setProfileError(true);
+      setProfileNotice(data.error ?? "Failed to release lock.");
+      return;
+    }
+    setProfileNotice("Lock released and logged to MCA EditLog.");
     await load();
+  }
+
+  async function handleToggleFiscalYearClose(fy: FiscalYearItem) {
+    setFyActionBusy(fy.id);
+    setProfileNotice(null);
+    setProfileError(false);
+    try {
+      const res = await fetch("/api/organization/fiscal-years", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fiscalYearId: fy.id, isClosed: !fy.isClosed }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setProfileError(true);
+        setProfileNotice(data.error ?? "Failed to update fiscal year status.");
+        return;
+      }
+      setProfileNotice(
+        `${fy.code} ${!fy.isClosed ? "closed" : "reopened"} and logged to permanent MCA EditLog.`
+      );
+      await load();
+    } finally {
+      setFyActionBusy(null);
+    }
+  }
+
+  async function handlePeriodStatusChange(
+    periodIdToUpdate: string,
+    status: "OPEN" | "SOFT_LOCKED" | "CLOSED"
+  ) {
+    setFyActionBusy(periodIdToUpdate);
+    setProfileNotice(null);
+    setProfileError(false);
+    try {
+      const res = await fetch("/api/organization/fiscal-years", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ periodId: periodIdToUpdate, status }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setProfileError(true);
+        setProfileNotice(data.error ?? "Failed to update period status.");
+        return;
+      }
+      setProfileNotice(`Updated period status to ${humanizeEnum(status)} with EditLog audit entry.`);
+      await load();
+    } finally {
+      setFyActionBusy(null);
+    }
   }
 
   return (
@@ -246,6 +328,16 @@ export default function LockingAuditPage() {
           {profileNotice}
         </div>
       )}
+
+      <AccountingAdvisorBanner
+        context="FISCAL_YEAR_CLOSE"
+        payload={{
+          fiscalYearCode: fiscalYears[0]?.code,
+          isClosed: fiscalYears[0]?.isClosed,
+          openPeriodsCount:
+            fiscalYears[0]?.periods.filter((p) => p.status === "OPEN").length ?? undefined,
+        }}
+      />
 
       <Card>
         <CardHeader>
@@ -345,23 +437,91 @@ export default function LockingAuditPage() {
             ) : fiscalYears.length === 0 ? (
               <p className="text-xs text-muted-foreground">No fiscal years configured.</p>
             ) : (
-              fiscalYears.map((fy) => (
-                <div
-                  key={fy.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-3 py-2.5 text-xs"
-                >
-                  <div>
-                    <span className="font-mono font-semibold text-foreground">{fy.code}</span>
-                    <div className="text-[11px] text-muted-foreground">
-                      {formatDateShort(fy.startDate)} → {formatDateShort(fy.endDate)} ·{" "}
-                      {fy.periods.length} periods
+              fiscalYears.map((fy) => {
+                const isExpanded = expandedFyId === fy.id;
+                return (
+                  <div
+                    key={fy.id}
+                    className="space-y-2 rounded-md border border-border px-3 py-2.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-mono font-semibold text-foreground">{fy.code}</span>
+                        <div className="text-[11px] text-muted-foreground">
+                          {formatDateShort(fy.startDate)} → {formatDateShort(fy.endDate)} ·{" "}
+                          {fy.periods.length} periods
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant={fy.isClosed ? "destructive" : "success"} dot>
+                          {fy.isClosed ? "Closed" : "Active"}
+                        </Badge>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={fyActionBusy === fy.id}
+                          onClick={() => handleToggleFiscalYearClose(fy)}
+                        >
+                          {fy.isClosed ? (
+                            <>
+                              <Unlock className="h-3 w-3" />
+                              Reopen FY
+                            </>
+                          ) : (
+                            <>
+                              <Lock className="h-3 w-3" />
+                              Close FY
+                            </>
+                          )}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => setExpandedFyId(isExpanded ? null : fy.id)}
+                        >
+                          {isExpanded ? "Hide Periods" : "Manage Periods"}
+                        </Button>
+                      </div>
                     </div>
+
+                    {isExpanded && fy.periods.length > 0 && (
+                      <div className="space-y-1.5 border-t border-border/70 pt-2">
+                        {fy.periods.map((p) => (
+                          <div
+                            key={p.id}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded bg-muted/40 px-2.5 py-1.5"
+                          >
+                            <div className="flex items-center gap-2">
+                              <span className="font-medium text-foreground">{p.name}</span>
+                              <Badge variant={statusBadgeVariant(p.status)}>
+                                {humanizeEnum(p.status)}
+                              </Badge>
+                            </div>
+                            <Select
+                              aria-label={`Status for ${p.name}`}
+                              value={p.status}
+                              disabled={fyActionBusy === p.id}
+                              onChange={(e) =>
+                                handlePeriodStatusChange(
+                                  p.id,
+                                  e.target.value as "OPEN" | "SOFT_LOCKED" | "CLOSED"
+                                )
+                              }
+                              className="h-7 w-36 text-[11px]"
+                            >
+                              <option value="OPEN">Open</option>
+                              <option value="SOFT_LOCKED">Soft Locked</option>
+                              <option value="CLOSED">Closed</option>
+                            </Select>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                  <Badge variant={fy.isClosed ? "destructive" : "success"} dot>
-                    {fy.isClosed ? "Closed" : "Active"}
-                  </Badge>
-                </div>
-              ))
+                );
+              })
             )}
           </CardContent>
         </Card>

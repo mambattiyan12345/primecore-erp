@@ -312,30 +312,52 @@ enum PortalPartyRole {
   VENDOR
 }
 
+enum CompanyStatus {
+  ACTIVE
+  SHUT
+  ARCHIVED
+}
+
 // ============================================================================
 // CORE ORGANIZATION, AUTH & GOVERNANCE
 // ============================================================================
 
 model Organization {
-  id               String    @id @default(cuid())
-  name             String
-  legalName        String?
-  baseCurrencyCode String    @default("INR")
-  activeTaxRegime  TaxRegime @default(INDIA_GST)
-  defaultUxMode    UxMode    @default(MODERN)
-  gstin            String?
-  pan              String?
+  id                  String        @id @default(cuid())
+  name                String
+  legalName           String?
+  baseCurrencyCode    String        @default("INR")
+  activeTaxRegime     TaxRegime     @default(INDIA_GST)
+  defaultUxMode       UxMode        @default(MODERN)
+  status              CompanyStatus @default(ACTIVE)
+  shutAt              DateTime?
+  shutById            String?
+  shutReason          String?
+  archivedAt          DateTime?
+  archivedById        String?
+  gstin               String?
+  pan                 String?
+  tan                 String?
+  cin                 String?
   ein                 String?
   vatNumber           String?
   msmeUdyamNumber     String?
+  lutNumber           String?
+  lutValidUntil       DateTime?
+  fyStartMonth        Int           @default(4)
+  booksBeginningFrom  DateTime?
   logoUrl             String?
-  enableEditLogLocked Boolean   @default(true)
+  enableEditLogLocked Boolean       @default(true)
+  featureFlagsJson    Json?
+  uiConfigJson        Json?
   templatePrefsJson   Json?
   addressJson         Json?
-  createdAt           DateTime  @default(now())
-  updatedAt           DateTime  @updatedAt
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
 
   memberships         OrganizationMembership[]
+  groupCompanies      GroupCompany[]
+  groupMemberships    GroupCompanyMember[]
   portalTokens        PortalAccessToken[]
   subscriptionAddons  SubscriptionAddon[]
   coupons             Coupon[]
@@ -1440,6 +1462,7 @@ model VendorBill {
   matchSummaryJson Json?
   taxRegime        TaxRegime
   taxSnapshotJson  Json
+  imsAction        String?
   costCentreId     String?
   voucherId        String?
   createdAt        DateTime            @default(now())
@@ -2998,18 +3021,51 @@ model BackupJob {
 // ============================================================================
 
 model OrganizationMembership {
-  id             String   @id @default(cuid())
-  userId         String
-  organizationId String
-  role           Role     @default(ACCOUNTANT)
-  isDefault      Boolean  @default(false)
-  createdAt      DateTime @default(now())
+  id                String    @id @default(cuid())
+  userId            String
+  organizationId    String
+  role              Role      @default(ACCOUNTANT)
+  isDefault         Boolean   @default(false)
+  lastAccessedAt    DateTime?
+  isOpenInWorkspace Boolean   @default(true)
+  createdAt         DateTime  @default(now())
 
   user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@unique([userId, organizationId])
   @@index([organizationId])
+}
+
+model GroupCompany {
+  id                    String   @id @default(cuid())
+  organizationId        String
+  name                  String
+  reportingCurrencyCode String   @default("INR")
+  description           String?
+  createdById           String?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  members      GroupCompanyMember[]
+
+  @@unique([organizationId, name])
+  @@index([organizationId])
+}
+
+model GroupCompanyMember {
+  id                   String   @id @default(cuid())
+  groupCompanyId       String
+  memberOrganizationId String
+  ownershipPct         Decimal  @default(100) @db.Decimal(6, 2)
+  createdAt            DateTime @default(now())
+
+  groupCompany       GroupCompany @relation(fields: [groupCompanyId], references: [id], onDelete: Cascade)
+  memberOrganization Organization @relation(fields: [memberOrganizationId], references: [id], onDelete: Cascade)
+
+  @@unique([groupCompanyId, memberOrganizationId])
+  @@index([memberOrganizationId])
 }
 
 model PortalAccessToken {
