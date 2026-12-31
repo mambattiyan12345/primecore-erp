@@ -9,6 +9,45 @@ export interface ZohoPartyCsvRow {
   email?: string;
   taxId?: string;
   currencyCode?: string;
+  externalId?: string;
+}
+
+/**
+ * Shared normalizer for both Zoho CSV uploads and Zoho Books OAuth API contacts
+ * so both import paths enforce one consistent set of validation & formatting rules.
+ */
+export function normalizeZohoPartyInput(
+  raw: {
+    code?: string | null;
+    name?: string | null;
+    type?: string | null;
+    email?: string | null;
+    taxId?: string | null;
+    currencyCode?: string | null;
+    externalId?: string | null;
+  },
+  fallbackIndex = 1
+): ZohoPartyCsvRow | null {
+  const name = raw.name?.trim();
+  if (!name) return null;
+  const typeRaw = (raw.type ?? "CUSTOMER").trim().toUpperCase();
+  const partyType: "CUSTOMER" | "VENDOR" = typeRaw.includes("VEND") ? "VENDOR" : "CUSTOMER";
+  const cleanCode =
+    raw.code?.trim() ||
+    (raw.externalId?.trim()
+      ? `ZHO-${raw.externalId.trim().slice(-10)}`
+      : `ZHO-${String(fallbackIndex).padStart(4, "0")}`);
+  const cleanCurrency = (raw.currencyCode?.trim() || "INR").toUpperCase().slice(0, 5);
+
+  return {
+    code: cleanCode,
+    name,
+    partyType,
+    email: raw.email?.trim() || undefined,
+    taxId: raw.taxId?.trim().toUpperCase() || undefined,
+    currencyCode: cleanCurrency,
+    externalId: raw.externalId?.trim() || undefined,
+  };
 }
 
 /**
@@ -24,23 +63,19 @@ export function parseZohoPartiesCsv(csvText: string): ZohoPartyCsvRow[] {
   if (parsed.data.length === 0) return [];
 
   return parsed.data
-    .map((row, idx) => {
-      const name = row.name ?? row["contact name"] ?? row["display name"] ?? Object.values(row)[0];
-      if (!name) return null;
-      const typeRaw = row.type ?? row["contact type"] ?? "CUSTOMER";
-      const partyType: "CUSTOMER" | "VENDOR" = typeRaw.toUpperCase().includes("VEND")
-        ? "VENDOR"
-        : "CUSTOMER";
-
-      return {
-        code: row.code?.trim() || `ZHO-${String(idx + 1).padStart(4, "0")}`,
-        name: name.trim(),
-        partyType,
-        email: row.email?.trim() || undefined,
-        taxId: (row.taxid ?? row["gstin"] ?? row["tax id"])?.trim() || undefined,
-        currencyCode: (row.currency ?? row["currency code"])?.trim() || "INR",
-      };
-    })
+    .map((row, idx) =>
+      normalizeZohoPartyInput(
+        {
+          code: row.code,
+          name: row.name ?? row["contact name"] ?? row["display name"] ?? Object.values(row)[0],
+          type: row.type ?? row["contact type"] ?? "CUSTOMER",
+          email: row.email,
+          taxId: row.taxid ?? row["gstin"] ?? row["tax id"],
+          currencyCode: row.currency ?? row["currency code"] ?? "INR",
+        },
+        idx + 1
+      )
+    )
     .filter(Boolean) as ZohoPartyCsvRow[];
 }
 
@@ -82,8 +117,8 @@ export async function importZohoCsvParties(params: {
     try {
       const existingId = existingByCode.get(row.code);
       if (existingId) {
-        await prisma.party.update({
-          where: { id: existingId },
+        await prisma.party.updateMany({
+          where: { id: existingId, organizationId: params.organizationId },
           data: {
             name: row.name,
             email: row.email ?? null,

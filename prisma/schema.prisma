@@ -276,6 +276,7 @@ enum ImportSourceType {
   TALLY_XML
   TALLY_JSON
   ZOHO_CSV
+  ZOHO_API
   AI_DOC
 }
 
@@ -505,6 +506,10 @@ model Organization {
   socialPosts            SocialPost[]
   communitySpaces        CommunitySpace[]
   communityPosts         CommunityPost[]
+
+  // Integrations & One-Way Sync Bridges (Tally XML Export + Zoho OAuth Live Import)
+  integrationConnections IntegrationConnection[]
+  externalRecordLinks    ExternalRecordLink[]
 }
 
 model FiscalYear {
@@ -4318,4 +4323,49 @@ model CommunityPost {
 
   @@index([organizationId])
   @@index([spaceId, createdAt])
+}
+
+// ============================================================================
+// INTEGRATIONS & ONE-WAY SYNC BRIDGES (ZOHO OAUTH LIVE IMPORT + TALLY GUID)
+// ============================================================================
+
+model IntegrationConnection {
+  id                    String    @id @default(cuid())
+  organizationId        String
+  provider              String
+  dataCenter            String    @default("in")
+  externalOrgId         String?
+  externalOrgName       String?
+  encryptedRefreshToken String?   @db.Text
+  scopes                String?
+  status                String    @default("DISCONNECTED")
+  lastSyncedAt          DateTime?
+  lastError             String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, provider])
+  @@index([organizationId])
+}
+
+model ExternalRecordLink {
+  id             String   @id @default(cuid())
+  organizationId String
+  source         String
+  externalId     String
+  entityType     String
+  entityId       String
+  externalHash   String?
+  importJobId    String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, source, externalId])
+  @@index([organizationId])
+  @@index([organizationId, entityType, entityId])
+  @@index([organizationId, importJobId])
 }

@@ -1052,6 +1052,8 @@ async function purgeEmptyCompanyDependencies(
     () => tx.socialPost.deleteMany({ where }),
     () => tx.marketingCampaign.deleteMany({ where }),
     () => tx.webPublishAsset.deleteMany({ where }),
+    () => tx.externalRecordLink.deleteMany({ where }),
+    () => tx.integrationConnection.deleteMany({ where }),
   ];
 
   // Phase 1: Leaf operational & document tables (each cascades its own child line rows)

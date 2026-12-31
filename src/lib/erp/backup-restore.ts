@@ -46,6 +46,9 @@ export function decryptBackupPayload(envelope: EncryptedBackupEnvelope, secret: 
   const iv = Buffer.from(envelope.iv, "base64");
   const authTag = Buffer.from(envelope.authTag, "base64");
   const ciphertext = Buffer.from(envelope.ciphertext, "base64");
+  if (iv.length !== 12 || authTag.length !== 16) {
+    throw new Error("Invalid encrypted backup envelope: malformed IV or authentication tag length.");
+  }
 
   const decipher = crypto.createDecipheriv(ENCRYPTION_ALGORITHM, key, iv);
   decipher.setAuthTag(authTag);
@@ -193,6 +196,8 @@ export async function exportOrganizationBackup(organizationId: string) {
     webPublishAssets,
     socialPosts,
     communitySpaces,
+    externalRecordLinks,
+    integrationConnections,
   ] = await Promise.all([
     prisma.organization.findUniqueOrThrow({ where: { id: organizationId } }),
     prisma.accountGroup.findMany({ where: { organizationId } }),
@@ -235,6 +240,22 @@ export async function exportOrganizationBackup(organizationId: string) {
     prisma.webPublishAsset.findMany({ where: { organizationId } }),
     prisma.socialPost.findMany({ where: { organizationId } }),
     prisma.communitySpace.findMany({ where: { organizationId }, include: { posts: true } }),
+    prisma.externalRecordLink.findMany({ where: { organizationId } }),
+    prisma.integrationConnection.findMany({
+      where: { organizationId },
+      // Security: NEVER export encryptedRefreshToken in backups
+      select: {
+        id: true,
+        provider: true,
+        dataCenter: true,
+        externalOrgId: true,
+        externalOrgName: true,
+        scopes: true,
+        status: true,
+        lastSyncedAt: true,
+        createdAt: true,
+      },
+    }),
   ]);
 
   const payload = {
@@ -282,6 +303,8 @@ export async function exportOrganizationBackup(organizationId: string) {
       webPublishAssets,
       socialPosts,
       communitySpaces,
+      externalRecordLinks,
+      integrationConnections,
     },
   };
 

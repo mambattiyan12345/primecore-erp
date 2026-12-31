@@ -291,6 +291,7 @@ export const ERP_NAV_ITEMS: ErpNavItem[] = [
   { href: "/settings/users", label: "Users & RBAC Roles", icon: Users, section: "Settings & Governance", suiteLenses: ["ALL", "ERP"], requiredPermission: "users:manage" },
   { href: "/settings/numbering", label: "Numbering Series", icon: FileText, section: "Settings & Governance", suiteLenses: ["ALL", "ERP"], requiredPermission: "org:manage" },
   { href: "/settings/importers", label: "Tally & Zoho Importer", shortcut: "Alt+O", icon: Upload, section: "Settings & Governance", suiteLenses: ["ALL", "ERP"], requiredPermission: "accounting:write" },
+  { href: "/settings/integrations", label: "Integrations & Sync", icon: RefreshCw, section: "Settings & Governance", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "audit:read" },
   { href: "/settings/customization", label: "Customization", icon: Sliders, section: "Settings & Governance", suiteLenses: ["ALL", "ERP"], requiredPermission: "org:manage" },
   { href: "/settings/backup", label: "Backup & Restore", shortcut: "Alt+Y", icon: DatabaseBackup, section: "Settings & Governance", suiteLenses: ["ALL", "ERP"], requiredPermission: "org:manage" },
 ];
