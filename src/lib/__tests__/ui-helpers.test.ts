@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { formatCompactCurrency } from "@/lib/decimal";
-import { isAltKeyShortcut, isNavItemActive } from "@/lib/ui/nav-utils";
+import {
+  isAltKeyShortcut,
+  isCalculatorShortcut,
+  isCtrlKeyShortcut,
+  isNavItemActive,
+} from "@/lib/ui/nav-utils";
 import { humanizeEnum } from "@/lib/utils";
 import fs from "fs";
 import path from "path";
@@ -199,5 +204,38 @@ describe("PrimeCore UI/UX design system & WCAG AA invariants", () => {
       expect(content, `${file} contains invalid class py-0.2`).not.toMatch(/\bpy-0\.2\b/);
       expect(content, `${file} contains invalid Tailwind v3 opacity bg-primary/12`).not.toContain("bg-primary/12");
     }
+  });
+
+  it("matches Ctrl+N and Alt+N for Calculator while rejecting Ctrl+Shift+N / Ctrl+Alt+N / Meta+N", () => {
+    expect(isCtrlKeyShortcut({ ctrlKey: true, key: "n", code: "KeyN" }, "n")).toBe(true);
+    expect(isCtrlKeyShortcut({ ctrlKey: true, shiftKey: true, key: "N", code: "KeyN" }, "n")).toBe(false);
+    expect(isCtrlKeyShortcut({ ctrlKey: true, altKey: true, key: "n", code: "KeyN" }, "n")).toBe(false);
+    expect(isCtrlKeyShortcut({ ctrlKey: false, metaKey: true, key: "n", code: "KeyN" }, "n")).toBe(false);
+
+    expect(isCalculatorShortcut({ ctrlKey: true, altKey: false, key: "n", code: "KeyN" })).toBe(true);
+    expect(isCalculatorShortcut({ ctrlKey: false, altKey: true, key: "n", code: "KeyN" })).toBe(true);
+    expect(isCalculatorShortcut({ ctrlKey: false, altKey: true, key: "˜", code: "KeyN" })).toBe(true);
+    expect(isCalculatorShortcut({ ctrlKey: true, altKey: false, shiftKey: true, key: "N", code: "KeyN" })).toBe(false);
+    expect(isCalculatorShortcut({ ctrlKey: false, altKey: false, key: "n", code: "KeyN" })).toBe(false);
+  });
+
+  it("guards TopBar Sign Out with a confirmation warning modal and wires Ctrl+N Keyboard Lock in PowerCommandBar", () => {
+    const topBarSrc = fs.readFileSync(
+      path.resolve(process.cwd(), "src/components/layout/TopBar.tsx"),
+      "utf8"
+    );
+    expect(topBarSrc).toContain("Sign out of PrimeCore ERP?");
+    expect(topBarSrc).toContain("setSignOutConfirmOpen(true)");
+    expect(topBarSrc).toContain("Cancel");
+    expect(topBarSrc).toContain("handleConfirmLogout");
+    expect(topBarSrc).not.toContain("onClick={handleLogout}");
+
+    const cmdBarSrc = fs.readFileSync(
+      path.resolve(process.cwd(), "src/components/layout/PowerCommandBar.tsx"),
+      "utf8"
+    );
+    expect(cmdBarSrc).toContain("isCalculatorShortcut(e)");
+    expect(cmdBarSrc).toContain("acquireCtrlNKeyboardLock");
+    expect(cmdBarSrc).toContain("stopImmediatePropagation");
   });
 });

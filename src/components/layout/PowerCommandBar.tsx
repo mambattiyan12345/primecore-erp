@@ -8,7 +8,11 @@ import {
   Calculator,
   ChevronDown,
   ChevronRight,
+  Download,
   HelpCircle,
+  Lock,
+  Maximize2,
+  Minimize2,
   PowerOff,
   Printer,
   RefreshCw,
@@ -31,7 +35,16 @@ import { Button } from "@/components/ui/button";
 import { Modal } from "@/components/ui/modal";
 import { SlideOver } from "@/components/ui/slide-over";
 import { TAX_REGIMES } from "@/lib/tax/regimes";
-import { isAltKeyShortcut } from "@/lib/ui/nav-utils";
+import { isAltKeyShortcut, isCalculatorShortcut } from "@/lib/ui/nav-utils";
+import {
+  acquireCtrlNKeyboardLock,
+  isFullscreenActive,
+  isKeyboardLockSupported,
+  isStandalonePwaMode,
+  releaseKeyboardLock,
+  toggleCtrlNFullscreenMode,
+  type BeforeInstallPromptEvent,
+} from "@/lib/ui/keyboard-lock";
 import { useEscapeStack } from "@/lib/ui/escape-stack";
 import { humanizeEnum, statusBadgeVariant } from "@/lib/ui/formatters";
 import { cn } from "@/lib/utils";
@@ -253,6 +266,12 @@ export function PowerCommandBar() {
 
   const [calcExpr, setCalcExpr] = useState("");
   const [calcHistory, setCalcHistory] = useState<Array<{ expr: string; ans: string }>>([]);
+  const [ctrlNLocked, setCtrlNLocked] = useState(false);
+  const [fullscreenActive, setFullscreenActive] = useState(false);
+  const [standaloneApp, setStandaloneApp] = useState(false);
+  const [keyboardLockSupported, setKeyboardLockSupported] = useState(false);
+  const [installPromptEvent, setInstallPromptEvent] =
+    useState<BeforeInstallPromptEvent | null>(null);
 
   const [companies, setCompanies] = useState<CompanyEntry[]>([]);
   const [newCompName, setNewCompName] = useState("");
@@ -400,6 +419,38 @@ export function PowerCommandBar() {
   }, []);
 
   useEffect(() => {
+    setStandaloneApp(isStandalonePwaMode());
+    setKeyboardLockSupported(isKeyboardLockSupported());
+
+    async function syncFullscreenLock() {
+      const fs = isFullscreenActive();
+      setFullscreenActive(fs);
+      if (fs) {
+        const locked = await acquireCtrlNKeyboardLock();
+        setCtrlNLocked(locked);
+      } else {
+        releaseKeyboardLock();
+        setCtrlNLocked(false);
+      }
+    }
+
+    void syncFullscreenLock();
+    document.addEventListener("fullscreenchange", syncFullscreenLock);
+
+    function onBeforeInstallPrompt(ev: Event) {
+      ev.preventDefault();
+      setInstallPromptEvent(ev as BeforeInstallPromptEvent);
+    }
+    window.addEventListener("beforeinstallprompt", onBeforeInstallPrompt);
+
+    return () => {
+      document.removeEventListener("fullscreenchange", syncFullscreenLock);
+      window.removeEventListener("beforeinstallprompt", onBeforeInstallPrompt);
+      releaseKeyboardLock();
+    };
+  }, []);
+
+  useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (isAltKeyShortcut(e, "s")) {
         e.preventDefault();
@@ -436,8 +487,11 @@ export function PowerCommandBar() {
         setAltCOpen((prev) => !prev);
         return;
       }
-      if (e.ctrlKey && e.key.toLowerCase() === "n") {
+      if (isCalculatorShortcut(e)) {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        if (e.repeat) return;
         setCalcOpen((prev) => !prev);
         return;
       }
@@ -1722,7 +1776,7 @@ export function PowerCommandBar() {
         </div>
       )}
 
-      {/* Ctrl+N Inline Calculator Dock */}
+      {/* Ctrl+N / Alt+N Inline Calculator Dock */}
       {calcOpen && (
         <div
           role="region"
@@ -1732,46 +1786,108 @@ export function PowerCommandBar() {
             uxMode === "POWER" ? "bottom-8" : "bottom-0"
           )}
         >
-          <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-between gap-2.5 text-xs">
-            <div className="flex items-center gap-2 font-semibold text-foreground">
-              <Calculator className="h-4 w-4 text-primary" />
-              <span>Calculator</span>
-              <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
-                Ctrl+N
-              </kbd>
-            </div>
-            <form
-              className="flex flex-1 items-center gap-2"
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!calcExpr.trim()) return;
-                const ans = safeEvaluateCalc(calcExpr);
-                setCalcHistory((prev) => [{ expr: calcExpr, ans }, ...prev].slice(0, 5));
-              }}
-            >
-              <Input
-                autoFocus
-                placeholder="Type math e.g. (12500 * 1.18) - 500 and press Enter"
-                value={calcExpr}
-                onChange={(e) => setCalcExpr(e.target.value)}
-                className="h-8 font-mono text-xs tabular-nums"
-              />
-              <Button type="submit" size="sm">
-                =
-              </Button>
-              <Button type="button" size="sm" variant="ghost" onClick={() => setCalcOpen(false)}>
-                Close
-              </Button>
-            </form>
-            {calcHistory.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 font-mono text-[11px] tabular-nums">
-                {calcHistory.map((h, i) => (
-                  <span key={i} className="rounded border border-border bg-muted px-2 py-0.5">
-                    {h.expr} = <strong className="text-foreground">{h.ans}</strong>
+          <div className="mx-auto flex max-w-5xl flex-col gap-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2 font-semibold text-foreground">
+                <Calculator className="h-4 w-4 text-primary" />
+                <span>Calculator</span>
+                <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
+                  Ctrl+N
+                </kbd>
+                <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
+                  Alt+N
+                </kbd>
+                {ctrlNLocked || standaloneApp ? (
+                  <Badge variant="success" className="gap-1 text-[10px]">
+                    <Lock className="h-2.5 w-2.5" />
+                    Ctrl+N Active
+                  </Badge>
+                ) : (
+                  <span className="hidden text-[11px] font-normal text-muted-foreground md:inline">
+                    Browser tabs reserve Ctrl+N for New Window — enable Fullscreen Ctrl+N Mode or press Alt+N
                   </span>
-                ))}
+                )}
               </div>
-            )}
+              <div className="flex items-center gap-1.5">
+                {keyboardLockSupported && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={fullscreenActive ? "secondary" : "outline"}
+                    className="h-7 px-2 text-[11px]"
+                    onClick={async () => {
+                      const res = await toggleCtrlNFullscreenMode();
+                      setFullscreenActive(res.fullscreen);
+                      setCtrlNLocked(res.locked);
+                    }}
+                  >
+                    {fullscreenActive ? (
+                      <>
+                        <Minimize2 className="h-3 w-3" />
+                        Exit Fullscreen
+                      </>
+                    ) : (
+                      <>
+                        <Maximize2 className="h-3 w-3" />
+                        Lock Ctrl+N (Fullscreen)
+                      </>
+                    )}
+                  </Button>
+                )}
+                {installPromptEvent && !standaloneApp && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2 text-[11px]"
+                    onClick={async () => {
+                      await installPromptEvent.prompt();
+                      const choice = await installPromptEvent.userChoice;
+                      if (choice.outcome === "accepted") {
+                        setInstallPromptEvent(null);
+                      }
+                    }}
+                  >
+                    <Download className="h-3 w-3" />
+                    Install App
+                  </Button>
+                )}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <form
+                className="flex flex-1 items-center gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!calcExpr.trim()) return;
+                  const ans = safeEvaluateCalc(calcExpr);
+                  setCalcHistory((prev) => [{ expr: calcExpr, ans }, ...prev].slice(0, 5));
+                }}
+              >
+                <Input
+                  autoFocus
+                  placeholder="Type math e.g. (12500 * 1.18) - 500 and press Enter"
+                  value={calcExpr}
+                  onChange={(e) => setCalcExpr(e.target.value)}
+                  className="h-8 font-mono text-xs tabular-nums"
+                />
+                <Button type="submit" size="sm">
+                  =
+                </Button>
+                <Button type="button" size="sm" variant="ghost" onClick={() => setCalcOpen(false)}>
+                  Close
+                </Button>
+              </form>
+              {calcHistory.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 font-mono text-[11px] tabular-nums">
+                  {calcHistory.map((h, i) => (
+                    <span key={i} className="rounded border border-border bg-muted px-2 py-0.5">
+                      {h.expr} = <strong className="text-foreground">{h.ans}</strong>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -1821,7 +1937,8 @@ export function PowerCommandBar() {
                 ["Alt+F5 / Alt+F6", "Debit / Credit Note"],
                 ["Ctrl+F8 / Ctrl+F9", "Sales / Purchase Orders"],
                 ["Alt+F7 / Ctrl+F4", "Production / Payroll Run"],
-                ["Ctrl+N / Ctrl+A", "Calculator / Accept Form"],
+                ["Ctrl+N / Alt+N", "Calculator (Ctrl+N in Fullscreen/App)"],
+                ["Ctrl+A", "Accept / Quick Save Form"],
               ].map(([keys, desc]) => (
                 <div
                   key={keys}

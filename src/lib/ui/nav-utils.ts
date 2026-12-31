@@ -28,3 +28,40 @@ export function isAltKeyShortcut(
   const expectedCode = `Key${lower.toUpperCase()}`;
   return (e.key ?? "").toLowerCase() === lower || e.code === expectedCode;
 }
+
+/**
+ * Matches an exact `Ctrl+<letter>` keyboard shortcut (no Alt, Meta, or Shift).
+ * Matches both `e.key` and physical `e.code` (`KeyN`) across keyboard layouts.
+ */
+export function isCtrlKeyShortcut(
+  e: {
+    ctrlKey: boolean;
+    altKey?: boolean;
+    metaKey?: boolean;
+    shiftKey?: boolean;
+    key?: string;
+    code?: string;
+  },
+  letter: string
+): boolean {
+  if (!e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return false;
+  const lower = letter.toLowerCase();
+  const expectedCode = `Key${lower.toUpperCase()}`;
+  return (e.key ?? "").toLowerCase() === lower || e.code === expectedCode;
+}
+
+/**
+ * Matches the PrimeCore Tally Calculator shortcut:
+ * - `Ctrl+N` (works natively in Fullscreen Keyboard-Lock mode & installed PWA desktop window)
+ * - `Alt+N` (universal fallback that works in any regular browser tab without opening a new window)
+ */
+export function isCalculatorShortcut(e: {
+  ctrlKey: boolean;
+  altKey: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+  key?: string;
+  code?: string;
+}): boolean {
+  return isCtrlKeyShortcut(e, "n") || (!e.shiftKey && isAltKeyShortcut(e, "n"));
+}

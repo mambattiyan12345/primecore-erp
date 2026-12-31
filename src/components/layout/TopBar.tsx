@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
+  AlertTriangle,
   Award,
   BadgeIndianRupee,
   BarChart3,
@@ -47,9 +48,11 @@ import {
   LogOut,
   Mail,
   MapPin,
+  Maximize2,
   Megaphone,
   Menu,
   MessageCircle,
+  Minimize2,
   Moon,
   PackageCheck,
   PanelLeftClose,
@@ -104,7 +107,12 @@ import {
 } from "@/lib/erp/suite-catalog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/input";
+import { Modal } from "@/components/ui/modal";
 import { isNavItemActive } from "@/lib/ui/nav-utils";
+import {
+  isFullscreenActive,
+  toggleCtrlNFullscreenMode,
+} from "@/lib/ui/keyboard-lock";
 import { useEscapeStack } from "@/lib/ui/escape-stack";
 import { humanizeEnum } from "@/lib/ui/formatters";
 
@@ -527,6 +535,10 @@ export function TopBar() {
   } = useErp();
   const [dark, setDark] = useState(false);
   const [quickCreateOpen, setQuickCreateOpen] = useState(false);
+  const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const router = useRouter();
   const regimeMeta = TAX_REGIMES[activeTaxRegime];
 
@@ -534,6 +546,10 @@ export function TopBar() {
 
   useEffect(() => {
     setDark(document.documentElement.classList.contains("dark"));
+    const syncFullscreen = () => setIsFullscreen(isFullscreenActive());
+    syncFullscreen();
+    document.addEventListener("fullscreenchange", syncFullscreen);
+    return () => document.removeEventListener("fullscreenchange", syncFullscreen);
   }, []);
 
   function toggleDark() {
@@ -547,10 +563,27 @@ export function TopBar() {
     }
   }
 
-  async function handleLogout() {
-    await fetch("/api/auth/logout", { method: "POST" });
-    router.push("/login");
-    router.refresh();
+  async function handleConfirmLogout() {
+    if (signingOut) return;
+    setSigningOut(true);
+    setSignOutError(null);
+    try {
+      const res = await fetch("/api/auth/logout", { method: "POST" });
+      if (!res.ok) {
+        throw new Error("Could not sign out cleanly. Please try again.");
+      }
+      setSignOutConfirmOpen(false);
+      router.push("/login");
+      router.refresh();
+    } catch (err) {
+      setSignOutError(err instanceof Error ? err.message : "Failed to sign out");
+      setSigningOut(false);
+    }
+  }
+
+  async function handleToggleFullscreenMode() {
+    const result = await toggleCtrlNFullscreenMode();
+    setIsFullscreen(result.fullscreen);
   }
 
   const initials =
@@ -952,10 +985,33 @@ export function TopBar() {
           size="icon"
           onClick={() => setCalcOpen((p) => !p)}
           className="hidden h-7 w-7 sm:inline-flex"
-          title="Calculator Panel (Ctrl+N)"
+          title="Calculator Panel (Alt+N, or Ctrl+N in Fullscreen / App Mode)"
           aria-label="Toggle Calculator"
         >
           <Calculator className="h-3.5 w-3.5" />
+        </Button>
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          onClick={handleToggleFullscreenMode}
+          className={cn(
+            "hidden h-7 w-7 sm:inline-flex",
+            isFullscreen && "bg-primary/10 text-primary"
+          )}
+          title={
+            isFullscreen
+              ? "Exit Fullscreen Tally Mode (releases Ctrl+N lock)"
+              : "Enter Fullscreen Tally Mode (locks Ctrl+N to open Calculator instead of a new browser window)"
+          }
+          aria-label={isFullscreen ? "Exit Fullscreen Mode" : "Enter Fullscreen Ctrl+N Mode"}
+        >
+          {isFullscreen ? (
+            <Minimize2 className="h-3.5 w-3.5" />
+          ) : (
+            <Maximize2 className="h-3.5 w-3.5" />
+          )}
         </Button>
 
         <Button
@@ -988,7 +1044,10 @@ export function TopBar() {
           type="button"
           variant="ghost"
           size="icon"
-          onClick={handleLogout}
+          onClick={() => {
+            setSignOutError(null);
+            setSignOutConfirmOpen(true);
+          }}
           className="h-7 w-7 text-muted-foreground hover:text-destructive"
           title="Sign out"
           aria-label="Sign out"
@@ -998,6 +1057,61 @@ export function TopBar() {
       </div>
     </header>
     <AppSuiteLauncherModal />
+    <Modal
+      open={signOutConfirmOpen}
+      onClose={() => {
+        if (!signingOut) setSignOutConfirmOpen(false);
+      }}
+      title="Sign out of PrimeCore ERP?"
+      description="Confirm before ending your active workspace session."
+      badge={<Badge variant="warning">Confirm Sign Out</Badge>}
+      size="sm"
+      priority={70}
+      footer={
+        <>
+          <Button
+            type="button"
+            variant="outline"
+            autoFocus
+            disabled={signingOut}
+            onClick={() => setSignOutConfirmOpen(false)}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            disabled={signingOut}
+            onClick={handleConfirmLogout}
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            {signingOut ? "Signing out..." : "Sign Out"}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3 text-sm">
+        <div className="flex items-start gap-3 rounded-lg border border-warning/30 bg-warning/10 p-3.5">
+          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+          <div className="space-y-1">
+            <p className="font-medium text-foreground">
+              You are about to sign out as {user.fullName}
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Active company: <strong className="text-foreground">{organization.name}</strong> ({user.email}). Any unsaved vouchers, invoices, or form drafts on this screen will be discarded.
+            </p>
+          </div>
+        </div>
+        {signOutError && (
+          <div
+            role="alert"
+            className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            {signOutError}
+          </div>
+        )}
+      </div>
+    </Modal>
     </>
   );
 }

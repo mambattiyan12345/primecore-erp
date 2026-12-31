@@ -28,7 +28,13 @@ function applySecurityHeaders(response: NextResponse): NextResponse {
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  if (pathname.startsWith("/_next") || pathname.startsWith("/favicon.ico")) {
+  if (
+    pathname.startsWith("/_next") ||
+    pathname.startsWith("/favicon.ico") ||
+    pathname === "/manifest.webmanifest" ||
+    pathname === "/icon" ||
+    pathname.startsWith("/icon/")
+  ) {
     return NextResponse.next();
   }
 
