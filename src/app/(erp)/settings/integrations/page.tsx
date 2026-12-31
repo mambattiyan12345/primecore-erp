@@ -794,7 +794,9 @@ export default function IntegrationsSyncPage() {
               {tallyPreview && (
                 <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-mono font-medium text-foreground">{tallyPreview.fileName}</span>
+                    <span className="min-w-0 break-all font-mono font-medium text-foreground">
+                      {tallyPreview.fileName}
+                    </span>
                     <Badge variant="success" dot>
                       Balanced ({tallyPreview.reportName ?? "XML"})
                     </Badge>
