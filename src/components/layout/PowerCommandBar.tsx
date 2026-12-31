@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useErp } from "@/components/layout/ErpContext";
 import { ERP_NAV_ITEMS } from "@/components/layout/TopBar";
+import { hasPermission } from "@/lib/auth/rbac";
 import {
   COMMON_REPORTS,
   GO_TO_QUICK_ACTIONS,
@@ -134,7 +135,15 @@ const F11_FEATURE_ITEMS: Array<{
   key: string;
   label: string;
   description: string;
-  category: "Accounting" | "Inventory" | "Taxation" | "Operations";
+  category:
+    | "Accounting"
+    | "Inventory"
+    | "Taxation"
+    | "Operations"
+    | "Finance Apps"
+    | "Sales & CRM"
+    | "Marketing"
+    | "Commerce & POS";
   level: "BASIC" | "MORE" | "ALL";
   defaultValue: boolean;
 }> = [
@@ -145,15 +154,36 @@ const F11_FEATURE_ITEMS: Array<{
   { key: "enableGst", label: "GST / VAT / Sales Tax Engine", description: "Automated statutory tax calculation & return snapshots", category: "Taxation", level: "BASIC", defaultValue: true },
   { key: "enableTds", label: "AP Vendor TDS (194C/J/I/H/Q)", description: "Deduct TDS strictly on taxable subtotal excluding GST", category: "Taxation", level: "BASIC", defaultValue: true },
   { key: "enableEInvoice", label: "NIC E-Invoice & E-Way Bill", description: "IRP v1.1 JSON & Rule 138 goods E-Way Bill validation", category: "Taxation", level: "BASIC", defaultValue: true },
+  // Business Suite Master Switches
+  { key: "suiteSalesCrm", label: "Sales & CRM Suite", description: "Enable CRM, Bigin pipelines, RouteIQ, Bookings & DAP workspaces", category: "Sales & CRM", level: "BASIC", defaultValue: true },
+  { key: "suiteMarketing", label: "Marketing Suite", description: "Enable Campaigns, Social, Events, Webinars, Surveys, Automation & Sites", category: "Marketing", level: "BASIC", defaultValue: true },
+  { key: "suiteCommerce", label: "Commerce Online Storefront", description: "Enable Storefront hub, public /p/store catalog & automated COGS orders", category: "Commerce & POS", level: "BASIC", defaultValue: true },
+  { key: "appCheckoutPayments", label: "Checkout & Payments Clearing", description: "Enable hosted /p/pay payment links, gateway clearing (1030) & fee ITC", category: "Finance Apps", level: "BASIC", defaultValue: true },
+  { key: "appSign", label: "Sign (E-Signatures)", description: "Enable SHA-256 tamper-evident e-sign envelopes & completion certificates", category: "Finance Apps", level: "BASIC", defaultValue: true },
+  // Show More Tier
   { key: "enablePayroll", label: "Payroll & Statutory Compliance", description: "India EPF/ESI/PT/24Q, US FICA/1099-NEC, UK PAYE/NI", category: "Operations", level: "MORE", defaultValue: true },
   { key: "enableMultiCurrency", label: "Multi-Currency & Forex Reval", description: "Foreign currency invoices and unrealized gain/loss runs", category: "Accounting", level: "MORE", defaultValue: true },
   { key: "enableRetainerInvoicing", label: "Retainer / Advance Invoices", description: "Track customer advances in Liability (2220) & apply to invoices", category: "Operations", level: "MORE", defaultValue: true },
   { key: "enableDunningReminders", label: "Automated Payment Dunning", description: "Overdue AR reminder buckets and 1-click customer reminders", category: "Operations", level: "MORE", defaultValue: true },
   { key: "enableJobWork", label: "Manufacturing & Job Work", description: "BOMs, MRP, Production Orders, and Sec 143 Job Work", category: "Inventory", level: "MORE", defaultValue: true },
+  { key: "suitePractice", label: "Practice (CA Firm Hub)", description: "Multi-client compliance calendar, workpapers & SAC 998221/998222 billing", category: "Finance Apps", level: "MORE", defaultValue: true },
+  { key: "suiteSolo", label: "Solo (Solopreneur Cockpit)", description: "Unified freelancer view for invoices, payment links, expenses & cash", category: "Finance Apps", level: "MORE", defaultValue: true },
+  { key: "appThriveLoyalty", label: "Thrive Loyalty & Referrals", description: "Loyalty points (GL 2230), tiers, referrals & POS/Commerce redemption", category: "Sales & CRM", level: "MORE", defaultValue: true },
+  { key: "appBookings", label: "Bookings (Appointments)", description: "Public /p/book scheduling pages, .ics exports & consultation billing", category: "Sales & CRM", level: "MORE", defaultValue: true },
+  { key: "appFormsSurveys", label: "Forms & Surveys (NPS/CSAT)", description: "DPDP-safe intake forms (/p/form), CRM push & NPS/CSAT surveys (/p/survey)", category: "Marketing", level: "MORE", defaultValue: true },
+  { key: "appEventsWebinars", label: "Backstage Events & Webinars", description: "Event microsites, ticket sales (SAC 998596), check-in & live webinars", category: "Marketing", level: "MORE", defaultValue: true },
+  { key: "appSocialCampaigns", label: "Campaigns & Social Scheduler", description: "Email/SMS/WhatsApp broadcasts & multi-channel social calendar", category: "Marketing", level: "MORE", defaultValue: true },
+  // Show All Tier
   { key: "enableBudgetControls", label: "Budgets & Variance Controls", description: "Fiscal year budget caps and variance alerts", category: "Accounting", level: "ALL", defaultValue: true },
   { key: "enableMakerCheckerApprovals", label: "Maker-Checker Approval Matrix", description: "Enforce SoD workflows above voucher value thresholds", category: "Operations", level: "ALL", defaultValue: true },
   { key: "enableFixedAssetsScheduleII", label: "Fixed Assets (Schedule II & IT Sec 32)", description: "Dual books/tax depreciation with pro-rata day counts", category: "Accounting", level: "ALL", defaultValue: true },
-  { key: "enablePosRegister", label: "Retail POS Register (F10)", description: "Split-tender checkout, shift float & 80mm thermal receipts", category: "Operations", level: "ALL", defaultValue: true },
+  { key: "enablePosRegister", label: "Retail POS Register (F10)", description: "Split-tender checkout, shift float & 80mm thermal receipts", category: "Commerce & POS", level: "ALL", defaultValue: true },
+  { key: "appVoiceSalesIq", label: "Voice (PBX/CDR) & SalesIQ Chat", description: "Cloud telephony call logs, IVR rules & website live chat transcripts", category: "Sales & CRM", level: "ALL", defaultValue: true },
+  { key: "appAcademy", label: "TrainerCentral Academy (LMS)", description: "Course builder, public /p/course enrollments, certificates & SAC 999293", category: "Sales & CRM", level: "ALL", defaultValue: true },
+  { key: "appSitesLanding", label: "Sites, LandingPage & Linkthread", description: "Declarative JSON website builder, campaign funnels & social bio links", category: "Marketing", level: "ALL", defaultValue: true },
+  { key: "appTouchPointPublish", label: "TouchPoint (Cards/QR) & Publish", description: "Digital vCards (/p/card), dynamic QR codes (/p/qr) & local listings", category: "Sales & CRM", level: "ALL", defaultValue: true },
+  { key: "appDapCommandCenter", label: "DAP Tours & CommandCenter CX", description: "In-app ERP onboarding tours & cross-channel CX journey orchestration", category: "Sales & CRM", level: "ALL", defaultValue: true },
+  { key: "appCommunitySpaces", label: "CommunitySpaces Forums", description: "Branded customer forums (/p/community) with optional paid tiers", category: "Marketing", level: "ALL", defaultValue: true },
 ];
 
 const F12_CONFIG_ITEMS: Array<{
@@ -177,16 +207,20 @@ const F12_CONFIG_ITEMS: Array<{
 
 export function PowerCommandBar() {
   const {
+    user,
     organization,
     uxMode,
     featureFlags,
     setFeatureFlags,
+    isSuiteFeatureEnabled,
     uiConfig,
     setUiConfig,
     featuresDrawerOpen,
     setFeaturesDrawerOpen,
     featuresTab,
     setFeaturesTab,
+    suiteLauncherOpen,
+    setSuiteLauncherOpen,
     goToOpen,
     setGoToOpen,
     findOpen,
@@ -261,6 +295,7 @@ export function PowerCommandBar() {
   useEscapeStack(findOpen, () => setFindOpen(false), 50);
   useEscapeStack(companyModalOpen, () => setCompanyModalOpen(false), 50);
   useEscapeStack(helpOpen, () => setHelpOpen(false), 50);
+  useEscapeStack(suiteLauncherOpen, () => setSuiteLauncherOpen(false), 52);
   useEscapeStack(altCOpen, () => setAltCOpen(false), 60);
 
   const loadCustomViews = useCallback(() => {
@@ -366,6 +401,15 @@ export function PowerCommandBar() {
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      if (isAltKeyShortcut(e, "s")) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        setGoToOpen(false);
+        setFindOpen(false);
+        setSuiteLauncherOpen((prev) => !prev);
+        return;
+      }
       if (isAltKeyShortcut(e, "a")) {
         e.preventDefault();
         e.stopPropagation();
@@ -521,6 +565,7 @@ export function PowerCommandBar() {
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [
     uxMode,
+    setSuiteLauncherOpen,
     setGoToOpen,
     setFindOpen,
     setAltCOpen,
@@ -829,11 +874,14 @@ export function PowerCommandBar() {
     if (!q) return [];
     return ERP_NAV_ITEMS.filter(
       (item) =>
-        item.label.toLowerCase().includes(q) ||
-        item.section.toLowerCase().includes(q) ||
-        (item.shortcut ?? "").toLowerCase().includes(q)
+        (!item.requiredPermission || hasPermission(user.role, item.requiredPermission)) &&
+        isSuiteFeatureEnabled(item.suiteFlagKey) &&
+        isSuiteFeatureEnabled(item.featureFlagKey) &&
+        (item.label.toLowerCase().includes(q) ||
+          item.section.toLowerCase().includes(q) ||
+          (item.shortcut ?? "").toLowerCase().includes(q))
     );
-  }, [q]);
+  }, [q, user.role, isSuiteFeatureEnabled]);
 
   const firstEnterHref = useMemo(() => {
     if (filteredCommon[0]) return filteredCommon[0].href;
@@ -914,6 +962,17 @@ export function PowerCommandBar() {
                 Alt+C
               </kbd>
               <span>Master</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSuiteLauncherOpen((prev) => !prev)}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
+              title="Open App Suite Launcher (Alt+S)"
+            >
+              <kbd className="rounded border border-border bg-muted px-1 font-mono text-[10px] font-semibold text-primary dark:text-indigo-300">
+                Alt+S
+              </kbd>
+              <span>Suites</span>
             </button>
             <button
               type="button"
@@ -1748,6 +1807,7 @@ export function PowerCommandBar() {
             </div>
             <div className="erp-scroll grid min-h-0 flex-1 grid-cols-1 gap-2 overflow-y-auto p-5 text-xs sm:grid-cols-2">
               {[
+                ["Alt+S", "App Suite Launcher (41 Apps)"],
                 ["Alt+G / ⌘K", "Go To Reports & Modules"],
                 ["Alt+A", "PrimeBot AI Copilot Drawer"],
                 ["Alt+F", "Find Masters & Transactions"],

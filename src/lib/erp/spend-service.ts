@@ -1,8 +1,10 @@
 import { prisma } from "@/lib/db";
 import { d, roundMoney, sumMoney, toDbDecimal } from "@/lib/decimal";
 import { createAndPostVoucher } from "@/lib/accounting/voucher-engine";
+import { ensureSuiteLedgerAccount } from "@/lib/accounting/chart-of-accounts";
 import { generateDocumentNumber } from "@/lib/erp/numbering";
 import { recordEditLog } from "@/lib/governance/edit-log";
+import { TenantOwnershipError } from "@/lib/bot/company-guard";
 
 export async function submitExpenseClaim(params: {
   organizationId: string;
@@ -11,6 +13,8 @@ export async function submitExpenseClaim(params: {
   currencyCode: string;
   costCentreId?: string | null;
   settlementAccountId: string;
+  inputTaxAccountId?: string | null;
+  blockedItcAccountId?: string | null;
   notes?: string;
   lines: Array<{
     categoryId: string;
@@ -19,17 +23,64 @@ export async function submitExpenseClaim(params: {
     description?: string;
     amount: string;
     taxAmount?: string;
+    isItcBlocked17_5?: boolean;
     receiptRef?: string;
   }>;
 }) {
   return prisma.$transaction(async (tx) => {
-    const categories = await tx.expenseCategory.findMany({
-      where: { organizationId: params.organizationId },
-    });
+    const [categories, settlementAcc, ownedCostCentre] = await Promise.all([
+      tx.expenseCategory.findMany({
+        where: { organizationId: params.organizationId },
+      }),
+      tx.ledgerAccount.findFirst({
+        where: { id: params.settlementAccountId, organizationId: params.organizationId },
+        select: { id: true },
+      }),
+      params.costCentreId
+        ? tx.costCentre.findFirst({
+            where: { id: params.costCentreId, organizationId: params.organizationId },
+            select: { id: true },
+          })
+        : Promise.resolve(null),
+    ]);
+
+    if (!settlementAcc) {
+      throw new TenantOwnershipError(
+        "Settlement ledger account does not belong to the active organization."
+      );
+    }
+    if (params.costCentreId && !ownedCostCentre) {
+      throw new TenantOwnershipError("Cost centre does not belong to the active organization.");
+    }
+
     const catMap = new Map(categories.map((c) => [c.id, c]));
 
+    const normalizedLines = params.lines.map((line) => {
+      const cat = catMap.get(line.categoryId);
+      if (!cat) {
+        throw new TenantOwnershipError(
+          "Expense category does not belong to the active organization."
+        );
+      }
+      const baseAmt = roundMoney(line.amount, 2);
+      const taxAmt = roundMoney(line.taxAmount ?? "0", 2);
+      if (baseAmt.lte(0)) {
+        throw new Error(`Expense amount for "${line.merchant}" must be > 0.`);
+      }
+      if (taxAmt.lt(0)) {
+        throw new Error(`Expense tax amount for "${line.merchant}" cannot be negative.`);
+      }
+      const lineGross = roundMoney(baseAmt.plus(taxAmt), 2);
+      if (cat.policyLimit && lineGross.gt(d(cat.policyLimit.toString()))) {
+        throw new Error(
+          `Expense line "${line.merchant}" (${lineGross.toFixed(2)}) exceeds ${cat.name} policy limit (${cat.policyLimit})`
+        );
+      }
+      return { line, cat, baseAmt, taxAmt, lineGross };
+    });
+
     const totalAmount = roundMoney(
-      sumMoney(params.lines.map((l) => d(l.amount).plus(d(l.taxAmount ?? 0)))),
+      sumMoney(normalizedLines.map((n) => n.lineGross)),
       2
     );
     if (totalAmount.lte(0)) {
@@ -37,6 +88,32 @@ export async function submitExpenseClaim(params: {
     }
 
     const claimNumber = await generateDocumentNumber(params.organizationId, "EXPENSE_CLAIM", "EXP", tx);
+
+    let resolvedInputTaxAccountId: string | null = params.inputTaxAccountId ?? null;
+    let resolvedBlockedItcAccountId: string | null = params.blockedItcAccountId ?? null;
+
+    if (resolvedInputTaxAccountId) {
+      const ownedInputTax = await tx.ledgerAccount.findFirst({
+        where: { id: resolvedInputTaxAccountId, organizationId: params.organizationId },
+        select: { id: true },
+      });
+      if (!ownedInputTax) {
+        throw new TenantOwnershipError(
+          "Input tax ledger account does not belong to the active organization."
+        );
+      }
+    }
+    if (resolvedBlockedItcAccountId) {
+      const ownedBlocked = await tx.ledgerAccount.findFirst({
+        where: { id: resolvedBlockedItcAccountId, organizationId: params.organizationId },
+        select: { id: true },
+      });
+      if (!ownedBlocked) {
+        throw new TenantOwnershipError(
+          "Blocked ITC ledger account does not belong to the active organization."
+        );
+      }
+    }
 
     const voucherLines: Array<{
       accountId: string;
@@ -46,22 +123,42 @@ export async function submitExpenseClaim(params: {
       narration: string;
     }> = [];
 
-    for (const line of params.lines) {
-      const cat = catMap.get(line.categoryId);
-      if (!cat) throw new Error("Invalid expense category");
-      const lineGross = roundMoney(d(line.amount).plus(d(line.taxAmount ?? 0)), 2);
-      if (cat.policyLimit && lineGross.gt(d(cat.policyLimit.toString()))) {
-        throw new Error(
-          `Expense line "${line.merchant}" (${lineGross.toFixed(2)}) exceeds ${cat.name} policy limit (${cat.policyLimit})`
-        );
-      }
+    for (const { line, cat, baseAmt, taxAmt } of normalizedLines) {
       voucherLines.push({
         accountId: cat.accountId,
         costCentreId: params.costCentreId ?? null,
-        debitAmount: toDbDecimal(lineGross),
+        debitAmount: toDbDecimal(baseAmt),
         creditAmount: "0.0000",
         narration: `${cat.name}: ${line.merchant}`,
       });
+
+      if (taxAmt.gt(0)) {
+        if (line.isItcBlocked17_5) {
+          if (!resolvedBlockedItcAccountId) {
+            const blockedAcc = await ensureSuiteLedgerAccount(tx, params.organizationId, "6400");
+            resolvedBlockedItcAccountId = blockedAcc.id;
+          }
+          voucherLines.push({
+            accountId: resolvedBlockedItcAccountId,
+            costCentreId: params.costCentreId ?? null,
+            debitAmount: toDbDecimal(taxAmt),
+            creditAmount: "0.0000",
+            narration: `Sec 17(5) Blocked ITC: ${cat.name} (${line.merchant})`,
+          });
+        } else {
+          if (!resolvedInputTaxAccountId) {
+            const inputTaxAcc = await ensureSuiteLedgerAccount(tx, params.organizationId, "1200");
+            resolvedInputTaxAccountId = inputTaxAcc.id;
+          }
+          voucherLines.push({
+            accountId: resolvedInputTaxAccountId,
+            costCentreId: params.costCentreId ?? null,
+            debitAmount: toDbDecimal(taxAmt),
+            creditAmount: "0.0000",
+            narration: `Input GST Credit: ${cat.name} (${line.merchant})`,
+          });
+        }
+      }
     }
 
     voucherLines.push({
@@ -102,14 +199,14 @@ export async function submitExpenseClaim(params: {
         voucherId: voucher.id,
         notes: params.notes ?? null,
         lines: {
-          create: params.lines.map((l) => ({
-            categoryId: l.categoryId,
-            expenseDate: new Date(l.expenseDate),
-            merchant: l.merchant,
-            description: l.description ?? null,
-            amount: toDbDecimal(l.amount),
-            taxAmount: toDbDecimal(l.taxAmount ?? "0"),
-            receiptRef: l.receiptRef ?? null,
+          create: normalizedLines.map(({ line, baseAmt, taxAmt }) => ({
+            categoryId: line.categoryId,
+            expenseDate: new Date(line.expenseDate),
+            merchant: line.merchant,
+            description: line.description ?? null,
+            amount: toDbDecimal(baseAmt),
+            taxAmount: toDbDecimal(taxAmt),
+            receiptRef: line.receiptRef ?? null,
           })),
         },
       },
@@ -121,7 +218,7 @@ export async function submitExpenseClaim(params: {
         organizationId: params.organizationId,
         entityType: "ExpenseClaim",
         entityId: claim.id,
-        action: "POST",
+        action: approvalRequest ? "CREATE" : "POST",
         nextJson: claim,
         reason: `Submitted expense claim ${claimNumber}`,
         actorId: params.claimantId,

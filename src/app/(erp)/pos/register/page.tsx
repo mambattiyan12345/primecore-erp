@@ -1,16 +1,20 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import Decimal from "decimal.js";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
+  Award,
+  Barcode,
   CreditCard,
   Monitor,
+  PauseCircle,
   PlayCircle,
   Plus,
   Printer,
   Receipt,
+  RotateCcw,
   ShoppingBag,
   StopCircle,
   Trash2,
@@ -26,7 +30,7 @@ import { DataGrid } from "@/components/shared/DataGrid";
 import { AccountingAdvisorBanner } from "@/components/shared/AccountingAdvisorBanner";
 import { useErp } from "@/components/layout/ErpContext";
 import { TAX_REGIMES } from "@/lib/tax/regimes";
-import { formatCurrency, humanizeEnum } from "@/lib/ui/formatters";
+import { formatCurrency, formatDateTimeShort, humanizeEnum } from "@/lib/ui/formatters";
 import { cn } from "@/lib/utils";
 
 interface Terminal {
@@ -62,16 +66,35 @@ interface PosCartLine {
   taxRatePct: string;
 }
 
+interface ParkedCart {
+  id: string;
+  label: string;
+  parkedAt: string;
+  customerId: string;
+  lines: PosCartLine[];
+}
+
+interface LoyaltyProgramData {
+  id: string;
+  name: string;
+  earnRatePerCurrency: string;
+  redemptionValuePerPoint: string;
+  accounts: Array<{ id: string; partyId: string; pointsBalance: number; tierName: string }>;
+}
+
 export default function PosRegisterPage() {
   const { activeTaxRegime, organization } = useErp();
   const currencyCode = organization.baseCurrencyCode;
   const regimeLabel = TAX_REGIMES[activeTaxRegime]?.shortLabel ?? humanizeEnum(activeTaxRegime);
+  const barcodeInputRef = useRef<HTMLInputElement | null>(null);
 
   const [terminals, setTerminals] = useState<Terminal[]>([]);
   const [shifts, setShifts] = useState<Shift[]>([]);
   const [invoices, setInvoices] = useState<PosInvoiceRow[]>([]);
+  const [customers, setCustomers] = useState<Array<{ id: string; name: string; phone?: string | null }>>([]);
+  const [loyaltyProgram, setLoyaltyProgram] = useState<LoyaltyProgramData | null>(null);
   const [catalogItems, setCatalogItems] = useState<
-    Array<{ id: string; sku: string; name: string; sellingPrice: string }>
+    Array<{ id: string; sku: string; name: string; sellingPrice: string; taxRatePct?: string }>
   >([]);
   const [accounts, setAccounts] = useState<Array<{ id: string; code: string; name: string }>>([]);
   const [loading, setLoading] = useState(true);
@@ -82,6 +105,19 @@ export default function PosRegisterPage() {
 
   const [newTermCode, setNewTermCode] = useState("");
   const [newTermName, setNewTermName] = useState("");
+
+  // HID Barcode Wedge Scan state (F2 focus)
+  const [barcodeInput, setBarcodeInput] = useState("");
+
+  // Customer & Thrive Loyalty state
+  const [selectedCustomerId, setSelectedCustomerId] = useState("");
+  const [earnLoyalty, setEarnLoyalty] = useState(true);
+  const [redeemPoints, setRedeemPoints] = useState("0");
+
+  // Hold / Park Cart state (persisted per org in localStorage)
+  const [parkedCarts, setParkedCarts] = useState<ParkedCart[]>([]);
+  const [parkedDrawerOpen, setParkedDrawerOpen] = useState(false);
+  const [parkLabelInput, setParkLabelInput] = useState("");
 
   const [cart, setCart] = useState<PosCartLine[]>([
     { description: "POS Retail Item", quantity: "1", unitPrice: "1000", taxRatePct: "18" },
@@ -98,6 +134,45 @@ export default function PosRegisterPage() {
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
+  const parkStorageKey = `primecore_pos_parked_carts_${organization.id}`;
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(parkStorageKey);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) setParkedCarts(parsed);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [parkStorageKey]);
+
+  const persistParkedCarts = useCallback(
+    (next: ParkedCart[]) => {
+      setParkedCarts(next);
+      try {
+        window.localStorage.setItem(parkStorageKey, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+    },
+    [parkStorageKey]
+  );
+
+  // F2 keyboard shortcut focuses HID keyboard-wedge barcode input
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "F2") {
+        e.preventDefault();
+        barcodeInputRef.current?.focus();
+        barcodeInputRef.current?.select();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -112,6 +187,8 @@ export default function PosRegisterPage() {
         setTerminals(terms);
         setShifts(data.shifts ?? []);
         setInvoices(data.invoices ?? []);
+        setCustomers(data.customers ?? []);
+        setLoyaltyProgram(data.loyaltyProgram ?? null);
         setTerminalId((prev) => prev || terms[0]?.id || "");
       }
       if (itemRes.ok) {
@@ -133,12 +210,16 @@ export default function PosRegisterPage() {
 
   const activeShift = useMemo(() => shifts.find((s) => s.status === "OPEN"), [shifts]);
 
+  const customerLoyaltyAccount = useMemo(() => {
+    if (!loyaltyProgram || !selectedCustomerId) return null;
+    return loyaltyProgram.accounts.find((a) => a.partyId === selectedCustomerId) ?? null;
+  }, [loyaltyProgram, selectedCustomerId]);
+
   const expectedShiftCash = useMemo(() => {
     if (!activeShift) return undefined;
     let total = new Decimal(activeShift.openingFloat || "0");
     for (const inv of invoices) {
-      if (inv.shiftId && inv.shiftId !== activeShift.id) continue;
-      if (!inv.shiftId) continue;
+      if (!inv.shiftId || inv.shiftId !== activeShift.id) continue;
       for (const p of inv.payments) {
         if (p.method === "CASH") {
           try {
@@ -220,6 +301,73 @@ export default function PosRegisterPage() {
     if (typeof patch.walletTender === "string") setWalletTender(patch.walletTender);
     if (typeof patch.bankTender === "string") setBankTender(patch.bankTender);
   }, []);
+
+  function handleBarcodeSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const scanned = barcodeInput.trim();
+    if (!scanned) return;
+    const match = catalogItems.find(
+      (it) =>
+        it.sku.toLowerCase() === scanned.toLowerCase() ||
+        it.name.toLowerCase() === scanned.toLowerCase()
+    );
+    if (!match) {
+      setFeedback({ type: "error", text: `Barcode / SKU "${scanned}" not found in active catalog.` });
+      setBarcodeInput("");
+      return;
+    }
+
+    setCart((prev) => {
+      const idx = prev.findIndex(
+        (l) => l.itemCode && l.itemCode.toLowerCase() === match.sku.toLowerCase()
+      );
+      if (idx >= 0) {
+        const next = [...prev];
+        const nextQty = new Decimal(next[idx].quantity || "0").plus(1).toFixed(0);
+        next[idx] = { ...next[idx], quantity: nextQty };
+        return next;
+      }
+      return [
+        ...prev,
+        {
+          itemCode: match.sku,
+          description: match.name,
+          quantity: "1",
+          unitPrice: match.sellingPrice,
+          taxRatePct: match.taxRatePct ?? "18",
+        },
+      ];
+    });
+    setFeedback({ type: "success", text: `Scanned ${match.sku} — ${match.name} (+1).` });
+    setBarcodeInput("");
+  }
+
+  function handleParkCurrentCart() {
+    if (cart.length === 0) return;
+    const label =
+      parkLabelInput.trim() ||
+      customers.find((c) => c.id === selectedCustomerId)?.name ||
+      `Parked Cart #${parkedCarts.length + 1}`;
+    const entry: ParkedCart = {
+      id: `park_${Date.now()}`,
+      label,
+      parkedAt: new Date().toISOString(),
+      customerId: selectedCustomerId,
+      lines: cart,
+    };
+    persistParkedCarts([entry, ...parkedCarts]);
+    setCart([{ description: "", quantity: "1", unitPrice: "0", taxRatePct: "18" }]);
+    setParkLabelInput("");
+    setFeedback({ type: "success", text: `Parked cart "${label}" (${entry.lines.length} line(s)).` });
+  }
+
+  function handleResumeParkedCart(parked: ParkedCart) {
+    setCart(parked.lines);
+    setSelectedCustomerId(parked.customerId);
+    persistParkedCarts(parkedCarts.filter((p) => p.id !== parked.id));
+    setParkedDrawerOpen(false);
+    setFeedback({ type: "success", text: `Resumed parked cart "${parked.label}".` });
+  }
 
   async function handleCreateTerminal(e: React.FormEvent) {
     e.preventDefault();
@@ -329,6 +477,9 @@ export default function PosRegisterPage() {
           kind: "CHECKOUT",
           terminalId: activeShift.terminalId,
           shiftId: activeShift.id,
+          customerId: selectedCustomerId || null,
+          earnLoyalty,
+          loyaltyRedeemPoints: Math.max(0, Number(redeemPoints) || 0),
           lines: cart,
           payments,
         }),
@@ -338,9 +489,15 @@ export default function PosRegisterPage() {
         setFeedback({ type: "error", text: data.error ?? "Checkout failed." });
         return;
       }
+      const loyaltyNote = data.loyaltySummary
+        ? ` · Thrive Loyalty: +${data.loyaltySummary.earnedPoints} earned / -${data.loyaltySummary.redeemedPoints} redeemed (Bal: ${data.loyaltySummary.newBalance} pts)${
+            data.loyaltySummary.warning ? ` · Note: ${data.loyaltySummary.warning}` : ""
+          }`
+        : "";
+      setRedeemPoints("0");
       setFeedback({
         type: "success",
-        text: `Completed POS sale ${data.invoice?.receiptNumber ?? ""} and posted double-entry voucher.`,
+        text: `Completed POS sale ${data.invoice?.receiptNumber ?? ""} and posted double-entry voucher${loyaltyNote}.`,
       });
       await load();
     } finally {
@@ -349,7 +506,11 @@ export default function PosRegisterPage() {
   }
 
   const totalSales = useMemo(
-    () => invoices.reduce((sum, inv) => sum + (Number(inv.grandTotal) || 0), 0),
+    () =>
+      invoices
+        .reduce((sum, inv) => sum.plus(new Decimal(inv.grandTotal || "0")), new Decimal(0))
+        .toDecimalPlaces(2)
+        .toFixed(2),
     [invoices]
   );
 
@@ -420,7 +581,7 @@ export default function PosRegisterPage() {
     <div className="space-y-6">
       <PageHeader
         title="Retail POS Register & 5-Tender Checkout"
-        description={`Active regime: ${regimeLabel} · Instant split-tender retail checkout with live double-entry GL vouchers.`}
+        description={`Active regime: ${regimeLabel} · Barcode scan (F2), Hold/Park Carts, Thrive Loyalty earn/redeem, and split-tender GL checkout.`}
         badge={
           activeShift ? (
             <Badge variant="success" dot>
@@ -434,6 +595,14 @@ export default function PosRegisterPage() {
         }
         actions={
           <>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setParkedDrawerOpen(true)}
+            >
+              <PauseCircle className="h-3.5 w-3.5" />
+              Parked Carts ({parkedCarts.length})
+            </Button>
             <Button variant="outline" size="sm" onClick={() => setTerminalDrawerOpen(true)}>
               <Monitor className="h-3.5 w-3.5" />
               Add Terminal
@@ -481,7 +650,7 @@ export default function PosRegisterPage() {
       {loading ? (
         <KpiSkeletonGrid count={4} />
       ) : (
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <Card>
             <CardContent className="p-5">
               <div className="flex items-center justify-between text-xs text-muted-foreground">
@@ -534,7 +703,10 @@ export default function PosRegisterPage() {
               <div className="mt-2 font-mono text-2xl font-semibold tracking-tight tabular-nums">
                 {catalogItems.length}
               </div>
-              <p className="mt-1 text-[11px] text-muted-foreground">Quick-tap register tiles</p>
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                Press <kbd className="rounded border border-border px-1 font-mono text-[10px]">F2</kbd>{" "}
+                for HID barcode scan
+              </p>
             </CardContent>
           </Card>
         </div>
@@ -549,46 +721,65 @@ export default function PosRegisterPage() {
 
       {/* Split-Pane Fast Checkout (when Shift is Open) */}
       {activeShift ? (
-        <div className="grid gap-4 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
           <Card>
-            <CardHeader>
-              <CardTitle>Quick SKU / Item Tiles</CardTitle>
-              <CardDescription>Click any item to append to the active cart</CardDescription>
+            <CardHeader className="pb-3">
+              <CardTitle>Barcode Scanner (F2) &amp; SKU Tiles</CardTitle>
+              <CardDescription>Scan HID barcode or click any catalog item to append</CardDescription>
             </CardHeader>
-            <CardContent className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
-              {catalogItems.length === 0 ? (
-                <p className="col-span-full py-6 text-center text-muted-foreground">
-                  No catalog items yet. Add items in Inventory → Items.
-                </p>
-              ) : (
-                catalogItems.slice(0, 12).map((it) => (
-                  <button
-                    key={it.id}
-                    type="button"
-                    onClick={() =>
-                      setCart((p) => [
-                        ...p,
-                        {
-                          itemCode: it.sku,
-                          description: it.name,
-                          quantity: "1",
-                          unitPrice: it.sellingPrice,
-                          taxRatePct: "18",
-                        },
-                      ])
-                    }
-                    className="rounded-lg border border-border bg-background p-2.5 text-left transition-colors hover:border-primary/40 hover:bg-accent"
-                  >
-                    <div className="truncate font-semibold text-foreground">{it.name}</div>
-                    <div className="mt-0.5 flex items-center justify-between font-mono text-[11px] tabular-nums text-muted-foreground">
-                      <span className="truncate">{it.sku}</span>
-                      <span className="font-semibold text-foreground">
-                        {formatCurrency(it.sellingPrice, currencyCode)}
-                      </span>
-                    </div>
-                  </button>
-                ))
-              )}
+            <CardContent className="space-y-3 text-xs">
+              <form onSubmit={handleBarcodeSubmit} className="flex gap-1.5">
+                <div className="relative flex-1">
+                  <Barcode className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    ref={barcodeInputRef}
+                    aria-label="Scan barcode or enter SKU"
+                    value={barcodeInput}
+                    onChange={(e) => setBarcodeInput(e.target.value)}
+                    placeholder="Scan barcode / SKU (F2)..."
+                    className="h-8 pl-8 font-mono text-xs"
+                  />
+                </div>
+                <Button type="submit" size="xs" variant="outline">
+                  Add
+                </Button>
+              </form>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {catalogItems.length === 0 ? (
+                  <p className="col-span-full py-6 text-center text-muted-foreground">
+                    No catalog items yet. Add items in Inventory -&gt; Items.
+                  </p>
+                ) : (
+                  catalogItems.slice(0, 12).map((it) => (
+                    <button
+                      key={it.id}
+                      type="button"
+                      onClick={() =>
+                        setCart((p) => [
+                          ...p,
+                          {
+                            itemCode: it.sku,
+                            description: it.name,
+                            quantity: "1",
+                            unitPrice: it.sellingPrice,
+                            taxRatePct: it.taxRatePct ?? "18",
+                          },
+                        ])
+                      }
+                      className="rounded-lg border border-border bg-background p-2.5 text-left transition-colors hover:border-primary/40 hover:bg-accent"
+                    >
+                      <div className="truncate font-semibold text-foreground">{it.name}</div>
+                      <div className="mt-0.5 flex items-center justify-between font-mono text-[11px] tabular-nums text-muted-foreground">
+                        <span className="truncate">{it.sku}</span>
+                        <span className="font-semibold text-foreground">
+                          {formatCurrency(it.sellingPrice, currencyCode)}
+                        </span>
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
             </CardContent>
           </Card>
 
@@ -596,7 +787,9 @@ export default function PosRegisterPage() {
             <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
               <div>
                 <CardTitle>Multi-Line Checkout</CardTitle>
-                <CardDescription>Split tenders across Cash, Card, UPI, Wallet, and Bank Transfer</CardDescription>
+                <CardDescription>
+                  Split tenders across Cash, Card, UPI, Wallet, and Bank Transfer + Thrive Loyalty
+                </CardDescription>
               </div>
               <div className="text-right">
                 <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
@@ -609,6 +802,80 @@ export default function PosRegisterPage() {
             </CardHeader>
             <CardContent>
               <form onSubmit={handleCheckout} className="space-y-4 text-xs">
+                {/* Customer & Thrive Loyalty Bar */}
+                <div className="grid grid-cols-1 gap-3 rounded-lg border border-border bg-muted/30 p-3 sm:grid-cols-12 sm:items-end">
+                  <div className="sm:col-span-5">
+                    <Field label="Walk-In / Loyalty Customer" htmlFor="pos-cust">
+                      <Select
+                        id="pos-cust"
+                        value={selectedCustomerId}
+                        onChange={(e) => {
+                          setSelectedCustomerId(e.target.value);
+                          setRedeemPoints("0");
+                        }}
+                        className="h-8 text-xs"
+                      >
+                        <option value="">Walk-in Retail Customer</option>
+                        {customers.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </Select>
+                    </Field>
+                  </div>
+                  <div className="sm:col-span-4">
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-foreground">
+                      <Award className="h-3.5 w-3.5 text-primary" />
+                      <span>
+                        {loyaltyProgram ? loyaltyProgram.name : "Thrive Loyalty Hook"}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px] text-muted-foreground">
+                      {!selectedCustomerId ? (
+                        "Select customer to earn/redeem points"
+                      ) : customerLoyaltyAccount ? (
+                        <span className="font-mono tabular-nums">
+                          {customerLoyaltyAccount.pointsBalance} pts ({customerLoyaltyAccount.tierName})
+                        </span>
+                      ) : loyaltyProgram ? (
+                        "Auto-enrolls customer on checkout"
+                      ) : (
+                        "Configure Thrive program to activate"
+                      )}
+                    </div>
+                  </div>
+                  <div className="sm:col-span-3">
+                    <Field label="Redeem Pts" htmlFor="pos-redeem">
+                      <Input
+                        id="pos-redeem"
+                        type="number"
+                        min={0}
+                        max={customerLoyaltyAccount?.pointsBalance ?? 0}
+                        disabled={!selectedCustomerId || !customerLoyaltyAccount}
+                        value={redeemPoints}
+                        onChange={(e) => setRedeemPoints(e.target.value)}
+                        className="h-8 text-right font-mono tabular-nums text-xs"
+                      />
+                    </Field>
+                  </div>
+                </div>
+
+                {selectedCustomerId && loyaltyProgram && (
+                  <label className="flex items-center gap-2 text-xs text-foreground">
+                    <input
+                      type="checkbox"
+                      checked={earnLoyalty}
+                      onChange={(e) => setEarnLoyalty(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-input accent-primary"
+                    />
+                    <span>
+                      Earn Thrive Loyalty points ({loyaltyProgram.earnRatePerCurrency} pts / 100{" "}
+                      {currencyCode}) on this POS sale
+                    </span>
+                  </label>
+                )}
+
                 <div className="space-y-2">
                   <div className="hidden grid-cols-12 gap-2 border-b border-border pb-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground sm:grid">
                     <span className="col-span-5">Item / Description</span>
@@ -691,20 +958,40 @@ export default function PosRegisterPage() {
                     </div>
                   ))}
 
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    onClick={() =>
-                      setCart((p) => [
-                        ...p,
-                        { description: "", quantity: "1", unitPrice: "0", taxRatePct: "18" },
-                      ])
-                    }
-                  >
-                    <Plus className="h-3 w-3" />
-                    Add Custom Line
-                  </Button>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() =>
+                        setCart((p) => [
+                          ...p,
+                          { description: "", quantity: "1", unitPrice: "0", taxRatePct: "18" },
+                        ])
+                      }
+                    >
+                      <Plus className="h-3 w-3" />
+                      Add Custom Line
+                    </Button>
+                    <div className="flex items-center gap-1.5">
+                      <Input
+                        aria-label="Park cart label"
+                        value={parkLabelInput}
+                        onChange={(e) => setParkLabelInput(e.target.value)}
+                        placeholder="Hold note (e.g. Table 4)"
+                        className="h-7 w-40 text-xs"
+                      />
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={handleParkCurrentCart}
+                      >
+                        <PauseCircle className="h-3 w-3" />
+                        Hold / Park Cart
+                      </Button>
+                    </div>
+                  </div>
                 </div>
 
                 {/* 5-Tender Split Grid */}
@@ -837,6 +1124,62 @@ export default function PosRegisterPage() {
         emptyTitle="No POS receipts yet"
         emptyDescription="Complete a register checkout to generate printable thermal receipts and GL vouchers."
       />
+
+      {/* Hold / Parked Carts SlideOver */}
+      <SlideOver
+        open={parkedDrawerOpen}
+        onClose={() => setParkedDrawerOpen(false)}
+        title={`Held / Parked Carts (${parkedCarts.length})`}
+        description="Resume any parked checkout cart or discard abandoned holds."
+        size="sm"
+      >
+        <div className="space-y-3">
+          {parkedCarts.length === 0 ? (
+            <p className="py-8 text-center text-xs text-muted-foreground">
+              No carts currently on hold. Use &quot;Hold / Park Cart&quot; during checkout to save a
+              customer&apos;s basket while serving the next shopper.
+            </p>
+          ) : (
+            parkedCarts.map((pk) => (
+              <div
+                key={pk.id}
+                className="space-y-2 rounded-lg border border-border bg-background p-3 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-foreground">{pk.label}</span>
+                  <span className="text-[10px] tabular-nums text-muted-foreground">
+                    {formatDateTimeShort(pk.parkedAt)}
+                  </span>
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  {pk.lines.length} line(s):{" "}
+                  {pk.lines
+                    .slice(0, 3)
+                    .map((l) => `${l.description || "Item"} ×${l.quantity}`)
+                    .join(", ")}
+                </div>
+                <div className="flex items-center justify-end gap-1.5">
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="text-destructive hover:text-destructive"
+                    onClick={() =>
+                      persistParkedCarts(parkedCarts.filter((x) => x.id !== pk.id))
+                    }
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    Discard
+                  </Button>
+                  <Button size="xs" onClick={() => handleResumeParkedCart(pk)}>
+                    <RotateCcw className="h-3 w-3" />
+                    Resume Cart
+                  </Button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </SlideOver>
 
       {/* Add POS Terminal SlideOver */}
       <SlideOver

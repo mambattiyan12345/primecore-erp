@@ -27,6 +27,9 @@
 | People & Payroll | `list_people`, `list_payroll_runs` | `run_payroll_cycle` | `payroll:operate`, `reports:read` |
 | Contributions & Customization | `list_contributions_summary`, `list_customization_config` | — (extensible via standard dry-run template) | Authenticated org scope |
 | Compliance, Reports, CFO & Ingestion | `get_compliance_overview`, `get_financial_statements`, `run_erp_report` (27 suite reports), `get_cfo_executive_brief`, `parse_uploaded_document` (+ `get_accounting_advisory` in Live Advisory engine) | `generate_compliance_return`, `scan_anomalies`, `stage_bulk_import` | `reports:read`, `accounting:write`, `accounting:post` |
+| Zoho 4-Menu Business Suites (CRM, Commerce, Payments, Sign, Marketing & Loyalty) | `list_crm_pipeline`, `list_commerce_orders`, `list_payments_and_checkout`, `list_sign_envelopes`, `list_marketing_and_events` | `create_crm_lead_or_deal`, `convert_deal_to_invoice`, `create_payment_link`, `create_sign_envelope`, `post_loyalty_points_entry` | `crm:read`, `crm:write`, `sales:read`, `sales:write`, `accounting:read`, `sign:operate`, `marketing:read` |
+
+> **Python SDK Parity Count:** `44` `READ_TOOLS` + `39` `WRITE_TOOLS` (38 write tools + `approve_pending_action`), enforced 100% in lockstep by `primebot.test.ts`.
 
 ## Python SDK Multi-Subagent Built-in Allows (`scripts/agy_erp_agent.py`)
 

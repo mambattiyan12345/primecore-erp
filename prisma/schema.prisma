@@ -475,6 +475,36 @@ model Organization {
   botMessages         BotMessage[]
   botPendingActions   BotPendingAction[]
   apiTokens           ApiToken[]
+
+  // Business Suite Relations (Finance, Commerce, Sales/CRM, Loyalty, Forms/Events/Academy, Marketing/Community)
+  signEnvelopes          SignEnvelope[]
+  signRecipients         SignRecipient[]
+  paymentPages           PaymentPage[]
+  paymentTransactions    PaymentTransaction[]
+  practiceTasksOwned     PracticeComplianceTask[] @relation("PracticeOwnerOrg")
+  practiceTasksAsClient  PracticeComplianceTask[] @relation("PracticeClientOrg")
+  commerceOrders         CommerceOrder[]
+  commerceOrderLines     CommerceOrderLine[]
+  crmPipelines           CrmPipeline[]
+  crmLeads               CrmLead[]
+  crmDeals               CrmDeal[]
+  crmActivities          CrmActivity[]
+  bookingServices        BookingService[]
+  bookingAppointments    BookingAppointment[]
+  loyaltyPrograms        LoyaltyProgram[]
+  loyaltyAccounts        LoyaltyAccount[]
+  loyaltyLedgerEntries   LoyaltyLedgerEntry[]
+  formSurveys            FormSurvey[]
+  formSubmissions        FormSubmission[]
+  eventWebinars          EventWebinar[]
+  eventRegistrations     EventRegistration[]
+  academyCourses         AcademyCourse[]
+  courseEnrollments      CourseEnrollment[]
+  marketingCampaigns     MarketingCampaign[]
+  webPublishAssets       WebPublishAsset[]
+  socialPosts            SocialPost[]
+  communitySpaces        CommunitySpace[]
+  communityPosts         CommunityPost[]
 }
 
 model FiscalYear {
@@ -765,6 +795,7 @@ model LedgerAccount {
   wcWip           WorkCenter[] @relation("WorkCenterWipAccount")
   wcOverhead      WorkCenter[] @relation("WorkCenterOverheadAccount")
   bankAccounts    BankAccount[]
+  loyaltyPrograms LoyaltyProgram[]
 
   @@unique([organizationId, code])
   @@index([organizationId, groupId])
@@ -854,6 +885,8 @@ model Voucher {
   productionJournals ProductionJournal[]
   jobWorkOrders JobWorkOrder[]
   payrollRuns   PayrollRun[]
+  paymentTransactions  PaymentTransaction[]
+  loyaltyLedgerEntries LoyaltyLedgerEntry[]
 
   @@unique([organizationId, voucherNumber])
   @@index([organizationId, postingDate, status])
@@ -1073,6 +1106,15 @@ model Party {
   customerSubscriptions CustomerSubscription[]
   posInvoices          PosInvoice[]
   jobWorkOrders        JobWorkOrder[]
+  paymentTransactions  PaymentTransaction[]
+  commerceOrders       CommerceOrder[]
+  crmLeadsConverted    CrmLead[]
+  crmDeals             CrmDeal[]
+  crmActivities        CrmActivity[]
+  bookingAppointments  BookingAppointment[]
+  loyaltyAccounts      LoyaltyAccount[]
+  eventRegistrations   EventRegistration[]
+  courseEnrollments    CourseEnrollment[]
 
   @@unique([organizationId, code])
   @@index([organizationId, partyType])
@@ -1116,6 +1158,7 @@ model SalesQuote {
   customer     Party            @relation(fields: [customerId], references: [id])
   lines        SalesQuoteLine[]
   salesOrders  SalesOrder[]
+  crmDeals     CrmDeal[]
 
   @@unique([organizationId, quoteNumber])
 }
@@ -1158,6 +1201,7 @@ model SalesOrder {
   lines        SalesOrderLine[]
   challans     DeliveryChallan[]
   invoices     SalesInvoice[]
+  crmDeals     CrmDeal[]
 
   @@unique([organizationId, orderNumber])
 }
@@ -1241,6 +1285,14 @@ model SalesInvoice {
   lines        SalesInvoiceLine[]
   creditNotes  CreditNote[]
   allocations  PaymentAllocation[]
+  paymentPages         PaymentPage[]
+  paymentTransactions  PaymentTransaction[]
+  practiceTasksBilled  PracticeComplianceTask[]
+  commerceOrders       CommerceOrder[]
+  crmDeals             CrmDeal[]
+  bookingAppointments  BookingAppointment[]
+  eventRegistrations   EventRegistration[]
+  courseEnrollments    CourseEnrollment[]
 
   @@unique([organizationId, invoiceNumber])
   @@index([organizationId, invoiceDate, status])
@@ -1319,6 +1371,7 @@ model CustomerPayment {
   customer     Party               @relation(fields: [customerId], references: [id])
   voucher      Voucher?            @relation(fields: [voucherId], references: [id], onDelete: SetNull)
   allocations  PaymentAllocation[]
+  paymentTransactions PaymentTransaction[]
 
   @@unique([organizationId, receiptNumber])
 }
@@ -1588,6 +1641,8 @@ model SubscriptionPlan {
   revenueAccount  LedgerAccount          @relation("PlanRevenueAccount", fields: [revenueAccountId], references: [id])
   deferredAccount LedgerAccount          @relation("PlanDeferredAccount", fields: [deferredAccountId], references: [id])
   subscriptions   CustomerSubscription[]
+  paymentPages    PaymentPage[]
+  communitySpaces CommunitySpace[]
 
   @@unique([organizationId, code])
 }
@@ -1907,6 +1962,7 @@ model Item {
   prodJournalLines   ProductionJournalLine[]
   jobWorkOrders      JobWorkOrder[]       @relation("JobWorkOutputItem")
   jobWorkLines       JobWorkLine[]
+  commerceOrderLines CommerceOrderLine[]
 
   @@unique([organizationId, sku])
   @@index([organizationId, itemType])
@@ -2158,8 +2214,9 @@ model Shipment {
   shippedDate    DateTime @default(now())
   status         String   @default("DISPATCHED")
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  pkg          Package?     @relation(fields: [packageId], references: [id], onDelete: SetNull)
+  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  pkg            Package?        @relation(fields: [packageId], references: [id], onDelete: SetNull)
+  commerceOrders CommerceOrder[]
 
   @@unique([organizationId, shipmentNumber])
 }
@@ -3329,7 +3386,8 @@ model DocumentFile {
   uploadedBy     String?
   createdAt      DateTime @default(now())
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  signEnvelopes SignEnvelope[]
 
   @@index([organizationId])
 }
@@ -3404,8 +3462,9 @@ model ContributionFund {
   isRestricted   Boolean  @default(false)
   createdAt      DateTime @default(now())
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   donations    Donation[]
+  paymentPages PaymentPage[]
 
   @@unique([organizationId, code])
 }
@@ -3469,6 +3528,8 @@ model JourneyPlan {
   actualVisits   Int      @default(0)
   collectedAmt   Decimal  @default(0) @db.Decimal(18, 4)
   status         String   @default("PLANNED")
+  stopsJson      Json?
+  notes          String?
   createdAt      DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
@@ -3585,4 +3646,676 @@ model ApiToken {
 
   @@index([organizationId, revokedAt])
   @@index([userId])
+}
+
+// ============================================================================
+// BUSINESS SUITES: FINANCE, COMMERCE, SALES/CRM, LOYALTY, MARKETING & COMMUNITY
+// ============================================================================
+
+// --- Finance Suite (Sign, Checkout, Payments, CA Practice) ---
+
+model SignEnvelope {
+  id               String    @id @default(cuid())
+  organizationId   String
+  envelopeNumber   String
+  title            String
+  documentFileId   String?
+  sourceEntityType String?
+  sourceEntityId   String?
+  documentSha256   String
+  signingOrder     String    @default("SEQUENTIAL")
+  status           String    @default("DRAFT")
+  fieldsJson       Json?
+  auditTrailJson   Json?
+  expiresAt        DateTime?
+  completedAt      DateTime?
+  createdById      String
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  organization Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  documentFile DocumentFile?   @relation(fields: [documentFileId], references: [id], onDelete: SetNull)
+  recipients   SignRecipient[]
+
+  @@unique([organizationId, envelopeNumber])
+  @@index([organizationId])
+  @@index([organizationId, status])
+}
+
+model SignRecipient {
+  id                String    @id @default(cuid())
+  organizationId    String
+  envelopeId        String
+  name              String
+  email             String
+  role              String    @default("SIGNER")
+  routingOrder      Int       @default(1)
+  token             String    @unique
+  status            String    @default("PENDING")
+  signedAt          DateTime?
+  signatureDataJson Json?
+  signerIp          String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  envelope     SignEnvelope @relation(fields: [envelopeId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([envelopeId])
+}
+
+model PaymentPage {
+  id                 String   @id @default(cuid())
+  organizationId     String
+  slug               String   @unique
+  title              String
+  description        String?
+  pageType           String   @default("ONE_TIME")
+  amount             Decimal  @default(0) @db.Decimal(18, 4)
+  currencyCode       String   @default("INR")
+  allowCustomAmount  Boolean  @default(false)
+  taxRatePct         Decimal  @default(0) @db.Decimal(8, 4)
+  hsnSacCode         String?
+  subscriptionPlanId String?
+  fundId             String?
+  salesInvoiceId     String?
+  brandingJson       Json?
+  isActive           Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  organization     Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  subscriptionPlan SubscriptionPlan?    @relation(fields: [subscriptionPlanId], references: [id], onDelete: SetNull)
+  fund             ContributionFund?    @relation(fields: [fundId], references: [id], onDelete: SetNull)
+  salesInvoice     SalesInvoice?        @relation(fields: [salesInvoiceId], references: [id], onDelete: SetNull)
+  transactions     PaymentTransaction[]
+
+  @@index([organizationId])
+  @@index([organizationId, isActive])
+}
+
+model PaymentTransaction {
+  id                 String   @id @default(cuid())
+  organizationId     String
+  txnNumber          String
+  sourceType         String
+  sourceId           String?
+  paymentPageId      String?
+  customerId         String?
+  method             String   @default("UPI")
+  grossAmount        Decimal  @db.Decimal(18, 4)
+  gatewayFee         Decimal  @default(0) @db.Decimal(18, 4)
+  gatewayFeeTax      Decimal  @default(0) @db.Decimal(18, 4)
+  netSettlement      Decimal  @db.Decimal(18, 4)
+  currencyCode       String   @default("INR")
+  status             String   @default("CAPTURED")
+  gatewayRef         String?
+  settlementBatchRef String?
+  voucherId          String?
+  salesInvoiceId     String?
+  customerPaymentId  String?
+  metadataJson       Json?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  organization    Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  paymentPage     PaymentPage?     @relation(fields: [paymentPageId], references: [id], onDelete: SetNull)
+  customer        Party?           @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  voucher         Voucher?         @relation(fields: [voucherId], references: [id], onDelete: SetNull)
+  salesInvoice    SalesInvoice?    @relation(fields: [salesInvoiceId], references: [id], onDelete: SetNull)
+  customerPayment CustomerPayment? @relation(fields: [customerPaymentId], references: [id], onDelete: SetNull)
+  commerceOrders  CommerceOrder[]
+
+  @@unique([organizationId, txnNumber])
+  @@index([organizationId])
+  @@index([organizationId, status])
+}
+
+model PracticeComplianceTask {
+  id                   String   @id @default(cuid())
+  organizationId       String
+  clientOrganizationId String
+  filingType           String
+  periodCode           String
+  dueDate              DateTime
+  assigneeUserId       String?
+  status               String   @default("PENDING")
+  workpaperJson        Json?
+  billedInvoiceId      String?
+  notes                String?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  organization       Organization  @relation("PracticeOwnerOrg", fields: [organizationId], references: [id], onDelete: Cascade)
+  clientOrganization Organization  @relation("PracticeClientOrg", fields: [clientOrganizationId], references: [id], onDelete: Cascade)
+  billedInvoice      SalesInvoice? @relation(fields: [billedInvoiceId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId])
+  @@index([clientOrganizationId])
+  @@index([organizationId, dueDate, status])
+}
+
+// --- Commerce & Storefront ---
+
+model CommerceOrder {
+  id                  String   @id @default(cuid())
+  organizationId      String
+  orderNumber         String
+  customerId          String?
+  customerName        String
+  customerEmail       String
+  customerPhone       String?
+  shippingAddressJson Json?
+  subtotal            Decimal  @db.Decimal(18, 4)
+  discountTotal       Decimal  @default(0) @db.Decimal(18, 4)
+  shippingTotal       Decimal  @default(0) @db.Decimal(18, 4)
+  loyaltyDiscount     Decimal  @default(0) @db.Decimal(18, 4)
+  taxTotal            Decimal  @default(0) @db.Decimal(18, 4)
+  grandTotal          Decimal  @db.Decimal(18, 4)
+  currencyCode        String   @default("INR")
+  couponCode          String?
+  loyaltyPointsUsed   Int      @default(0)
+  paymentStatus       String   @default("PENDING")
+  fulfillmentStatus   String   @default("NEW")
+  salesInvoiceId      String?
+  shipmentId          String?
+  paymentTxnId        String?
+  taxSnapshotJson     Json?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  customer     Party?              @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  salesInvoice SalesInvoice?       @relation(fields: [salesInvoiceId], references: [id], onDelete: SetNull)
+  shipment     Shipment?           @relation(fields: [shipmentId], references: [id], onDelete: SetNull)
+  paymentTxn   PaymentTransaction? @relation(fields: [paymentTxnId], references: [id], onDelete: SetNull)
+  lines        CommerceOrderLine[]
+
+  @@unique([organizationId, orderNumber])
+  @@index([organizationId])
+  @@index([organizationId, fulfillmentStatus])
+}
+
+model CommerceOrderLine {
+  id             String  @id @default(cuid())
+  organizationId String
+  orderId        String
+  itemId         String?
+  sku            String
+  name           String
+  hsnSacCode     String?
+  quantity       Decimal @db.Decimal(18, 4)
+  unitPrice      Decimal @db.Decimal(18, 4)
+  taxRatePct     Decimal @default(0) @db.Decimal(8, 4)
+  taxAmount      Decimal @default(0) @db.Decimal(18, 4)
+  lineTotal      Decimal @db.Decimal(18, 4)
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  order        CommerceOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  item         Item?         @relation(fields: [itemId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId])
+  @@index([orderId])
+}
+
+// --- Sales Suite (CRM, Bigin, Bookings, Thrive Loyalty) ---
+
+model CrmPipeline {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  teamType       String   @default("SALES")
+  stagesJson     Json
+  isDefault      Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  deals        CrmDeal[]
+
+  @@unique([organizationId, name])
+  @@index([organizationId])
+}
+
+model CrmLead {
+  id               String    @id @default(cuid())
+  organizationId   String
+  leadNumber       String
+  name             String
+  companyName      String?
+  email            String?
+  phone            String?
+  source           String    @default("DIRECT")
+  status           String    @default("NEW")
+  score            Int       @default(0)
+  estimatedValue   Decimal   @default(0) @db.Decimal(18, 4)
+  currencyCode     String    @default("INR")
+  ownerName        String?
+  notes            String?
+  convertedPartyId String?
+  convertedAt      DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  convertedParty Party?        @relation(fields: [convertedPartyId], references: [id], onDelete: SetNull)
+  deals          CrmDeal[]
+  activities     CrmActivity[]
+
+  @@unique([organizationId, leadNumber])
+  @@index([organizationId])
+  @@index([organizationId, status])
+}
+
+model CrmDeal {
+  id                String    @id @default(cuid())
+  organizationId    String
+  dealNumber        String
+  pipelineId        String
+  title             String
+  stage             String    @default("QUALIFICATION")
+  amount            Decimal   @default(0) @db.Decimal(18, 4)
+  currencyCode      String    @default("INR")
+  probabilityPct    Decimal   @default(25) @db.Decimal(6, 2)
+  expectedCloseDate DateTime?
+  status            String    @default("OPEN")
+  ownerName         String?
+  partyId           String?
+  leadId            String?
+  salesQuoteId      String?
+  salesOrderId      String?
+  salesInvoiceId    String?
+  notes             String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  pipeline     CrmPipeline   @relation(fields: [pipelineId], references: [id], onDelete: Cascade)
+  party        Party?        @relation(fields: [partyId], references: [id], onDelete: SetNull)
+  lead         CrmLead?      @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  salesQuote   SalesQuote?   @relation(fields: [salesQuoteId], references: [id], onDelete: SetNull)
+  salesOrder   SalesOrder?   @relation(fields: [salesOrderId], references: [id], onDelete: SetNull)
+  salesInvoice SalesInvoice? @relation(fields: [salesInvoiceId], references: [id], onDelete: SetNull)
+  activities   CrmActivity[]
+
+  @@unique([organizationId, dealNumber])
+  @@index([organizationId])
+  @@index([pipelineId, stage])
+}
+
+model CrmActivity {
+  id             String    @id @default(cuid())
+  organizationId String
+  activityType   String
+  subject        String
+  notes          String?
+  status         String    @default("OPEN")
+  dueAt          DateTime?
+  completedAt    DateTime?
+  leadId         String?
+  dealId         String?
+  partyId        String?
+  metadataJson   Json?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  lead         CrmLead?     @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  deal         CrmDeal?     @relation(fields: [dealId], references: [id], onDelete: SetNull)
+  party        Party?       @relation(fields: [partyId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId])
+  @@index([organizationId, activityType])
+}
+
+model BookingService {
+  id               String   @id @default(cuid())
+  organizationId   String
+  slug             String   @unique
+  title            String
+  description      String?
+  durationMinutes  Int      @default(30)
+  feeAmount        Decimal  @default(0) @db.Decimal(18, 4)
+  currencyCode     String   @default("INR")
+  taxRatePct       Decimal  @default(18) @db.Decimal(8, 4)
+  hsnSacCode       String   @default("998314")
+  availabilityJson Json?
+  isActive         Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  appointments BookingAppointment[]
+
+  @@index([organizationId])
+  @@index([organizationId, isActive])
+}
+
+model BookingAppointment {
+  id             String   @id @default(cuid())
+  organizationId String
+  serviceId      String
+  partyId        String?
+  customerName   String
+  customerEmail  String
+  customerPhone  String?
+  scheduledAt    DateTime
+  status         String   @default("CONFIRMED")
+  paymentTxnId   String?
+  salesInvoiceId String?
+  notes          String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  service      BookingService @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  party        Party?         @relation(fields: [partyId], references: [id], onDelete: SetNull)
+  salesInvoice SalesInvoice?  @relation(fields: [salesInvoiceId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId])
+  @@index([serviceId, scheduledAt])
+}
+
+model LoyaltyProgram {
+  id                       String   @id @default(cuid())
+  organizationId           String
+  name                     String
+  earnRatePerCurrency      Decimal  @default(1) @db.Decimal(18, 4)
+  redemptionValuePerPoint  Decimal  @default(1) @db.Decimal(18, 4)
+  tiersJson                Json?
+  liabilityAccountId       String?
+  isActive                 Boolean  @default(true)
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
+
+  organization     Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  liabilityAccount LedgerAccount?   @relation(fields: [liabilityAccountId], references: [id], onDelete: SetNull)
+  accounts         LoyaltyAccount[]
+
+  @@unique([organizationId, name])
+  @@index([organizationId])
+}
+
+model LoyaltyAccount {
+  id             String   @id @default(cuid())
+  organizationId String
+  programId      String
+  partyId        String
+  pointsBalance  Int      @default(0)
+  lifetimePoints Int      @default(0)
+  tierName       String   @default("BRONZE")
+  referralCode   String   @unique
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  program      LoyaltyProgram       @relation(fields: [programId], references: [id], onDelete: Cascade)
+  party        Party                @relation(fields: [partyId], references: [id], onDelete: Cascade)
+  entries      LoyaltyLedgerEntry[]
+
+  @@unique([programId, partyId])
+  @@index([organizationId])
+}
+
+model LoyaltyLedgerEntry {
+  id             String   @id @default(cuid())
+  organizationId String
+  accountId      String
+  entryType      String
+  pointsDelta    Int
+  monetaryValue  Decimal  @db.Decimal(18, 4)
+  sourceType     String?
+  sourceId       String?
+  voucherId      String?
+  notes          String?
+  createdAt      DateTime @default(now())
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  account      LoyaltyAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  voucher      Voucher?       @relation(fields: [voucherId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId])
+  @@index([accountId, createdAt])
+}
+
+// --- Forms, Surveys, Events, Webinars & Academy ---
+
+model FormSurvey {
+  id             String   @id @default(cuid())
+  organizationId String
+  kind           String   @default("FORM")
+  slug           String   @unique
+  title          String
+  description    String?
+  fieldsJson     Json
+  settingsJson   Json?
+  isPublished    Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  submissions  FormSubmission[]
+
+  @@index([organizationId])
+  @@index([organizationId, kind])
+}
+
+model FormSubmission {
+  id              String   @id @default(cuid())
+  organizationId  String
+  formId          String
+  submitterName   String?
+  submitterEmail  String?
+  answersJson     Json
+  npsScore        Int?
+  consentGiven    Boolean  @default(false)
+  convertedLeadId String?
+  createdAt       DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  form         FormSurvey   @relation(fields: [formId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([formId, createdAt])
+}
+
+model EventWebinar {
+  id             String    @id @default(cuid())
+  organizationId String
+  kind           String    @default("EVENT")
+  slug           String    @unique
+  title          String
+  description    String?
+  startsAt       DateTime
+  endsAt         DateTime?
+  venueOrUrl     String?
+  ticketPrice    Decimal   @default(0) @db.Decimal(18, 4)
+  currencyCode   String    @default("INR")
+  taxRatePct     Decimal   @default(18) @db.Decimal(8, 4)
+  hsnSacCode     String    @default("998596")
+  capacity       Int       @default(100)
+  agendaJson     Json?
+  isPublished    Boolean   @default(true)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization  Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  registrations EventRegistration[]
+
+  @@index([organizationId])
+  @@index([organizationId, kind])
+}
+
+model EventRegistration {
+  id             String    @id @default(cuid())
+  organizationId String
+  eventId        String
+  ticketCode     String    @unique
+  attendeeName   String
+  attendeeEmail  String
+  attendeePhone  String?
+  partyId        String?
+  couponCode     String?
+  amountPaid     Decimal   @default(0) @db.Decimal(18, 4)
+  status         String    @default("REGISTERED")
+  checkedInAt    DateTime?
+  salesInvoiceId String?
+  paymentTxnId   String?
+  createdAt      DateTime  @default(now())
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  event        EventWebinar  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  party        Party?        @relation(fields: [partyId], references: [id], onDelete: SetNull)
+  salesInvoice SalesInvoice? @relation(fields: [salesInvoiceId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId])
+  @@index([eventId])
+}
+
+model AcademyCourse {
+  id             String   @id @default(cuid())
+  organizationId String
+  slug           String   @unique
+  title          String
+  description    String?
+  price          Decimal  @default(0) @db.Decimal(18, 4)
+  currencyCode   String   @default("INR")
+  taxRatePct     Decimal  @default(18) @db.Decimal(8, 4)
+  hsnSacCode     String   @default("999293")
+  curriculumJson Json?
+  isPublished    Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  enrollments  CourseEnrollment[]
+
+  @@index([organizationId])
+  @@index([organizationId, isPublished])
+}
+
+model CourseEnrollment {
+  id              String    @id @default(cuid())
+  organizationId  String
+  courseId        String
+  learnerName     String
+  learnerEmail    String
+  partyId         String?
+  progressPct     Int       @default(0)
+  certificateCode String    @unique
+  completedAt     DateTime?
+  salesInvoiceId  String?
+  paymentTxnId    String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  course       AcademyCourse @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  party        Party?        @relation(fields: [partyId], references: [id], onDelete: SetNull)
+  salesInvoice SalesInvoice? @relation(fields: [salesInvoiceId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId])
+  @@index([courseId])
+}
+
+// --- Marketing, Builders, Social, Domains, PageSense, DAP, TouchPoint, Publish & Community ---
+
+model MarketingCampaign {
+  id             String    @id @default(cuid())
+  organizationId String
+  kind           String    @default("EMAIL_CAMPAIGN")
+  name           String
+  channel        String    @default("EMAIL")
+  status         String    @default("DRAFT")
+  webhookToken   String?   @unique
+  configJson     Json?
+  metricsJson    Json?
+  scheduledAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([organizationId, kind])
+}
+
+model WebPublishAsset {
+  id             String   @id @default(cuid())
+  organizationId String
+  kind           String
+  slug           String   @unique
+  title          String
+  status         String   @default("DRAFT")
+  isPublished    Boolean  @default(false)
+  contentJson    Json?
+  analyticsJson  Json?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([organizationId, kind])
+}
+
+model SocialPost {
+  id             String    @id @default(cuid())
+  organizationId String
+  channel        String
+  content        String    @db.Text
+  mediaUrl       String?
+  scheduledAt    DateTime?
+  publishedAt    DateTime?
+  status         String    @default("DRAFT")
+  metricsJson    Json?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([organizationId, status])
+}
+
+model CommunitySpace {
+  id                 String   @id @default(cuid())
+  organizationId     String
+  slug               String   @unique
+  name               String
+  description        String?
+  visibility         String   @default("PUBLIC")
+  subscriptionPlanId String?
+  isActive           Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  subscriptionPlan SubscriptionPlan? @relation(fields: [subscriptionPlanId], references: [id], onDelete: SetNull)
+  posts            CommunityPost[]
+
+  @@index([organizationId])
+  @@index([organizationId, isActive])
+}
+
+model CommunityPost {
+  id             String   @id @default(cuid())
+  organizationId String
+  spaceId        String
+  authorName     String
+  authorEmail    String?
+  title          String
+  body           String   @db.Text
+  upvotes        Int      @default(0)
+  status         String   @default("PUBLISHED")
+  repliesJson    Json?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  space        CommunitySpace @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([spaceId, createdAt])
 }

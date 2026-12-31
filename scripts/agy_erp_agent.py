@@ -79,6 +79,11 @@ READ_TOOLS = [
     "get_cfo_executive_brief",
     "parse_uploaded_document",
     "get_accounting_advisory",
+    "list_crm_pipeline",
+    "list_commerce_orders",
+    "list_payments_and_checkout",
+    "list_sign_envelopes",
+    "list_marketing_and_events",
 ]
 
 WRITE_TOOLS = [
@@ -115,6 +120,11 @@ WRITE_TOOLS = [
     "scan_anomalies",
     "create_backup_snapshot",
     "stage_bulk_import",
+    "create_crm_lead_or_deal",
+    "convert_deal_to_invoice",
+    "create_payment_link",
+    "create_sign_envelope",
+    "post_loyalty_points_entry",
     "approve_pending_action",
 ]
 
@@ -154,6 +164,22 @@ ADVISORY_HINTS = {
     "split_company_fy": (
         "DO: Run pre-split verification, fold prior P&L into Retained Earnings (3100), and verify SUM(Dr) === SUM(Cr) carried forward. "
         "DON'T: Never split while unbalanced vouchers exist."
+    ),
+    "convert_deal_to_invoice": (
+        "DO: Verify explicit exchange_rate for foreign-currency deals and HSN/SAC code before posting AR/Revenue/GST. "
+        "DON'T: Never convert an already-invoiced or lost CRM deal."
+    ),
+    "create_payment_link": (
+        "DO: Route service advances u/s 13(2) to GL 2220 (is_retainer_advance=True) and verify UPI VPA format. "
+        "DON'T: Never post payment gateway captures without clearing (1030) and fee ITC (6510/1200) splits."
+    ),
+    "create_sign_envelope": (
+        "DO: Include IT Act Sec 3A Simple Electronic Signature disclosure and at least one SIGNER or APPROVER. "
+        "DON'T: Never execute Schedule I statutory instruments (POA/conveyance) without licensed Aadhaar eSign / Class-3 DSC."
+    ),
+    "post_loyalty_points_entry": (
+        "DO: Defer earned points to GL 2230 (Ind AS 115), release redeemed points via CGST Sec 15(3) Dr 2230 / Cr 4000, and book breakage to 4210. "
+        "DON'T: Never book loyalty breakage to 4300 Scrap Recovery or allow negative point balances."
     ),
 }
 

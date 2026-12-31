@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/db";
 import { hasPermission } from "@/lib/auth/rbac";
+import { assertActiveOrganizationForMutation } from "@/lib/auth/session";
 import { assertNotLocked } from "@/lib/governance/record-lock";
 import { recordEditLog } from "@/lib/governance/edit-log";
 import { createRecordLock, releaseRecordLock } from "@/lib/governance/record-lock";
@@ -33,6 +34,20 @@ import { runAnomalyScan } from "@/lib/erp/anomaly-forecast-engine";
 import { dryRunOrImportTally } from "@/lib/importers/tally-xml-json";
 import { importZohoCsvParties } from "@/lib/importers/zoho-csv";
 import { extractTaxIdentifiers } from "@/lib/importers/ai-doc-parser";
+import {
+  computeEnvelopeSha256,
+  createPaymentPage,
+  createSignEnvelope,
+  type PaymentPageType,
+} from "@/lib/suites/finance-commerce-service";
+import {
+  convertCrmDealToDocument,
+  createCrmDeal,
+  createCrmLead,
+  DEFAULT_CRM_PIPELINES,
+  postLoyaltyPointsEntry,
+  resolveDocumentExchangeRate,
+} from "@/lib/suites/sales-suite-service";
 import { assertTenantOwnership } from "@/lib/bot/company-guard";
 import { d, divMoney, isEqualMoney, mulMoney, roundMoney, sumMoney, toDbDecimal, toMoneyString } from "@/lib/decimal";
 import type { BotExecutionContext, ErpToolDefinition, ToolDryRunPreview } from "@/lib/bot/types";
@@ -3807,6 +3822,623 @@ export const WRITE_TOOLS: ErpToolDefinition[] = [
         summary: `Imported ${res.job?.importedRows ?? 0}/${res.job?.totalRows ?? 0} Tally vouchers from "${fileName}" (rollback supported in Importers).`,
         data: { job: res.job },
         resultHref: "/settings/importers",
+      };
+    },
+  },
+
+  // 15. ZOHO 4-MENU BUSINESS SUITE WRITE TOOLS (TWO-STEP DRY-RUN + COMMIT)
+  {
+    name: "create_crm_lead_or_deal",
+    domain: "crm",
+    description:
+      "Create a CRM Lead (with deterministic lead score) or a CRM Pipeline Deal in the active company.",
+    kind: "WRITE",
+    requiredPermission: "crm:write",
+    parameters: {
+      record_kind: { type: "string", description: "LEAD or DEAL", required: true, enum: ["LEAD", "DEAL"] },
+      title_or_name: { type: "string", description: "Lead full name or Deal title", required: true },
+      company_name: { type: "string", description: "Optional company name (for LEAD)" },
+      email: { type: "string", description: "Optional contact email (for LEAD)" },
+      phone: { type: "string", description: "Optional phone number (for LEAD)" },
+      source: { type: "string", description: "Optional lead source (DIRECT, WEB, REFERRAL, etc.)" },
+      amount: { type: "number", description: "Estimated lead value or deal amount" },
+      pipeline_name: { type: "string", description: "Optional CRM pipeline name (for DEAL)" },
+      stage: { type: "string", description: "Optional stage name (for DEAL)" },
+      notes: { type: "string", description: "Optional notes" },
+    },
+    async dryRun(args, ctx): Promise<ToolDryRunPreview> {
+      const rbac = checkRbac(ctx, "crm:write");
+      assertActiveOrganizationForMutation(ctx.organization.status ?? "ACTIVE", "CRM lead/deal staging");
+
+      const recordKind = String(args.record_kind ?? "LEAD").trim().toUpperCase();
+      if (recordKind !== "LEAD" && recordKind !== "DEAL") {
+        throw new Error('record_kind must be either "LEAD" or "DEAL".');
+      }
+      const titleOrName = String(args.title_or_name ?? "").trim();
+      if (titleOrName.length < 2) {
+        throw new Error("title_or_name must be at least 2 characters.");
+      }
+      const amount = roundMoney(String(args.amount ?? 0), 2);
+      if (amount.lt(0)) throw new Error("Amount cannot be negative.");
+
+      let pipelineId: string | null = null;
+      let pipelineLabel = "Default Sales Pipeline";
+      if (recordKind === "DEAL") {
+        const ref = typeof args.pipeline_name === "string" ? args.pipeline_name.trim() : "";
+        const found = await prisma.crmPipeline.findFirst({
+          where: {
+            organizationId: ctx.organization.organizationId,
+            ...(ref ? { name: { contains: ref, mode: "insensitive" } } : {}),
+          },
+          orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }],
+        });
+        if (found) {
+          pipelineId = found.id;
+          pipelineLabel = found.name;
+        }
+      }
+
+      return {
+        actionSummary: `Create CRM ${recordKind} "${titleOrName}" (${ctx.organization.baseCurrencyCode} ${amount.toFixed(2)}) in ${ctx.organization.name}`,
+        headline: `Create CRM ${recordKind}: ${titleOrName}`,
+        details: [
+          { label: "Record Type", value: recordKind },
+          { label: "Name / Title", value: titleOrName },
+          ...(recordKind === "DEAL" ? [{ label: "Pipeline", value: pipelineLabel }] : []),
+          { label: "Value", value: `${ctx.organization.baseCurrencyCode} ${amount.toFixed(2)}` },
+          ...(args.email ? [{ label: "Email", value: String(args.email) }] : []),
+          ...(args.company_name ? [{ label: "Company", value: String(args.company_name) }] : []),
+        ],
+        resolvedArgs: {
+          record_kind: recordKind,
+          title_or_name: titleOrName,
+          company_name: args.company_name ? String(args.company_name).trim() : null,
+          email: args.email ? String(args.email).trim() : null,
+          phone: args.phone ? String(args.phone).trim() : null,
+          source: args.source ? String(args.source).trim().toUpperCase() : "PRIMEBOT",
+          amount: amount.toFixed(2),
+          pipeline_id: pipelineId,
+          stage: args.stage ? String(args.stage).trim().toUpperCase() : undefined,
+          notes: args.notes ? String(args.notes).trim() : null,
+        },
+        checks: {
+          rbacOk: rbac.ok,
+          rbacPermission: rbac.perm,
+          periodLockOk: true,
+          tenantOwnershipOk: true,
+          companyMatched: true,
+        },
+      };
+    },
+    async commit(args, ctx) {
+      if (!hasPermission(ctx.session.role, "crm:write")) {
+        throw new Error("Forbidden: missing permission 'crm:write'.");
+      }
+      assertActiveOrganizationForMutation(ctx.organization.status ?? "ACTIVE", "CRM lead/deal creation");
+
+      const recordKind = String(args.record_kind).toUpperCase();
+      if (recordKind === "DEAL") {
+        let pipelineId = typeof args.pipeline_id === "string" && args.pipeline_id ? args.pipeline_id : null;
+        if (!pipelineId) {
+          let existing = await prisma.crmPipeline.findFirst({
+            where: { organizationId: ctx.organization.organizationId },
+            orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }],
+          });
+          if (!existing) {
+            const tpl = DEFAULT_CRM_PIPELINES[0];
+            existing = await prisma.crmPipeline.create({
+              data: {
+                organizationId: ctx.organization.organizationId,
+                name: tpl.name,
+                teamType: tpl.teamType,
+                stagesJson: tpl.stages,
+                isDefault: true,
+              },
+            });
+          }
+          pipelineId = existing.id;
+        }
+        const deal = await createCrmDeal({
+          organizationId: ctx.organization.organizationId,
+          pipelineId,
+          title: String(args.title_or_name),
+          stage: args.stage ? String(args.stage) : undefined,
+          amount: String(args.amount ?? "0"),
+          currencyCode: ctx.organization.baseCurrencyCode,
+          notes: args.notes ? String(args.notes) : "[PrimeBot] Staged CRM deal",
+          actorId: ctx.session.userId,
+        });
+        return {
+          summary: `Created CRM Deal ${deal.dealNumber} "${deal.title}" (${deal.currencyCode} ${toMoneyString(deal.amount)}).`,
+          data: { deal },
+          resultHref: "/sales/crm",
+        };
+      }
+
+      const lead = await createCrmLead({
+        organizationId: ctx.organization.organizationId,
+        name: String(args.title_or_name),
+        companyName: args.company_name ? String(args.company_name) : null,
+        email: args.email ? String(args.email) : null,
+        phone: args.phone ? String(args.phone) : null,
+        source: args.source ? String(args.source) : "PRIMEBOT",
+        estimatedValue: String(args.amount ?? "0"),
+        currencyCode: ctx.organization.baseCurrencyCode,
+        notes: args.notes ? String(args.notes) : "[PrimeBot] Staged CRM lead",
+        actorId: ctx.session.userId,
+      });
+      return {
+        summary: `Created CRM Lead ${lead.leadNumber} "${lead.name}" (Deterministic Score: ${lead.score}).`,
+        data: { lead },
+        resultHref: "/sales/crm",
+      };
+    },
+  },
+  {
+    name: "convert_deal_to_invoice",
+    domain: "crm",
+    description:
+      "Convert an open CRM Deal into a posted SalesInvoice (marks Deal WON, posts double-entry AR/Revenue/GST voucher with FX fail-closed guard).",
+    kind: "WRITE",
+    requiredPermission: "sales:write",
+    parameters: {
+      deal_ref: { type: "string", description: "CRM Deal ID, Deal Number (e.g. DL-0001), or Title", required: true },
+      tax_rate_pct: { type: "number", description: "Tax rate percentage (default 18 for INDIA_GST, 0 otherwise)" },
+      hsn_sac_code: { type: "string", description: "Optional HSN/SAC code (default 998314)" },
+      exchange_rate: { type: "number", description: "Required FX exchange rate if deal currency differs from company base currency" },
+    },
+    async dryRun(args, ctx): Promise<ToolDryRunPreview> {
+      const rbac = checkRbac(ctx, "sales:write");
+      assertActiveOrganizationForMutation(ctx.organization.status ?? "ACTIVE", "CRM deal invoice conversion");
+
+      const ref = String(args.deal_ref ?? "").trim();
+      if (!ref) throw new Error("deal_ref is required.");
+
+      const deal = await prisma.crmDeal.findFirst({
+        where: {
+          organizationId: ctx.organization.organizationId,
+          OR: [
+            { id: ref },
+            { dealNumber: { equals: ref, mode: "insensitive" } },
+            { title: { contains: ref, mode: "insensitive" } },
+          ],
+        },
+        include: { party: { select: { name: true } } },
+      });
+      if (!deal) {
+        throw new Error(`CRM Deal matching "${ref}" not found in ${ctx.organization.name}.`);
+      }
+      if (deal.salesInvoiceId) {
+        throw new Error(`Deal ${deal.dealNumber} has already been converted to a Sales Invoice.`);
+      }
+      const dealAmt = roundMoney(deal.amount.toString(), 2);
+      if (dealAmt.lte(0)) {
+        throw new Error(`Deal ${deal.dealNumber} amount must be greater than zero.`);
+      }
+
+      const fx = resolveDocumentExchangeRate(
+        deal.currencyCode,
+        ctx.organization.baseCurrencyCode,
+        args.exchange_rate !== undefined && args.exchange_rate !== null
+          ? String(args.exchange_rate)
+          : null
+      );
+      const defaultTax = ctx.organization.activeTaxRegime === "INDIA_GST" ? "18" : "0";
+      const taxRate = roundMoney(String(args.tax_rate_pct ?? defaultTax), 2);
+      const taxAmt = roundMoney(mulMoney(dealAmt, divMoney(taxRate, 100, 6), 4), 2);
+      const grandTotal = roundMoney(dealAmt.plus(taxAmt), 2);
+
+      let periodLockOk = true;
+      try {
+        await assertNotLocked({
+          organizationId: ctx.organization.organizationId,
+          postingDate: new Date(todayIso()),
+          moduleKey: "SALES",
+        });
+      } catch {
+        periodLockOk = false;
+      }
+
+      return {
+        actionSummary: `Convert CRM Deal ${deal.dealNumber} ("${deal.title}") to posted Sales Invoice (${fx.currencyCode} ${grandTotal.toFixed(2)})`,
+        headline: `Convert Deal ${deal.dealNumber} → Sales Invoice`,
+        drCrLines: [
+          { accountCode: "1100", accountName: "Accounts Receivable", debit: grandTotal.toFixed(2), credit: "0.00" },
+          { accountCode: "4000", accountName: "Sales Revenue", debit: "0.00", credit: dealAmt.toFixed(2) },
+          ...(taxAmt.gt(0)
+            ? [{ accountCode: "2100", accountName: "Output Tax Payable", debit: "0.00", credit: taxAmt.toFixed(2) }]
+            : []),
+        ],
+        totals: { debit: grandTotal.toFixed(2), credit: grandTotal.toFixed(2), balanced: true },
+        details: [
+          { label: "Deal", value: `${deal.dealNumber} — ${deal.title}` },
+          { label: "Customer", value: deal.party?.name ?? "Auto-create from Deal/Lead" },
+          { label: "Currency & FX", value: `${fx.currencyCode} @ ${fx.exchangeRate}` },
+          { label: "Tax Rate", value: `${taxRate.toFixed(2)}%` },
+        ],
+        resolvedArgs: {
+          deal_id: deal.id,
+          tax_rate_pct: taxRate.toFixed(2),
+          hsn_sac_code: args.hsn_sac_code ? String(args.hsn_sac_code).trim() : "998314",
+          exchange_rate: fx.exchangeRate,
+        },
+        checks: {
+          rbacOk: rbac.ok,
+          rbacPermission: rbac.perm,
+          periodLockOk,
+          tenantOwnershipOk: true,
+          companyMatched: true,
+        },
+      };
+    },
+    async commit(args, ctx) {
+      if (!hasPermission(ctx.session.role, "sales:write")) {
+        throw new Error("Forbidden: missing permission 'sales:write'.");
+      }
+      assertActiveOrganizationForMutation(ctx.organization.status ?? "ACTIVE", "CRM deal invoice conversion");
+
+      const res = await convertCrmDealToDocument({
+        organizationId: ctx.organization.organizationId,
+        dealId: String(args.deal_id),
+        targetType: "INVOICE",
+        taxRatePct: args.tax_rate_pct ? String(args.tax_rate_pct) : undefined,
+        hsnSacCode: args.hsn_sac_code ? String(args.hsn_sac_code) : undefined,
+        exchangeRate: args.exchange_rate ? String(args.exchange_rate) : null,
+        actorId: ctx.session.userId,
+      });
+      return {
+        summary: `Converted CRM Deal ${res.deal.dealNumber} to posted Sales Invoice ${res.invoice?.invoiceNumber ?? ""} (Deal marked WON).`,
+        data: { deal: res.deal, invoice: res.invoice },
+        resultHref: "/sales/invoices",
+      };
+    },
+  },
+  {
+    name: "create_payment_link",
+    domain: "payments",
+    description:
+      "Create a shareable hosted Checkout payment link (/p/pay/[slug]) for one-time payments, retainers, donations, or invoice settlement.",
+    kind: "WRITE",
+    requiredPermission: "sales:write",
+    parameters: {
+      title: { type: "string", description: "Payment page title", required: true },
+      amount: { type: "number", description: "Fixed payment amount (required unless allow_custom_amount is true)" },
+      page_type: {
+        type: "string",
+        description: "ONE_TIME, RECURRING, INVOICE_SETTLEMENT, or DONATION",
+        enum: ["ONE_TIME", "RECURRING", "INVOICE_SETTLEMENT", "DONATION"],
+      },
+      allow_custom_amount: { type: "boolean", description: "Allow payer to enter custom amount" },
+      tax_rate_pct: { type: "number", description: "Optional GST/VAT percentage" },
+      hsn_sac_code: { type: "string", description: "Optional HSN/SAC code" },
+      upi_vpa: { type: "string", description: "Optional UPI VPA for camera-scannable QR generation" },
+      invoice_number: { type: "string", description: "Optional existing SalesInvoice number to settle" },
+      is_retainer_advance: { type: "boolean", description: "Treat as Sec 13(2) service retainer advance (GL 2220)" },
+    },
+    async dryRun(args, ctx): Promise<ToolDryRunPreview> {
+      const rbac = checkRbac(ctx, "sales:write");
+      assertActiveOrganizationForMutation(ctx.organization.status ?? "ACTIVE", "Payment link creation");
+
+      const title = String(args.title ?? "").trim();
+      if (title.length < 2) throw new Error("Payment link title must be at least 2 characters.");
+      const pageType = (String(args.page_type ?? "ONE_TIME").toUpperCase()) as PaymentPageType;
+      const allowCustom = isTruthyFlag(args.allow_custom_amount);
+
+      let salesInvoiceId: string | null = null;
+      let resolvedAmount = roundMoney(String(args.amount ?? 0), 2);
+      if (typeof args.invoice_number === "string" && args.invoice_number.trim()) {
+        const inv = await prisma.salesInvoice.findFirst({
+          where: {
+            organizationId: ctx.organization.organizationId,
+            invoiceNumber: { equals: args.invoice_number.trim(), mode: "insensitive" },
+          },
+        });
+        if (!inv) {
+          throw new Error(`Sales Invoice "${args.invoice_number}" not found in ${ctx.organization.name}.`);
+        }
+        salesInvoiceId = inv.id;
+        if (resolvedAmount.lte(0)) {
+          resolvedAmount = roundMoney(inv.balanceDue.toString(), 2);
+        }
+      }
+      if (!allowCustom && resolvedAmount.lte(0)) {
+        throw new Error("Fixed-amount payment links require an amount greater than zero.");
+      }
+
+      return {
+        actionSummary: `Create hosted payment link "${title}" (${ctx.organization.baseCurrencyCode} ${resolvedAmount.toFixed(2)}, ${pageType})`,
+        headline: `Create Hosted Payment Link: ${title}`,
+        details: [
+          { label: "Title", value: title },
+          { label: "Page Type", value: pageType },
+          { label: "Amount", value: allowCustom && resolvedAmount.lte(0) ? "Payer-Entered" : `${ctx.organization.baseCurrencyCode} ${resolvedAmount.toFixed(2)}` },
+          { label: "UPI QR VPA", value: args.upi_vpa ? String(args.upi_vpa) : "None" },
+        ],
+        resolvedArgs: {
+          title,
+          amount: resolvedAmount.toFixed(2),
+          page_type: pageType,
+          allow_custom_amount: allowCustom,
+          tax_rate_pct: roundMoney(String(args.tax_rate_pct ?? 0), 2).toFixed(2),
+          hsn_sac_code: args.hsn_sac_code ? String(args.hsn_sac_code).trim() : null,
+          upi_vpa: args.upi_vpa ? String(args.upi_vpa).trim() : null,
+          sales_invoice_id: salesInvoiceId,
+          is_retainer_advance: isTruthyFlag(args.is_retainer_advance),
+        },
+        checks: {
+          rbacOk: rbac.ok,
+          rbacPermission: rbac.perm,
+          periodLockOk: true,
+          tenantOwnershipOk: true,
+          companyMatched: true,
+        },
+      };
+    },
+    async commit(args, ctx) {
+      if (!hasPermission(ctx.session.role, "sales:write")) {
+        throw new Error("Forbidden: missing permission 'sales:write'.");
+      }
+      assertActiveOrganizationForMutation(ctx.organization.status ?? "ACTIVE", "Payment link creation");
+
+      const page = await createPaymentPage({
+        organizationId: ctx.organization.organizationId,
+        title: String(args.title),
+        pageType: (String(args.page_type ?? "ONE_TIME") as PaymentPageType),
+        amount: String(args.amount ?? "0"),
+        currencyCode: ctx.organization.baseCurrencyCode,
+        allowCustomAmount: Boolean(args.allow_custom_amount),
+        taxRatePct: String(args.tax_rate_pct ?? "0"),
+        hsnSacCode: args.hsn_sac_code ? String(args.hsn_sac_code) : null,
+        salesInvoiceId: args.sales_invoice_id ? String(args.sales_invoice_id) : null,
+        upiVpa: args.upi_vpa ? String(args.upi_vpa) : null,
+        isRetainerAdvance: Boolean(args.is_retainer_advance),
+        actorId: ctx.session.userId,
+      });
+
+      return {
+        summary: `Published hosted payment link "${page.title}" at /p/pay/${page.slug}.`,
+        data: { paymentPage: page, publicUrl: `/p/pay/${page.slug}` },
+        resultHref: "/finance/checkout",
+      };
+    },
+  },
+  {
+    name: "create_sign_envelope",
+    domain: "sign",
+    description:
+      "Create a tamper-evident SHA-256 Sign e-signature envelope with sequential/parallel routing and unique recipient signing token.",
+    kind: "WRITE",
+    requiredPermission: "sign:operate",
+    parameters: {
+      title: { type: "string", description: "Agreement / document title", required: true },
+      recipient_name: { type: "string", description: "Signer full name", required: true },
+      recipient_email: { type: "string", description: "Signer email address", required: true },
+      recipient_role: { type: "string", description: "SIGNER or APPROVER", enum: ["SIGNER", "APPROVER"] },
+      signing_order: { type: "string", description: "SEQUENTIAL or PARALLEL", enum: ["SEQUENTIAL", "PARALLEL"] },
+      document_summary: { type: "string", description: "Summary of terms being executed" },
+      send_immediately: { type: "boolean", description: "Immediately transition envelope to SENT (default true)" },
+    },
+    async dryRun(args, ctx): Promise<ToolDryRunPreview> {
+      const rbac = checkRbac(ctx, "sign:operate");
+      assertActiveOrganizationForMutation(ctx.organization.status ?? "ACTIVE", "Sign envelope creation");
+
+      const title = String(args.title ?? "").trim();
+      const recipientName = String(args.recipient_name ?? "").trim();
+      const recipientEmail = String(args.recipient_email ?? "").trim().toLowerCase();
+      if (title.length < 2) throw new Error("Envelope title must be at least 2 characters.");
+      if (recipientName.length < 2) throw new Error("Recipient name is required.");
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+        throw new Error("A valid recipient_email is required.");
+      }
+      const role = String(args.recipient_role ?? "SIGNER").toUpperCase() === "APPROVER" ? "APPROVER" : "SIGNER";
+      const signingOrder =
+        String(args.signing_order ?? "SEQUENTIAL").toUpperCase() === "PARALLEL"
+          ? "PARALLEL"
+          : "SEQUENTIAL";
+      const sendImmediately =
+        args.send_immediately === undefined ? true : isTruthyFlag(args.send_immediately);
+      const summaryText = args.document_summary ? String(args.document_summary).trim() : "";
+
+      const sha256Preview = computeEnvelopeSha256({
+        organizationId: ctx.organization.organizationId,
+        title,
+        documentSummary: summaryText,
+        signingOrder,
+        recipients: [{ name: recipientName, email: recipientEmail, role, routingOrder: 1 }],
+      });
+
+      return {
+        actionSummary: `Create SHA-256 Sign envelope "${title}" for ${recipientName} <${recipientEmail}>`,
+        headline: `Create Sign Envelope: ${title}`,
+        details: [
+          { label: "Document Title", value: title },
+          { label: "Recipient", value: `${recipientName} (${recipientEmail} · ${role})` },
+          { label: "Routing Mode", value: signingOrder },
+          { label: "SHA-256 Fingerprint", value: `${sha256Preview.slice(0, 24)}…` },
+          { label: "Initial Status", value: sendImmediately ? "SENT" : "DRAFT" },
+        ],
+        resolvedArgs: {
+          title,
+          recipient_name: recipientName,
+          recipient_email: recipientEmail,
+          recipient_role: role,
+          signing_order: signingOrder,
+          document_summary: summaryText,
+          send_immediately: sendImmediately,
+        },
+        checks: {
+          rbacOk: rbac.ok,
+          rbacPermission: rbac.perm,
+          periodLockOk: true,
+          tenantOwnershipOk: true,
+          companyMatched: true,
+        },
+      };
+    },
+    async commit(args, ctx) {
+      if (!hasPermission(ctx.session.role, "sign:operate")) {
+        throw new Error("Forbidden: missing permission 'sign:operate'.");
+      }
+      assertActiveOrganizationForMutation(ctx.organization.status ?? "ACTIVE", "Sign envelope creation");
+
+      const envelope = await createSignEnvelope({
+        organizationId: ctx.organization.organizationId,
+        title: String(args.title),
+        documentSummary: args.document_summary ? String(args.document_summary) : null,
+        signingOrder: String(args.signing_order) === "PARALLEL" ? "PARALLEL" : "SEQUENTIAL",
+        sendImmediately: Boolean(args.send_immediately),
+        recipients: [
+          {
+            name: String(args.recipient_name),
+            email: String(args.recipient_email),
+            role: String(args.recipient_role) === "APPROVER" ? "APPROVER" : "SIGNER",
+            routingOrder: 1,
+          },
+        ],
+        actorId: ctx.session.userId,
+        actorName: ctx.session.fullName,
+      });
+
+      const firstToken = envelope.recipients[0]?.token;
+      return {
+        summary: `Created Sign envelope ${envelope.envelopeNumber} ("${envelope.title}", SHA-256 ${envelope.documentSha256.slice(0, 14)}…).${firstToken ? ` Signer URL: /p/sign/${firstToken}` : ""}`,
+        data: { envelope, signerUrl: firstToken ? `/p/sign/${firstToken}` : null },
+        resultHref: "/finance/sign",
+      };
+    },
+  },
+  {
+    name: "post_loyalty_points_entry",
+    domain: "crm",
+    description:
+      "Post a Thrive Loyalty points EARN, REDEEM, or EXPIRE_BREAKAGE entry with atomic balance CAS and Ind AS 115 / CGST Sec 15(3) GL journal (2230 / 4000 / 4210).",
+    kind: "WRITE",
+    requiredPermission: "crm:write",
+    parameters: {
+      customer_ref: { type: "string", description: "Loyalty Account ID, Referral Code, or Customer Name/Code", required: true },
+      entry_type: {
+        type: "string",
+        description: "EARN, REDEEM, or EXPIRE_BREAKAGE",
+        required: true,
+        enum: ["EARN", "REDEEM", "EXPIRE_BREAKAGE"],
+      },
+      points: { type: "number", description: "Positive integer points amount", required: true },
+      notes: { type: "string", description: "Optional audit memo" },
+    },
+    async dryRun(args, ctx): Promise<ToolDryRunPreview> {
+      const rbac = checkRbac(ctx, "crm:write");
+      assertActiveOrganizationForMutation(ctx.organization.status ?? "ACTIVE", "Loyalty points posting");
+
+      const ref = String(args.customer_ref ?? "").trim();
+      const entryType = String(args.entry_type ?? "EARN").trim().toUpperCase();
+      if (!["EARN", "REDEEM", "EXPIRE_BREAKAGE"].includes(entryType)) {
+        throw new Error('entry_type must be "EARN", "REDEEM", or "EXPIRE_BREAKAGE".');
+      }
+      const pts = Math.trunc(Number(args.points ?? 0));
+      if (!Number.isInteger(pts) || pts <= 0) {
+        throw new Error("points must be a positive integer.");
+      }
+
+      const account = await prisma.loyaltyAccount.findFirst({
+        where: {
+          organizationId: ctx.organization.organizationId,
+          OR: [
+            { id: ref },
+            { referralCode: { equals: ref, mode: "insensitive" } },
+            { party: { code: { equals: ref, mode: "insensitive" } } },
+            { party: { name: { contains: ref, mode: "insensitive" } } },
+          ],
+        },
+        include: {
+          program: true,
+          party: { select: { name: true, code: true } },
+        },
+      });
+      if (!account) {
+        throw new Error(`No Thrive Loyalty account matching "${ref}" found in ${ctx.organization.name}.`);
+      }
+      if ((entryType === "REDEEM" || entryType === "EXPIRE_BREAKAGE") && account.pointsBalance < pts) {
+        throw new Error(
+          `Insufficient points balance for ${account.party.name}: requested ${pts}, available ${account.pointsBalance}.`
+        );
+      }
+
+      const monetaryValue = roundMoney(
+        mulMoney(pts, account.program.redemptionValuePerPoint.toString(), 4),
+        2
+      );
+      let periodLockOk = true;
+      try {
+        await assertNotLocked({
+          organizationId: ctx.organization.organizationId,
+          postingDate: new Date(todayIso()),
+          moduleKey: "ACCOUNTING",
+        });
+      } catch {
+        periodLockOk = false;
+      }
+
+      const drCrLines =
+        entryType === "EARN"
+          ? [
+              { accountCode: "4000", accountName: "Sales Revenue (Ind AS 115 Deferral)", debit: monetaryValue.toFixed(2), credit: "0.00" },
+              { accountCode: "2230", accountName: "Customer Loyalty Points Liability", debit: "0.00", credit: monetaryValue.toFixed(2) },
+            ]
+          : entryType === "REDEEM"
+          ? [
+              { accountCode: "2230", accountName: "Customer Loyalty Points Liability", debit: monetaryValue.toFixed(2), credit: "0.00" },
+              { accountCode: "4000", accountName: "Sales Revenue (Sec 15(3) Release)", debit: "0.00", credit: monetaryValue.toFixed(2) },
+            ]
+          : [
+              { accountCode: "2230", accountName: "Customer Loyalty Points Liability", debit: monetaryValue.toFixed(2), credit: "0.00" },
+              { accountCode: "4210", accountName: "Loyalty Breakage Income", debit: "0.00", credit: monetaryValue.toFixed(2) },
+            ];
+
+      return {
+        actionSummary: `Post Thrive Loyalty ${entryType} (${pts} pts = ${ctx.organization.baseCurrencyCode} ${monetaryValue.toFixed(2)}) for ${account.party.name}`,
+        headline: `Thrive Loyalty ${entryType}: ${account.party.name}`,
+        drCrLines,
+        totals: { debit: monetaryValue.toFixed(2), credit: monetaryValue.toFixed(2), balanced: true },
+        details: [
+          { label: "Customer", value: `${account.party.name} (${account.party.code})` },
+          { label: "Program", value: account.program.name },
+          { label: "Current Balance", value: `${account.pointsBalance} pts (${account.tierName})` },
+          { label: "Points Delta", value: `${entryType === "EARN" ? "+" : "-"}${pts} pts` },
+        ],
+        resolvedArgs: {
+          account_id: account.id,
+          entry_type: entryType,
+          points: pts,
+          notes: args.notes ? String(args.notes).trim() : null,
+        },
+        checks: {
+          rbacOk: rbac.ok,
+          rbacPermission: rbac.perm,
+          periodLockOk,
+          tenantOwnershipOk: true,
+          companyMatched: true,
+        },
+      };
+    },
+    async commit(args, ctx) {
+      if (!hasPermission(ctx.session.role, "crm:write")) {
+        throw new Error("Forbidden: missing permission 'crm:write'.");
+      }
+      assertActiveOrganizationForMutation(ctx.organization.status ?? "ACTIVE", "Loyalty points posting");
+
+      const res = await postLoyaltyPointsEntry({
+        organizationId: ctx.organization.organizationId,
+        accountId: String(args.account_id),
+        entryType: String(args.entry_type) as "EARN" | "REDEEM" | "EXPIRE_BREAKAGE",
+        points: Number(args.points),
+        notes: args.notes ? String(args.notes) : "[PrimeBot] Loyalty points adjustment",
+        actorId: ctx.session.userId,
+      });
+
+      return {
+        summary: `Posted Thrive Loyalty ${args.entry_type} (${args.points} pts, GL Voucher ${res.voucher?.voucherNumber ?? "Posted"}). Updated balance: ${res.account.pointsBalance} pts (${res.account.tierName}).`,
+        data: { entry: res.entry, account: res.account, voucher: res.voucher },
+        resultHref: "/sales/thrive",
       };
     },
   },

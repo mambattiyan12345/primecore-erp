@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { requireSession } from "@/lib/auth/session";
+import { handleApiError, TenantOwnershipError } from "@/lib/api/error-handler";
 import { d, divMoney, toDbDecimal, toMoneyString } from "@/lib/decimal";
 import {
   createCustomerSubscription,
@@ -73,10 +74,7 @@ export async function GET() {
       },
     });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Failed to fetch subscriptions" }, { status: 500 });
+    return handleApiError(error, "Failed to fetch subscriptions", 500);
   }
 }
 
@@ -92,10 +90,28 @@ export async function POST(req: Request) {
         billingInterval: z.enum(["MONTHLY", "QUARTERLY", "ANNUAL"]),
         price: z.string().refine((v) => d(v).gt(0)),
         currencyCode: z.string().default("INR"),
+        taxRatePct: z.string().optional(),
         revenueAccountId: z.string().min(1),
         deferredAccountId: z.string().min(1),
       });
       const input = schema.parse(body);
+
+      const requiredLedgerIds = Array.from(
+        new Set([input.revenueAccountId, input.deferredAccountId])
+      );
+      const ownedLedgers = await prisma.ledgerAccount.findMany({
+        where: {
+          organizationId: session.organizationId,
+          id: { in: requiredLedgerIds },
+        },
+        select: { id: true },
+      });
+      if (ownedLedgers.length !== requiredLedgerIds.length) {
+        throw new TenantOwnershipError(
+          "Revenue and deferred ledger accounts must belong to the active organization."
+        );
+      }
+
       const plan = await prisma.subscriptionPlan.create({
         data: {
           organizationId: session.organizationId,
@@ -104,6 +120,7 @@ export async function POST(req: Request) {
           billingInterval: input.billingInterval,
           price: toDbDecimal(input.price),
           currencyCode: input.currencyCode,
+          ...(input.taxRatePct ? { taxRatePct: toDbDecimal(input.taxRatePct) } : {}),
           revenueAccountId: input.revenueAccountId,
           deferredAccountId: input.deferredAccountId,
         },
@@ -177,8 +194,15 @@ export async function POST(req: Request) {
         status: z.enum(["ACTIVE", "PAUSED", "CANCELLED", "EXPIRED"]),
       });
       const input = schema.parse(body);
-      const updated = await prisma.customerSubscription.update({
+      const existing = await prisma.customerSubscription.findFirst({
         where: { id: input.subscriptionId, organizationId: session.organizationId },
+        select: { id: true },
+      });
+      if (!existing) {
+        throw new TenantOwnershipError("Subscription does not belong to the active organization.");
+      }
+      const updated = await prisma.customerSubscription.update({
+        where: { id: existing.id },
         data: { status: input.status },
       });
       return NextResponse.json({ subscription: updated });
@@ -191,6 +215,21 @@ export async function POST(req: Request) {
         startDate: z.string().min(1),
         recognitionMonths: z.coerce.number().int().min(1).max(60),
         receivableOrBankAccountId: z.string().min(1),
+        exchangeRate: z.string().optional(),
+        taxRatePct: z.string().optional(),
+        outputTaxAccountId: z.string().nullable().optional(),
+        addonIds: z.array(z.string().min(1)).optional(),
+        addons: z
+          .array(
+            z.object({
+              addonId: z.string().min(1),
+              quantity: z.coerce.number().int().positive().default(1),
+            })
+          )
+          .optional(),
+        couponCode: z.string().nullable().optional(),
+        prorationDays: z.coerce.number().int().min(1).max(366).nullable().optional(),
+        cycleDays: z.coerce.number().int().min(1).max(366).nullable().optional(),
       });
       const input = schema.parse(body);
       const subscription = await createCustomerSubscription({
@@ -214,15 +253,6 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ error: "Unsupported subscription operation" }, { status: 400 });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    if (error instanceof z.ZodError) {
-      return NextResponse.json({ error: error.errors[0]?.message }, { status: 400 });
-    }
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Subscription operation failed" },
-      { status: 400 }
-    );
+    return handleApiError(error, "Subscription operation failed", 400);
   }
 }

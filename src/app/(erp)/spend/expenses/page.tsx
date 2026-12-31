@@ -1,13 +1,27 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import Decimal from "decimal.js";
 import type { ColumnDef } from "@tanstack/react-table";
-import { CreditCard, FolderPlus, Plane, Plus, Receipt, Wallet } from "lucide-react";
+import {
+  Car,
+  CreditCard,
+  FolderPlus,
+  Plane,
+  Plus,
+  Receipt,
+  ScanText,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Wallet,
+} from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Badge, Field, Input, Select } from "@/components/ui/input";
+import { Badge, Field, Input, Select, Textarea } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { KpiSkeletonGrid } from "@/components/ui/skeleton";
 import { SlideOver } from "@/components/ui/slide-over";
+import { Modal } from "@/components/ui/modal";
 import { PageHeader } from "@/components/shared/PageHeader";
 import { DataGrid } from "@/components/shared/DataGrid";
 import { useErp } from "@/components/layout/ErpContext";
@@ -33,7 +47,19 @@ interface ExpenseClaimRow {
   totalAmount: string;
   status: string;
   claimant: { fullName: string };
-  voucher: { voucherNumber: string } | null;
+  lines?: Array<{
+    id: string;
+    merchant: string;
+    amount: string;
+    taxAmount: string;
+  }>;
+  voucher: {
+    voucherNumber: string;
+    lines?: Array<{
+      baseDebit: string;
+      account: { code: string };
+    }>;
+  } | null;
 }
 
 interface CardRow {
@@ -47,7 +73,7 @@ interface CardRow {
     txnDate: string;
     merchant: string;
     amount: string;
-    isReconciled: boolean;
+    isMatched?: boolean;
   }>;
 }
 
@@ -60,6 +86,38 @@ interface TripRow {
   status: string;
 }
 
+function parseReceiptText(rawText: string) {
+  const text = rawText.trim();
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const merchant = lines[0]?.slice(0, 60) || "Scanned Merchant";
+  const gstMatch = text.match(/(?:GST|CGST|SGST|IGST|TAX)[:\s₹$£]*([\d,]+(?:\.\d{1,2})?)/i);
+  const totalMatch = text.match(/(?:TOTAL|GRAND TOTAL|AMOUNT|NET)[:\s₹$£]*([\d,]+(?:\.\d{1,2})?)/i);
+  const fallbackNum = text.match(/([\d,]+\.\d{2})/);
+
+  const rawTax = gstMatch ? gstMatch[1].replace(/,/g, "") : "0";
+  const rawTotal = (totalMatch?.[1] ?? fallbackNum?.[1] ?? "0").replace(/,/g, "");
+  let taxable = rawTotal;
+  try {
+    const t = new Decimal(rawTotal || "0");
+    const gx = new Decimal(rawTax || "0");
+    if (t.gt(gx) && gx.gt(0)) {
+      taxable = t.minus(gx).toDecimalPlaces(2).toFixed(2);
+    }
+  } catch {
+    // keep raw
+  }
+
+  const isBlocked17_5 =
+    /(food|restaurant|cafe|catering|lunch|dinner|club|gym|cab|uber|ola|car\s*hire|personal|gift)/i.test(
+      text
+    );
+
+  return { merchant, amount: taxable, taxAmount: rawTax, isBlocked17_5 };
+}
+
 export default function SpendExpensesPage() {
   const { organization } = useErp();
   const currencyCode = organization.baseCurrencyCode;
@@ -68,15 +126,33 @@ export default function SpendExpensesPage() {
   const [claims, setClaims] = useState<ExpenseClaimRow[]>([]);
   const [cards, setCards] = useState<CardRow[]>([]);
   const [trips, setTrips] = useState<TripRow[]>([]);
+  const [customers, setCustomers] = useState<Array<{ id: string; name: string }>>([]);
   const [accounts, setAccounts] = useState<Array<{ id: string; code: string; name: string }>>([]);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<"CLAIMS" | "CARDS" | "TRIPS" | "CATEGORIES">("CLAIMS");
+  const [activeTab, setActiveTab] = useState<
+    "CLAIMS" | "MILEAGE" | "CARDS" | "TRIPS" | "CATEGORIES"
+  >("CLAIMS");
 
+  // Claim form state (with GST ITC & Sec 17(5) blocked credit + Auto-Scan helper)
   const [categoryId, setCategoryId] = useState("");
   const [merchant, setMerchant] = useState("IndiGo Airlines");
   const [amount, setAmount] = useState("4500");
+  const [taxAmount, setTaxAmount] = useState("810");
+  const [isItcBlocked175, setIsItcBlocked175] = useState(false);
+  const [receiptRef, setReceiptRef] = useState("");
+  const [receiptScanText, setReceiptScanText] = useState("");
   const [notes, setNotes] = useState("Client site travel");
 
+  // Mileage & Per-Diem state
+  const [allowanceMode, setAllowanceMode] = useState<"MILEAGE" | "PER_DIEM">("MILEAGE");
+  const [distanceKm, setDistanceKm] = useState("120");
+  const [ratePerKm, setRatePerKm] = useState("12");
+  const [vehicleLabel, setVehicleLabel] = useState("Own Vehicle — Client Visit");
+  const [perDiemDays, setPerDiemDays] = useState("3");
+  const [perDiemRate, setPerDiemRate] = useState("1500");
+  const [perDiemCity, setPerDiemCity] = useState("Bengaluru Outstation");
+
+  // Category / Card / Trip forms
   const [catCode, setCatCode] = useState("");
   const [catName, setCatName] = useState("");
   const [catLimit, setCatLimit] = useState("10000");
@@ -93,6 +169,11 @@ export default function SpendExpensesPage() {
   const [tripDest, setTripDest] = useState("Bengaluru");
   const [tripBudget, setTripBudget] = useState("25000");
 
+  // Rebill customer modal state
+  const [rebillTarget, setRebillTarget] = useState<ExpenseClaimRow | null>(null);
+  const [rebillCustomerId, setRebillCustomerId] = useState("");
+  const [rebillTaxRate, setRebillTaxRate] = useState("18");
+
   const [claimDrawerOpen, setClaimDrawerOpen] = useState(false);
   const [catDrawerOpen, setCatDrawerOpen] = useState(false);
   const [tripDrawerOpen, setTripDrawerOpen] = useState(false);
@@ -104,9 +185,10 @@ export default function SpendExpensesPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [eRes, aRes] = await Promise.all([
+      const [eRes, aRes, pRes] = await Promise.all([
         fetch("/api/spend/expenses"),
         fetch("/api/accounting/accounts"),
+        fetch("/api/sales/parties?type=CUSTOMER"),
       ]);
       if (eRes.ok) {
         const ed = await eRes.json();
@@ -123,6 +205,12 @@ export default function SpendExpensesPage() {
         const ad = await aRes.json();
         setAccounts(ad.accounts ?? []);
       }
+      if (pRes.ok) {
+        const pd = await pRes.json();
+        const custs = pd.parties ?? [];
+        setCustomers(custs);
+        setRebillCustomerId((prev) => prev || custs[0]?.id || "");
+      }
     } finally {
       setLoading(false);
     }
@@ -131,6 +219,42 @@ export default function SpendExpensesPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  const computedAllowance = useMemo(() => {
+    try {
+      if (allowanceMode === "MILEAGE") {
+        return new Decimal(distanceKm || "0")
+          .times(ratePerKm || "0")
+          .toDecimalPlaces(2)
+          .toFixed(2);
+      }
+      return new Decimal(perDiemDays || "0")
+        .times(perDiemRate || "0")
+        .toDecimalPlaces(2)
+        .toFixed(2);
+    } catch {
+      return "0.00";
+    }
+  }, [allowanceMode, distanceKm, ratePerKm, perDiemDays, perDiemRate]);
+
+  function handleAutoScanReceipt() {
+    if (!receiptScanText.trim()) return;
+    const parsed = parseReceiptText(receiptScanText);
+    setMerchant(parsed.merchant);
+    if (Number(parsed.amount) > 0) setAmount(parsed.amount);
+    setTaxAmount(parsed.taxAmount);
+    setIsItcBlocked175(parsed.isBlocked17_5);
+    setReceiptRef(`SCAN-${Date.now().toString().slice(-6)}`);
+    setFeedback({
+      type: "success",
+      text: `Receipt Auto-Scan extracted "${parsed.merchant}" (${formatCurrency(
+        parsed.amount,
+        currencyCode
+      )} + tax ${formatCurrency(parsed.taxAmount, currencyCode)})${
+        parsed.isBlocked17_5 ? " · Flagged Sec 17(5) Blocked ITC (6400)" : " · Eligible ITC (1200)"
+      }.`,
+    });
+  }
 
   async function handleSubmitClaim(e: React.FormEvent) {
     e.preventDefault();
@@ -148,7 +272,17 @@ export default function SpendExpensesPage() {
           currencyCode,
           settlementAccountId: bankAcc,
           notes,
-          lines: [{ categoryId, expenseDate: today, merchant, amount }],
+          lines: [
+            {
+              categoryId,
+              expenseDate: today,
+              merchant,
+              amount,
+              taxAmount: taxAmount || "0",
+              isItcBlocked17_5: isItcBlocked175,
+              receiptRef: receiptRef.trim() || undefined,
+            },
+          ],
         }),
       });
       const data = await res.json();
@@ -157,7 +291,98 @@ export default function SpendExpensesPage() {
         return;
       }
       setClaimDrawerOpen(false);
-      setFeedback({ type: "success", text: "Expense claim submitted and payment voucher posted." });
+      setReceiptScanText("");
+      setFeedback({
+        type: "success",
+        text: `Expense claim submitted (${
+          isItcBlocked175 ? "Sec 17(5) Blocked Credit 6400" : "Eligible ITC 1200"
+        }) and payment voucher posted.`,
+      });
+      await load();
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleSubmitAllowance(e: React.FormEvent) {
+    e.preventDefault();
+    if (!categoryId || Number(computedAllowance) <= 0) return;
+    setFeedback(null);
+    setSubmitting(true);
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      const bankAcc = accounts.find((a) => a.code === "1010")?.id ?? accounts[0]?.id;
+      const desc =
+        allowanceMode === "MILEAGE"
+          ? `Mileage: ${distanceKm} km @ ${ratePerKm}/km (${vehicleLabel})`
+          : `Per-Diem: ${perDiemDays} day(s) @ ${perDiemRate}/day (${perDiemCity})`;
+      const res = await fetch("/api/spend/expenses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "CLAIM",
+          claimDate: today,
+          currencyCode,
+          settlementAccountId: bankAcc,
+          notes: desc,
+          lines: [
+            {
+              categoryId,
+              expenseDate: today,
+              merchant: allowanceMode === "MILEAGE" ? vehicleLabel : perDiemCity,
+              description: desc,
+              amount: computedAllowance,
+              taxAmount: "0",
+              isItcBlocked17_5: false,
+            },
+          ],
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: "error", text: data.error ?? "Failed to post mileage/per-diem claim." });
+        return;
+      }
+      setFeedback({
+        type: "success",
+        text: `Posted ${allowanceMode === "MILEAGE" ? "Mileage" : "Per-Diem"} claim (${formatCurrency(
+          computedAllowance,
+          currencyCode
+        )}) to General Ledger.`,
+      });
+      setActiveTab("CLAIMS");
+      await load();
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleRebillCustomer(e: React.FormEvent) {
+    e.preventDefault();
+    if (!rebillTarget || !rebillCustomerId) return;
+    setFeedback(null);
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/spend/expenses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "REBILL_CUSTOMER",
+          claimId: rebillTarget.id,
+          customerId: rebillCustomerId,
+          taxRatePct: rebillTaxRate,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: "error", text: data.error ?? "Failed to rebill customer." });
+        return;
+      }
+      setRebillTarget(null);
+      setFeedback({
+        type: "success",
+        text: `Rebilled ${rebillTarget.claimNumber} to customer via Sales Invoice ${data.invoice.invoiceNumber}.`,
+      });
       await load();
     } finally {
       setSubmitting(false);
@@ -287,7 +512,11 @@ export default function SpendExpensesPage() {
   }
 
   const totalClaimed = useMemo(
-    () => claims.reduce((sum, c) => sum + (Number(c.totalAmount) || 0), 0),
+    () =>
+      claims
+        .reduce((sum, c) => sum.plus(new Decimal(c.totalAmount || "0")), new Decimal(0))
+        .toDecimalPlaces(2)
+        .toFixed(2),
     [claims]
   );
 
@@ -316,8 +545,38 @@ export default function SpendExpensesPage() {
         cell: ({ row }) => <span className="font-medium">{row.original.claimant.fullName}</span>,
       },
       {
+        id: "itc",
+        header: "GST ITC Treatment",
+        cell: ({ row }) => {
+          const vLines = row.original.voucher?.lines ?? [];
+          const hasBlocked = vLines.some(
+            (l) => l.account.code === "6400" && Number(l.baseDebit) > 0
+          );
+          const hasEligible = vLines.some(
+            (l) => l.account.code.startsWith("120") && Number(l.baseDebit) > 0
+          );
+          if (!hasBlocked && !hasEligible) {
+            return <Badge variant="secondary">No Tax / Exempt</Badge>;
+          }
+          return (
+            <div className="flex flex-wrap gap-1">
+              {hasEligible && (
+                <Badge variant="success" dot>
+                  Eligible ITC (1200)
+                </Badge>
+              )}
+              {hasBlocked && (
+                <Badge variant="warning" dot>
+                  Sec 17(5) Blocked (6400)
+                </Badge>
+              )}
+            </div>
+          );
+        },
+      },
+      {
         id: "voucher",
-        header: "Payment Voucher",
+        header: "Voucher",
         accessorFn: (r) => r.voucher?.voucherNumber ?? "",
         cell: ({ row }) => (
           <span className="font-mono text-muted-foreground">
@@ -344,8 +603,25 @@ export default function SpendExpensesPage() {
           </Badge>
         ),
       },
+      {
+        id: "actions",
+        header: "",
+        enableSorting: false,
+        meta: { align: "right" },
+        cell: ({ row }) => (
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={customers.length === 0}
+            onClick={() => setRebillTarget(row.original)}
+          >
+            <Send className="h-3 w-3" />
+            Rebill Client
+          </Button>
+        ),
+      },
     ],
-    [currencyCode]
+    [currencyCode, customers.length]
   );
 
   const tripColumns = useMemo<ColumnDef<TripRow, unknown>[]>(
@@ -360,10 +636,7 @@ export default function SpendExpensesPage() {
         header: "Employee",
         cell: ({ row }) => <span className="font-medium">{row.original.employeeName}</span>,
       },
-      {
-        accessorKey: "destination",
-        header: "Destination",
-      },
+      { accessorKey: "destination", header: "Destination" },
       {
         accessorKey: "estimatedBudget",
         header: "Estimated Budget",
@@ -418,8 +691,8 @@ export default function SpendExpensesPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Spend, Travel & Corporate Cards"
-        description="Enforce per-category policy limits, post expense payment vouchers, and track business trips & corporate card feeds."
+        title="Spend, Travel, Mileage & Corporate Cards"
+        description="Enforce spend policy caps, split Eligible ITC (1200) vs Sec 17(5) Blocked Credit (6400), compute Mileage/Per-Diem allowances, auto-scan receipts, and rebill clients."
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => setCatDrawerOpen(true)}>
@@ -466,7 +739,7 @@ export default function SpendExpensesPage() {
       {loading ? (
         <KpiSkeletonGrid count={4} />
       ) : (
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <Card>
             <CardContent className="p-5">
               <div className="flex items-center justify-between text-xs text-muted-foreground">
@@ -529,6 +802,7 @@ export default function SpendExpensesPage() {
         {(
           [
             { id: "CLAIMS", label: "Expense Claims", count: claims.length },
+            { id: "MILEAGE", label: "Mileage & Per-Diem", count: 2 },
             { id: "CARDS", label: "Corporate Cards", count: cards.length },
             { id: "TRIPS", label: "Travel Trips", count: trips.length },
             { id: "CATEGORIES", label: "Policy Categories", count: categories.length },
@@ -560,7 +834,7 @@ export default function SpendExpensesPage() {
           loading={loading}
           searchPlaceholder="Filter claims by number, claimant, voucher, or status..."
           emptyTitle="No expense claims submitted"
-          emptyDescription="Submit an employee expense claim to check policy caps and post a payment voucher."
+          emptyDescription="Submit an employee expense claim to check policy caps, split GST ITC, and post a payment voucher."
           emptyAction={
             <Button size="sm" onClick={() => setClaimDrawerOpen(true)}>
               <Plus className="h-3.5 w-3.5" />
@@ -568,6 +842,137 @@ export default function SpendExpensesPage() {
             </Button>
           }
         />
+      )}
+
+      {activeTab === "MILEAGE" && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <Car className="h-4 w-4 text-primary" />
+              Mileage &amp; Per-Diem Allowance Calculator
+            </CardTitle>
+            <CardDescription>
+              Compute exact distance or daily travel allowances and post directly as an Expense Claim voucher.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <form onSubmit={handleSubmitAllowance} className="space-y-4">
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={allowanceMode === "MILEAGE" ? "default" : "outline"}
+                  onClick={() => setAllowanceMode("MILEAGE")}
+                >
+                  Vehicle Mileage (Distance x Rate)
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={allowanceMode === "PER_DIEM" ? "default" : "outline"}
+                  onClick={() => setAllowanceMode("PER_DIEM")}
+                >
+                  Outstation Per-Diem (Days x Allowance)
+                </Button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                <Field label="Expense Category" htmlFor="mil-cat" required>
+                  <Select
+                    id="mil-cat"
+                    value={categoryId}
+                    onChange={(e) => setCategoryId(e.target.value)}
+                    required
+                  >
+                    {categories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+
+                {allowanceMode === "MILEAGE" ? (
+                  <>
+                    <Field label="Vehicle / Route" htmlFor="mil-veh" required>
+                      <Input
+                        id="mil-veh"
+                        value={vehicleLabel}
+                        onChange={(e) => setVehicleLabel(e.target.value)}
+                        required
+                      />
+                    </Field>
+                    <Field label="Distance (km / mi)" htmlFor="mil-dist" required>
+                      <Input
+                        id="mil-dist"
+                        value={distanceKm}
+                        onChange={(e) => setDistanceKm(e.target.value)}
+                        className="text-right font-mono tabular-nums"
+                        required
+                      />
+                    </Field>
+                    <Field label={`Rate per unit (${currencyCode})`} htmlFor="mil-rate" required>
+                      <Input
+                        id="mil-rate"
+                        value={ratePerKm}
+                        onChange={(e) => setRatePerKm(e.target.value)}
+                        className="text-right font-mono tabular-nums"
+                        required
+                      />
+                    </Field>
+                  </>
+                ) : (
+                  <>
+                    <Field label="City / Travel Purpose" htmlFor="pd-city" required>
+                      <Input
+                        id="pd-city"
+                        value={perDiemCity}
+                        onChange={(e) => setPerDiemCity(e.target.value)}
+                        required
+                      />
+                    </Field>
+                    <Field label="Number of Days" htmlFor="pd-days" required>
+                      <Input
+                        id="pd-days"
+                        value={perDiemDays}
+                        onChange={(e) => setPerDiemDays(e.target.value)}
+                        className="text-right font-mono tabular-nums"
+                        required
+                      />
+                    </Field>
+                    <Field label={`Daily Per-Diem (${currencyCode})`} htmlFor="pd-rate" required>
+                      <Input
+                        id="pd-rate"
+                        value={perDiemRate}
+                        onChange={(e) => setPerDiemRate(e.target.value)}
+                        className="text-right font-mono tabular-nums"
+                        required
+                      />
+                    </Field>
+                  </>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/40 p-3.5">
+                <div>
+                  <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
+                    Computed Reimbursable Allowance
+                  </div>
+                  <div className="font-mono text-xl font-bold tabular-nums text-foreground">
+                    {formatCurrency(computedAllowance, currencyCode)}
+                  </div>
+                </div>
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={submitting || !categoryId || Number(computedAllowance) <= 0}
+                >
+                  {submitting ? "Posting..." : "Submit Allowance Claim"}
+                </Button>
+              </div>
+            </form>
+          </CardContent>
+        </Card>
       )}
 
       {activeTab === "CARDS" && (
@@ -593,7 +998,7 @@ export default function SpendExpensesPage() {
               </CardContent>
             </Card>
           ) : (
-            <div className="grid gap-4 lg:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
               {cards.map((c) => (
                 <Card key={c.id}>
                   <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
@@ -679,12 +1084,12 @@ export default function SpendExpensesPage() {
         />
       )}
 
-      {/* Submit Expense Claim Drawer */}
+      {/* Submit Expense Claim Drawer (with Receipt Auto-Scan + Sec 17(5) Blocked vs Eligible ITC) */}
       <SlideOver
         open={claimDrawerOpen}
         onClose={() => setClaimDrawerOpen(false)}
         title="Submit Expense Claim"
-        description="Validates category spend policy caps and posts a balanced PAYMENT voucher."
+        description="Validates category spend caps, splits Eligible ITC (1200) vs Sec 17(5) Blocked Credit (6400), and posts a balanced PAYMENT voucher."
         size="md"
         footer={
           <>
@@ -698,6 +1103,32 @@ export default function SpendExpensesPage() {
         }
       >
         <form id="submit-claim-form" onSubmit={handleSubmitClaim} className="space-y-4">
+          {/* Receipt Auto-Scan Helper */}
+          <div className="space-y-2 rounded-lg border border-border bg-muted/40 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                <ScanText className="h-3.5 w-3.5 text-primary" />
+                Receipt Auto-Scan Helper
+              </span>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={!receiptScanText.trim()}
+                onClick={handleAutoScanReceipt}
+              >
+                Extract Fields
+              </Button>
+            </div>
+            <Textarea
+              aria-label="Paste receipt text for auto-scan"
+              value={receiptScanText}
+              onChange={(e) => setReceiptScanText(e.target.value)}
+              placeholder="Paste OCR/email receipt snippet (e.g. 'Taj Catering Services\nTotal: 2500.00\nGST: 125.00') to auto-fill merchant, tax & Sec 17(5) flag..."
+              className="min-h-[60px] text-xs"
+            />
+          </div>
+
           <Field label="Expense Category" htmlFor="claim-cat" required>
             <Select
               id="claim-cat"
@@ -713,17 +1144,19 @@ export default function SpendExpensesPage() {
               ))}
             </Select>
           </Field>
+
+          <Field label="Merchant / Vendor" htmlFor="claim-merchant" required>
+            <Input
+              id="claim-merchant"
+              value={merchant}
+              onChange={(e) => setMerchant(e.target.value)}
+              placeholder="e.g. IndiGo Airlines"
+              required
+            />
+          </Field>
+
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <Field label="Merchant / Vendor" htmlFor="claim-merchant" required>
-              <Input
-                id="claim-merchant"
-                value={merchant}
-                onChange={(e) => setMerchant(e.target.value)}
-                placeholder="e.g. IndiGo Airlines"
-                required
-              />
-            </Field>
-            <Field label={`Amount (${currencyCode})`} htmlFor="claim-amt" required>
+            <Field label={`Taxable Amount (${currencyCode})`} htmlFor="claim-amt" required>
               <Input
                 id="claim-amt"
                 value={amount}
@@ -732,17 +1165,107 @@ export default function SpendExpensesPage() {
                 required
               />
             </Field>
+            <Field label={`GST / Tax Amount (${currencyCode})`} htmlFor="claim-tax">
+              <Input
+                id="claim-tax"
+                value={taxAmount}
+                onChange={(e) => setTaxAmount(e.target.value)}
+                className="text-right font-mono tabular-nums"
+              />
+            </Field>
           </div>
-          <Field label="Business Purpose / Notes" htmlFor="claim-notes">
+
+          <div className="rounded-md border border-border p-3">
+            <label className="flex items-start gap-2.5 text-xs text-foreground">
+              <input
+                type="checkbox"
+                checked={isItcBlocked175}
+                onChange={(e) => setIsItcBlocked175(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 rounded border-input accent-primary"
+              />
+              <span className="space-y-1">
+                <span className="flex items-center gap-1.5 font-medium">
+                  {isItcBlocked175 ? (
+                    <ShieldAlert className="h-3.5 w-3.5 text-amber-600" />
+                  ) : (
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                  )}
+                  Sec 17(5) Blocked Credit (Food/Catering, Personal, Motor Vehicle, Club)
+                </span>
+                <span className="block text-[11px] text-muted-foreground">
+                  {isItcBlocked175
+                    ? "Tax debits 6400 Ineligible ITC Expense (GSTR-3B Table 4(B)(1))."
+                    : "Tax debits 1200 Input GST Credit Receivable (Eligible ITC)."}
+                </span>
+              </span>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Field label="Receipt Ref / Bill #" htmlFor="claim-ref">
+              <Input
+                id="claim-ref"
+                value={receiptRef}
+                onChange={(e) => setReceiptRef(e.target.value)}
+                placeholder="Optional receipt number"
+                className="font-mono"
+              />
+            </Field>
+            <Field label="Business Purpose / Notes" htmlFor="claim-notes">
+              <Input
+                id="claim-notes"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="e.g. Client site visit"
+              />
+            </Field>
+          </div>
+        </form>
+      </SlideOver>
+
+      {/* Customer Rebill Modal */}
+      <Modal
+        open={Boolean(rebillTarget)}
+        onClose={() => setRebillTarget(null)}
+        title={`Rebill Expense ${rebillTarget?.claimNumber ?? ""} to Customer`}
+        description="Generates and posts a Sales Invoice billing these reimbursable expenses to the chosen customer."
+        size="sm"
+        footer={
+          <>
+            <Button type="button" variant="outline" size="sm" onClick={() => setRebillTarget(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" form="rebill-expense-form" size="sm" disabled={submitting}>
+              {submitting ? "Posting Invoice..." : "Create Customer Invoice"}
+            </Button>
+          </>
+        }
+      >
+        <form id="rebill-expense-form" onSubmit={handleRebillCustomer} className="space-y-4">
+          <Field label="Billable Customer" htmlFor="rebill-cust" required>
+            <Select
+              id="rebill-cust"
+              value={rebillCustomerId}
+              onChange={(e) => setRebillCustomerId(e.target.value)}
+              required
+            >
+              {customers.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="Output GST / Tax Rate %" htmlFor="rebill-tax">
             <Input
-              id="claim-notes"
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder="e.g. Client site visit"
+              id="rebill-tax"
+              value={rebillTaxRate}
+              onChange={(e) => setRebillTaxRate(e.target.value)}
+              className="text-right font-mono tabular-nums"
             />
           </Field>
         </form>
-      </SlideOver>
+      </Modal>
 
       {/* Create Expense Category Drawer */}
       <SlideOver
@@ -813,20 +1336,10 @@ export default function SpendExpensesPage() {
       >
         <form id="log-trip-form" onSubmit={handleAddTrip} className="space-y-4">
           <Field label="Employee Name" htmlFor="trip-emp" required>
-            <Input
-              id="trip-emp"
-              required
-              value={tripEmp}
-              onChange={(e) => setTripEmp(e.target.value)}
-            />
+            <Input id="trip-emp" required value={tripEmp} onChange={(e) => setTripEmp(e.target.value)} />
           </Field>
           <Field label="Destination" htmlFor="trip-dest" required>
-            <Input
-              id="trip-dest"
-              required
-              value={tripDest}
-              onChange={(e) => setTripDest(e.target.value)}
-            />
+            <Input id="trip-dest" required value={tripDest} onChange={(e) => setTripDest(e.target.value)} />
           </Field>
           <Field label={`Estimated Budget (${currencyCode})`} htmlFor="trip-budget" required>
             <Input
@@ -876,12 +1389,7 @@ export default function SpendExpensesPage() {
             <form onSubmit={handleAddCard} className="space-y-4">
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <Field label="Card Label" htmlFor="card-label" required>
-                  <Input
-                    id="card-label"
-                    value={cardLabel}
-                    onChange={(e) => setCardLabel(e.target.value)}
-                    required
-                  />
+                  <Input id="card-label" value={cardLabel} onChange={(e) => setCardLabel(e.target.value)} required />
                 </Field>
                 <Field label="Last 4 Digits" htmlFor="card-last4" required>
                   <Input
@@ -895,12 +1403,7 @@ export default function SpendExpensesPage() {
                 </Field>
               </div>
               <Field label="Cardholder Name" htmlFor="card-holder" required>
-                <Input
-                  id="card-holder"
-                  value={holderName}
-                  onChange={(e) => setHolderName(e.target.value)}
-                  required
-                />
+                <Input id="card-holder" value={holderName} onChange={(e) => setHolderName(e.target.value)} required />
               </Field>
               <Field label={`Monthly Limit (${currencyCode})`} htmlFor="card-limit" required>
                 <Input
@@ -918,12 +1421,7 @@ export default function SpendExpensesPage() {
           ) : (
             <form onSubmit={handleAddCardTxn} className="space-y-4">
               <Field label="Corporate Card" htmlFor="txn-card" required>
-                <Select
-                  id="txn-card"
-                  value={txnCardId}
-                  onChange={(e) => setTxnCardId(e.target.value)}
-                  required
-                >
+                <Select id="txn-card" value={txnCardId} onChange={(e) => setTxnCardId(e.target.value)} required>
                   {cards.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.cardLabel} (••{c.last4})
@@ -932,12 +1430,7 @@ export default function SpendExpensesPage() {
                 </Select>
               </Field>
               <Field label="Merchant" htmlFor="txn-merchant" required>
-                <Input
-                  id="txn-merchant"
-                  value={txnMerchant}
-                  onChange={(e) => setTxnMerchant(e.target.value)}
-                  required
-                />
+                <Input id="txn-merchant" value={txnMerchant} onChange={(e) => setTxnMerchant(e.target.value)} required />
               </Field>
               <Field label={`Amount (${currencyCode})`} htmlFor="txn-amt" required>
                 <Input
@@ -948,12 +1441,7 @@ export default function SpendExpensesPage() {
                   required
                 />
               </Field>
-              <Button
-                type="submit"
-                size="sm"
-                className="w-full"
-                disabled={cards.length === 0 || submitting}
-              >
+              <Button type="submit" size="sm" className="w-full" disabled={cards.length === 0 || submitting}>
                 {submitting ? "Logging..." : "Log Card Transaction"}
               </Button>
             </form>

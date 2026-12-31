@@ -97,3 +97,22 @@ Always route payroll calculations by `org.activeTaxRegime` — NEVER apply India
 3. **UK (`UK_EU_VAT`):**
    - **MTD VAT:** Include POS sales & net Credit/Debit Notes; add Reverse Charge / PVA VAT to **BOTH Box 1 & Box 4**; format **Boxes 6, 7, 8, 9 as whole pounds (integers, zero decimals)** per HMRC MTD VAT API spec; include `box5_direction` alongside absolute `box5_netVatDue`.
    - **Payroll (2025-26 / 2026-27):** PAYE (default `1257L` £12,570 personal allowance, tapered >£100k; 20%/40%/45%), Class 1 Employee NI (8% £12,570–£50,270, 2% above), **Class 1 Employer NI 15% above £5,000 Secondary Threshold** (effective Apr 6, 2025), and Auto-Enrolment Workplace Pension (5% EE / 3% ER on Qualifying Earnings £6,240–£50,270).
+
+---
+
+## 6. Business Suite Double-Entry, SAC & Ind AS 115 Rules (`src/lib/suites/**`)
+
+1. **Checkout & Payments (`finance-commerce-service.ts`):**
+   - Route captured gateway inflows through Payment Gateway Clearing (`1030`), merchant fees to `6510`, and 18% GST on gateway fees to Input GST ITC (`1200`/`1203` — never expensed when eligible).
+   - Settling a `SalesInvoice` MUST atomically create `CustomerPayment` + `PaymentAllocation` (never post an orphaned `RECEIPT` voucher that leaves AR aging unbalanced).
+   - Bank payouts settle `1030` → `1010` via a balanced `CONTRA` voucher; service advances u/s 13(2) route to `2220` Customer Advances / Retainer Liability + `2100`/`2103` Output GST; refunds use non-destructive reversal vouchers + Credit Notes.
+2. **Online Storefront Commerce (`confirmCommerceOrder`):**
+   - Confirming a storefront order MUST atomically post `SalesInvoice` + `StockLedgerEntry` OUT + COGS voucher (`Dr 5000 COGS / Cr 1300 Inventory`) inside a single `$transaction` with CAS claim guards.
+3. **Thrive Loyalty & Referrals (Ind AS 115 + CGST Sec 15(3)):**
+   - **EARN:** Defer revenue (`Dr 4000 Sales Revenue / Cr 2230 Customer Loyalty Points Liability`).
+   - **REDEEM:** Atomic CAS (`pointsBalance >= points`) + CGST Sec 15(3) pre-agreed discount release (`Dr 2230 / Cr 4000`).
+   - **EXPIRE_BREAKAGE:** Atomic CAS + recognize breakage (`Dr 2230 / Cr 4210 Loyalty Breakage Income`) — **NEVER** post loyalty breakage to `4300` Scrap Recovery!
+4. **Suite Service Billing SAC Codes & FX Fail-Closed Guard:**
+   - Use statutory SAC codes: **CA Practice** `998221` / `998222`, **Bookings / CRM Consulting** `998314` (`9983`), **TrainerCentral Academy** `999293`, **Backstage Events & Webinars** `998596` / `9996`.
+   - Enforce `resolveDocumentExchangeRate()` (fail closed when document currency differs from `org.baseCurrencyCode` and no explicit positive `exchangeRate` is supplied) before calling `createAndPostSalesInvoice`.
+   - Use `decimal.js` (`d`, `mulMoney`, `divMoney`, `roundMoney`, `sumMoney`, `.sqrt()`) for ALL marketing ROI attribution, ticket coupon prorating, NPS/CSAT scoring, and PageSense A/B lift / Z-score statistics.

@@ -6,6 +6,7 @@ import { RecordLockError } from "@/lib/governance/record-lock";
 import { recordEditLog } from "@/lib/governance/edit-log";
 import { TenantOwnershipError } from "@/lib/bot/company-guard";
 import { seedDefaultCoa } from "@/lib/accounting/chart-of-accounts";
+import { DEFAULT_SUITE_FEATURE_FLAGS } from "@/lib/erp/suite-catalog";
 import { getFinancialStatements } from "@/lib/accounting/financial-reports";
 import { validateGstin } from "@/lib/tax/india-gst";
 import { d, isEqualMoney, mulMoney, roundMoney, toMoneyString } from "@/lib/decimal";
@@ -276,6 +277,7 @@ export async function createCompanyWithSetup(params: {
             multiCurrency: true,
             pos: true,
             manufacturing: true,
+            ...DEFAULT_SUITE_FEATURE_FLAGS,
           }) as Prisma.InputJsonValue,
           uiConfigJson: (params.uiConfigJson ?? {
             disclosureLevel: "BASIC",
@@ -1018,6 +1020,40 @@ async function purgeEmptyCompanyDependencies(
 ): Promise<void> {
   const where = { organizationId };
 
+  // Phase 0: Business suite tables (child -> parent reverse-topological order before core ERP tables)
+  const phase0SuiteDeletes: Array<() => Promise<unknown>> = [
+    () => tx.signRecipient.deleteMany({ where }),
+    () => tx.signEnvelope.deleteMany({ where }),
+    () => tx.commerceOrderLine.deleteMany({ where }),
+    () => tx.commerceOrder.deleteMany({ where }),
+    () => tx.paymentTransaction.deleteMany({ where }),
+    () => tx.paymentPage.deleteMany({ where }),
+    () =>
+      tx.practiceComplianceTask.deleteMany({
+        where: { OR: [{ organizationId }, { clientOrganizationId: organizationId }] },
+      }),
+    () => tx.crmActivity.deleteMany({ where }),
+    () => tx.crmDeal.deleteMany({ where }),
+    () => tx.crmLead.deleteMany({ where }),
+    () => tx.crmPipeline.deleteMany({ where }),
+    () => tx.bookingAppointment.deleteMany({ where }),
+    () => tx.bookingService.deleteMany({ where }),
+    () => tx.loyaltyLedgerEntry.deleteMany({ where }),
+    () => tx.loyaltyAccount.deleteMany({ where }),
+    () => tx.loyaltyProgram.deleteMany({ where }),
+    () => tx.formSubmission.deleteMany({ where }),
+    () => tx.formSurvey.deleteMany({ where }),
+    () => tx.eventRegistration.deleteMany({ where }),
+    () => tx.eventWebinar.deleteMany({ where }),
+    () => tx.courseEnrollment.deleteMany({ where }),
+    () => tx.academyCourse.deleteMany({ where }),
+    () => tx.communityPost.deleteMany({ where }),
+    () => tx.communitySpace.deleteMany({ where }),
+    () => tx.socialPost.deleteMany({ where }),
+    () => tx.marketingCampaign.deleteMany({ where }),
+    () => tx.webPublishAsset.deleteMany({ where }),
+  ];
+
   // Phase 1: Leaf operational & document tables (each cascades its own child line rows)
   const phase1Deletes: Array<() => Promise<unknown>> = [
     () => tx.voucher.deleteMany({ where }),
@@ -1068,7 +1104,7 @@ async function purgeEmptyCompanyDependencies(
     () => tx.accountGroup.deleteMany({ where }),
   ];
 
-  for (const runDelete of [...phase1Deletes, ...phase2Deletes]) {
+  for (const runDelete of [...phase0SuiteDeletes, ...phase1Deletes, ...phase2Deletes]) {
     await runDelete();
   }
 }

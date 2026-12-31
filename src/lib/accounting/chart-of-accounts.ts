@@ -47,6 +47,7 @@ export const TALLY_28_GROUPS: DefaultAccountGroupSpec[] = [
       { code: "2200", name: "Unearned / Deferred Subscription Revenue", openingSide: "CR" },
       { code: "2210", name: "Goods Received Not Invoiced (GRNI Clearing)", openingSide: "CR" },
       { code: "2220", name: "Customer Advances / Retainer Liability", openingSide: "CR" },
+      { code: "2230", name: "Customer Loyalty Points Liability", openingSide: "CR" },
       { code: "2300", name: "Net Salaries & Contractor Payable", openingSide: "CR" },
     ],
   },
@@ -136,6 +137,7 @@ export const TALLY_28_GROUPS: DefaultAccountGroupSpec[] = [
     scheduleIIICode: "PL_REV_OTHER",
     accounts: [
       { code: "4200", name: "Realized / Unrealized Forex Gain", openingSide: "CR" },
+      { code: "4210", name: "Loyalty Breakage & Other Operating Income", openingSide: "CR" },
     ],
   },
   {
@@ -159,6 +161,7 @@ export const TALLY_28_GROUPS: DefaultAccountGroupSpec[] = [
       { code: "6200", name: "Depreciation Expense", openingSide: "DR" },
       { code: "6300", name: "Realized / Unrealized Forex Loss", openingSide: "DR" },
       { code: "6400", name: "Ineligible Input Tax Expense (Sec 17(5))", openingSide: "DR" },
+      { code: "6510", name: "Payment Gateway & Merchant Processing Fees", openingSide: "DR" },
     ],
   },
 
@@ -391,4 +394,107 @@ export async function seedDefaultCoa(
     select: { id: true, code: true },
   });
   return new Map(allAccounts.map((a) => [a.code, a.id]));
+}
+
+/**
+ * Lazily ensures a system suite ledger account (e.g. 2230 Loyalty Liability,
+ * 4210 Loyalty Breakage, 6510 Payment Gateway Fees, 1030 Clearing, 2220 Retainer,
+ * 6400 Sec 17(5) Ineligible ITC, 1200 Input Tax) exists for pre-existing organizations.
+ */
+export async function ensureSuiteLedgerAccount(
+  tx: Prisma.TransactionClient,
+  organizationId: string,
+  code: string
+) {
+  const existing = await tx.ledgerAccount.findFirst({
+    where: { organizationId, code },
+  });
+  if (existing) return existing;
+
+  let targetGroupSpec: DefaultAccountGroupSpec | undefined;
+  let targetAccountSpec: NonNullable<DefaultAccountGroupSpec["accounts"]>[number] | undefined;
+
+  for (const grp of TALLY_28_GROUPS) {
+    const found = grp.accounts?.find((a) => a.code === code);
+    if (found) {
+      targetGroupSpec = grp;
+      targetAccountSpec = found;
+      break;
+    }
+  }
+
+  if (!targetGroupSpec || !targetAccountSpec) {
+    throw new Error(`Unknown system suite ledger account code: "${code}".`);
+  }
+
+  let group = await tx.accountGroup.findFirst({
+    where: { organizationId, code: targetGroupSpec.code },
+    select: { id: true },
+  });
+
+  if (!group) {
+    let parentId: string | null = null;
+    if (targetGroupSpec.parentCode) {
+      const parentSpec = TALLY_28_GROUPS.find((g) => g.code === targetGroupSpec!.parentCode);
+      const existingParent = await tx.accountGroup.findFirst({
+        where: { organizationId, code: targetGroupSpec.parentCode },
+        select: { id: true },
+      });
+      if (existingParent) {
+        parentId = existingParent.id;
+      } else if (parentSpec) {
+        const createdParent = await tx.accountGroup.upsert({
+          where: { organizationId_code: { organizationId, code: parentSpec.code } },
+          create: {
+            organizationId,
+            code: parentSpec.code,
+            name: parentSpec.name,
+            nature: parentSpec.nature,
+            parentId: null,
+            scheduleIIICode: parentSpec.scheduleIIICode,
+            isSystem: true,
+          },
+          update: {},
+          select: { id: true },
+        });
+        parentId = createdParent.id;
+      }
+    }
+
+    group = await tx.accountGroup.upsert({
+      where: { organizationId_code: { organizationId, code: targetGroupSpec.code } },
+      create: {
+        organizationId,
+        code: targetGroupSpec.code,
+        name: targetGroupSpec.name,
+        nature: targetGroupSpec.nature,
+        parentId,
+        scheduleIIICode: targetGroupSpec.scheduleIIICode,
+        isSystem: true,
+      },
+      update: {},
+      select: { id: true },
+    });
+  }
+
+  const org = await tx.organization.findUnique({
+    where: { id: organizationId },
+    select: { baseCurrencyCode: true },
+  });
+
+  return tx.ledgerAccount.upsert({
+    where: { organizationId_code: { organizationId, code: targetAccountSpec.code } },
+    create: {
+      organizationId,
+      code: targetAccountSpec.code,
+      name: targetAccountSpec.name,
+      groupId: group.id,
+      currencyCode: org?.baseCurrencyCode ?? "INR",
+      isBankOrCash: Boolean(targetAccountSpec.isBankOrCash),
+      isControlAccount: Boolean(targetAccountSpec.isControlAccount),
+      openingSide: targetAccountSpec.openingSide ?? "DR",
+      taxCode: targetAccountSpec.taxCode ?? null,
+    },
+    update: {},
+  });
 }

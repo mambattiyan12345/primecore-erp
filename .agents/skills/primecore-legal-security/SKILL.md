@@ -96,3 +96,20 @@ This skill codifies the mandatory security, tenant-isolation, MCA audit-trail, s
    - Encrypt full organization backups with AES-256-GCM when `BACKUP_ENCRYPTION_KEY` is configured, validate `organizationId` and schema on restore, and log restore actions to `EditLog`.
    - BYOK AI keys (`x-primecore-gemini-key`, `GEMINI_API_KEY`) MUST remain header-only (`x-goog-api-key`), NEVER persisted in PostgreSQL, NEVER logged in `EditLog` or error responses, and outbound AI requests must respect external data-transfer disclosures.
    - NEVER log passwords, raw API/portal tokens, JWT secrets, or raw credentials in `EditLog`, console output, or API error payloads.
+
+---
+
+## 6. Public Portals (`/p/*`, `/api/public/*`) & Inbound Webhooks (`/api/webhooks/leadchain/*`)
+
+1. **Mandatory `423 Locked` Enforcement on Unauthenticated Public & Webhook Writes:**
+   - Every public portal mutation (`/api/public/pay`, `/store`, `/sign`, `/book`, `/form`, `/course`, `/touchpoint`, `/event`, `/survey`, `/web`, `/community`) AND `/api/webhooks/leadchain/[token]` MUST call `assertActiveOrganizationForMutation(org.status)` and return **HTTP `423 Locked`** whenever `Organization.status !== "ACTIVE"` (`SHUT` or `ARCHIVED`).
+   - All public form/booking/registration/survey/community/web lead routes MUST enforce an anti-spam honeypot check (`_hp` / `website`) and strict Zod validation.
+2. **Declarative XSS-Safe Web Builders & URL Allowlists:**
+   - Sites, LandingPage, and Linkthread MUST be strictly scoped to `WebPublishAsset.kind IN ("SITE", "LANDING_PAGE", "LINKTHREAD")` (isolated from `COMMERCE_STOREFRONT` and Sales Ops assets), store strictly Zod-validated declarative JSON blocks, and render with **ZERO `dangerouslySetInnerHTML`**!
+   - Validate all user-supplied redirect/CTA/replay/media URLs via `assertSafePublicRedirectUrl` / `assertSafeBlockUrl` (allowing only safe `https://`/`http://` public hosts or single-slash internal paths `^/(?!/)`; blocking `javascript:`, `data:`, `vbscript:`, protocol-relative `//`, localhost, RFC1918/link-local IPs, and cloud metadata).
+3. **Cryptographic Inbound Webhook Verification (LeadChain):**
+   - `/api/webhooks/leadchain/[token]` MUST verify `x-leadchain-signature` (or `x-hub-signature-256`) HMAC-SHA256 over the **raw request body** via `crypto.timingSafeEqual` and fail closed with **HTTP `401`** if missing or invalid.
+4. **IT Act Sec 3A E-Sign Disclosure & DPDP Act 2023 Consent:**
+   - Sign (`/p/sign/[token]` & `/print/sign/[id]`) MUST display the Simple Electronic Signature disclosure (IT Act, 2000 Sec 3A / US ESIGN) clarifying that Schedule I statutory instruments require licensed Aadhaar eSign / Class-3 DSC.
+   - Forms, Surveys, Web lead-capture blocks, and Broadcast Campaigns MUST capture explicit DPDP Act 2023 `consentGiven` records and exclude non-consented contacts from broadcast audiences.
+   - All suite CSV exports (Forms, Surveys, Reports) MUST use `buildSafeCsv` (`src/lib/ui/csv-safety.ts`) neutralizing `=`, `+`, `@`, `\t`, `\r`, and non-numeric leading `-` with `X-Content-Type-Options: nosniff`.

@@ -45,7 +45,7 @@ Consult [references/tool-safety-matrix.md](./references/tool-safety-matrix.md) f
 4. **Python Google Antigravity SDK Multi-Subagent Standards (`scripts/agy_erp_agent.py`)**:
    - When pairing `policy.deny_all()` with `SubagentConfig` specialists (`ca_chief_accountant`, `peer_parity_analyst`, `legal_compliance_auditor`, `it_ops_reviewer`), ALWAYS include `policy.allow("start_subagent")` and `policy.allow("finish")` so subagent spawning and completion are never blocked by the deny-all baseline.
    - Pass `skills_paths=[os.path.abspath(".agents/skills")]` (resolved relative to repo root) so the Python SDK agent auto-discovers all PrimeCore domain skills.
-   - Keep `READ_TOOLS` and `WRITE_TOOLS` in `scripts/agy_erp_agent.py` 100% synced with `getReadToolNames()` and `[...getWriteToolNames(), "approve_pending_action"]` (enforced by `primebot.test.ts`).
+   - Keep `READ_TOOLS` and `WRITE_TOOLS` in `scripts/agy_erp_agent.py` 100% synced with `getReadToolNames()` (`44` read tools including Zoho suite read tools) and `[...getWriteToolNames(), "approve_pending_action"]` (`39` write tools including CRM/Deal/PaymentLink/Sign/Loyalty tools — enforced by `primebot.test.ts`).
    - Attach `@hooks.pre_tool_call_decide` and `@hooks.post_tool_call` advisory hooks to surface live **What to Do / What Not to Do** guidance around sensitive ERP write operations.
 
 ---

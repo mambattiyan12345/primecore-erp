@@ -13,6 +13,7 @@ import {
   type AdvisoryEvaluationInput,
 } from "@/lib/accounting/advisor-engine";
 import { evaluateMsme43BhCompliance } from "@/lib/tax/india-gst";
+import { computeWeightedDealForecast } from "@/lib/suites/sales-suite-service";
 import { d, formatCurrency, sumMoney, toMoneyString } from "@/lib/decimal";
 import type { ErpToolDefinition, ExportColumn, ExportDataset, GenerativeBlock } from "@/lib/bot/types";
 
@@ -2454,6 +2455,380 @@ export const READ_TOOLS: ErpToolDefinition[] = [
             { key: "what_to_do", label: "What to Do" },
             { key: "what_not_to_do", label: "What NOT to Do" },
             { key: "citation", label: "Statutory Citation" },
+          ],
+          rows,
+        }),
+      };
+    },
+  },
+
+  // 15. ZOHO 4-MENU BUSINESS SUITES (CRM, COMMERCE, PAYMENTS, SIGN, MARKETING & EVENTS)
+  {
+    name: "list_crm_pipeline",
+    domain: "crm",
+    description:
+      "List CRM pipelines, open/won deals with weighted decimal.js forecast, and active leads in the current company.",
+    kind: "READ",
+    requiredPermission: "crm:read",
+    parameters: {
+      status: { type: "string", description: "Optional deal status filter: OPEN, WON, LOST" },
+    },
+    async executeRead(args, ctx) {
+      const orgId = ctx.organization.organizationId;
+      const statusFilter =
+        typeof args.status === "string" && args.status.trim()
+          ? args.status.trim().toUpperCase()
+          : undefined;
+      const [pipelines, deals, leads] = await Promise.all([
+        prisma.crmPipeline.findMany({
+          where: { organizationId: orgId },
+          orderBy: { createdAt: "asc" },
+          take: 20,
+        }),
+        prisma.crmDeal.findMany({
+          where: { organizationId: orgId, ...(statusFilter ? { status: statusFilter } : {}) },
+          include: {
+            pipeline: { select: { name: true } },
+            party: { select: { name: true } },
+          },
+          orderBy: { updatedAt: "desc" },
+          take: 100,
+        }),
+        prisma.crmLead.findMany({
+          where: { organizationId: orgId },
+          orderBy: { score: "desc" },
+          take: 50,
+        }),
+      ]);
+
+      const forecast = computeWeightedDealForecast(
+        deals.map((dl) => ({
+          amount: dl.amount.toString(),
+          probabilityPct: dl.probabilityPct.toString(),
+          status: dl.status,
+        }))
+      );
+
+      const rows = deals.map((dl) => ({
+        deal_number: dl.dealNumber,
+        title: dl.title,
+        pipeline: dl.pipeline.name,
+        stage: dl.stage,
+        customer: dl.party?.name ?? "Unlinked",
+        amount: toMoneyString(dl.amount),
+        probability_pct: `${toMoneyString(dl.probabilityPct)}%`,
+        status: dl.status,
+      }));
+
+      return {
+        summary: `CRM Pipeline (${ctx.organization.name}): ${pipelines.length} pipeline(s), ${deals.length} deal(s) (open value ${formatCurrency(forecast.openPipelineTotal, ctx.organization.baseCurrencyCode)}, weighted forecast ${formatCurrency(forecast.openWeightedForecast, ctx.organization.baseCurrencyCode)}), and ${leads.length} lead(s).`,
+        data: { pipelines, deals: rows, leadsCount: leads.length, forecast },
+        blocks: makeTableAndExportBlocks({
+          title: "CRM Pipeline & Deals",
+          subtitle: `Weighted Forecast: ${formatCurrency(forecast.openWeightedForecast, ctx.organization.baseCurrencyCode)}`,
+          companyName: ctx.organization.name,
+          currencyCode: ctx.organization.baseCurrencyCode,
+          fiscalYear: ctx.fiscalYearCode,
+          kpis: [
+            { label: "Pipelines", value: String(pipelines.length) },
+            { label: "Open Value", value: formatCurrency(forecast.openPipelineTotal, ctx.organization.baseCurrencyCode) },
+            { label: "Weighted Forecast", value: formatCurrency(forecast.openWeightedForecast, ctx.organization.baseCurrencyCode), tone: "success" },
+            { label: "Active Leads", value: String(leads.length) },
+          ],
+          columns: [
+            { key: "deal_number", label: "Deal #" },
+            { key: "title", label: "Title" },
+            { key: "pipeline", label: "Pipeline" },
+            { key: "stage", label: "Stage" },
+            { key: "customer", label: "Customer" },
+            { key: "amount", label: "Amount", align: "right", format: "currency" },
+            { key: "probability_pct", label: "Prob.", align: "right" },
+            { key: "status", label: "Status" },
+          ],
+          rows,
+        }),
+      };
+    },
+  },
+  {
+    name: "list_commerce_orders",
+    domain: "commerce",
+    description:
+      "List online storefront Commerce orders with payment status, fulfillment stage, and linked Sales Invoices.",
+    kind: "READ",
+    requiredPermission: "sales:read",
+    parameters: {
+      fulfillment_status: {
+        type: "string",
+        description: "Optional filter: NEW, CONFIRMED, PACKED, SHIPPED, DELIVERED, CANCELLED",
+      },
+    },
+    async executeRead(args, ctx) {
+      const orgId = ctx.organization.organizationId;
+      const fStatus =
+        typeof args.fulfillment_status === "string" && args.fulfillment_status.trim()
+          ? args.fulfillment_status.trim().toUpperCase()
+          : undefined;
+      const orders = await prisma.commerceOrder.findMany({
+        where: {
+          organizationId: orgId,
+          ...(fStatus ? { fulfillmentStatus: fStatus } : {}),
+        },
+        include: {
+          salesInvoice: { select: { invoiceNumber: true } },
+          _count: { select: { lines: true } },
+        },
+        orderBy: { createdAt: "desc" },
+        take: 100,
+      });
+
+      const totalRevenue = toMoneyString(
+        sumMoney(orders.filter((o) => o.fulfillmentStatus !== "CANCELLED").map((o) => o.grandTotal.toString()))
+      );
+      const rows = orders.map((o) => ({
+        order_number: o.orderNumber,
+        customer: o.customerName,
+        items: o._count.lines,
+        grand_total: toMoneyString(o.grandTotal),
+        payment_status: o.paymentStatus,
+        fulfillment_status: o.fulfillmentStatus,
+        invoice_number: o.salesInvoice?.invoiceNumber ?? "Pending",
+      }));
+
+      return {
+        summary: `Found ${orders.length} Commerce storefront order(s) totaling ${formatCurrency(totalRevenue, ctx.organization.baseCurrencyCode)}.`,
+        data: { orders: rows, totalRevenue },
+        blocks: makeTableAndExportBlocks({
+          title: "Commerce Storefront Orders",
+          companyName: ctx.organization.name,
+          currencyCode: ctx.organization.baseCurrencyCode,
+          fiscalYear: ctx.fiscalYearCode,
+          kpis: [
+            { label: "Orders", value: String(orders.length) },
+            { label: "Active Order Value", value: formatCurrency(totalRevenue, ctx.organization.baseCurrencyCode), tone: "success" },
+          ],
+          columns: [
+            { key: "order_number", label: "Order #" },
+            { key: "customer", label: "Customer" },
+            { key: "items", label: "Lines", align: "right", format: "number" },
+            { key: "grand_total", label: "Grand Total", align: "right", format: "currency" },
+            { key: "payment_status", label: "Payment" },
+            { key: "fulfillment_status", label: "Fulfillment" },
+            { key: "invoice_number", label: "Invoice #" },
+          ],
+          rows,
+        }),
+      };
+    },
+  },
+  {
+    name: "list_payments_and_checkout",
+    domain: "payments",
+    description:
+      "List hosted Checkout payment pages and captured gateway PaymentTransactions with fees, fee ITC, and net clearing settlement.",
+    kind: "READ",
+    requiredPermission: "accounting:read",
+    parameters: {
+      status: { type: "string", description: "Optional txn status filter: CAPTURED, SETTLED, REFUNDED" },
+    },
+    async executeRead(args, ctx) {
+      const orgId = ctx.organization.organizationId;
+      const statusFilter =
+        typeof args.status === "string" && args.status.trim()
+          ? args.status.trim().toUpperCase()
+          : undefined;
+      const [pages, txns] = await Promise.all([
+        prisma.paymentPage.findMany({
+          where: { organizationId: orgId },
+          orderBy: { updatedAt: "desc" },
+          take: 50,
+        }),
+        prisma.paymentTransaction.findMany({
+          where: { organizationId: orgId, ...(statusFilter ? { status: statusFilter } : {}) },
+          include: { paymentPage: { select: { title: true } } },
+          orderBy: { createdAt: "desc" },
+          take: 100,
+        }),
+      ]);
+
+      const grossTotal = toMoneyString(sumMoney(txns.map((t) => t.grossAmount.toString())));
+      const netTotal = toMoneyString(sumMoney(txns.map((t) => t.netSettlement.toString())));
+      const rows = txns.map((t) => ({
+        txn_number: t.txnNumber,
+        source: t.paymentPage?.title ?? t.sourceType,
+        method: t.method,
+        gross_amount: toMoneyString(t.grossAmount),
+        gateway_fee: toMoneyString(t.gatewayFee),
+        net_settlement: toMoneyString(t.netSettlement),
+        status: t.status,
+      }));
+
+      return {
+        summary: `Payments & Checkout (${ctx.organization.name}): ${pages.length} hosted payment page(s) and ${txns.length} transaction(s) (Gross ${formatCurrency(grossTotal, ctx.organization.baseCurrencyCode)}, Net Clearing ${formatCurrency(netTotal, ctx.organization.baseCurrencyCode)}).`,
+        data: { pagesCount: pages.length, transactions: rows, grossTotal, netTotal },
+        blocks: makeTableAndExportBlocks({
+          title: "Payments & Hosted Checkout Ledger",
+          companyName: ctx.organization.name,
+          currencyCode: ctx.organization.baseCurrencyCode,
+          fiscalYear: ctx.fiscalYearCode,
+          kpis: [
+            { label: "Checkout Pages", value: String(pages.length) },
+            { label: "Gross Captured", value: formatCurrency(grossTotal, ctx.organization.baseCurrencyCode) },
+            { label: "Net Clearing (1030)", value: formatCurrency(netTotal, ctx.organization.baseCurrencyCode), tone: "success" },
+          ],
+          columns: [
+            { key: "txn_number", label: "Txn #" },
+            { key: "source", label: "Source / Page" },
+            { key: "method", label: "Method" },
+            { key: "gross_amount", label: "Gross", align: "right", format: "currency" },
+            { key: "gateway_fee", label: "Fee (6510)", align: "right", format: "currency" },
+            { key: "net_settlement", label: "Net (1030)", align: "right", format: "currency" },
+            { key: "status", label: "Status" },
+          ],
+          rows,
+        }),
+      };
+    },
+  },
+  {
+    name: "list_sign_envelopes",
+    domain: "sign",
+    description:
+      "List tamper-evident Sign e-signature envelopes with signing order, recipient progress, and SHA-256 fingerprint.",
+    kind: "READ",
+    requiredPermission: "sign:operate",
+    parameters: {
+      status: { type: "string", description: "Optional status filter: DRAFT, SENT, COMPLETED, DECLINED, VOIDED" },
+    },
+    async executeRead(args, ctx) {
+      const orgId = ctx.organization.organizationId;
+      const statusFilter =
+        typeof args.status === "string" && args.status.trim()
+          ? args.status.trim().toUpperCase()
+          : undefined;
+      const envelopes = await prisma.signEnvelope.findMany({
+        where: { organizationId: orgId, ...(statusFilter ? { status: statusFilter } : {}) },
+        include: { recipients: { orderBy: { routingOrder: "asc" } } },
+        orderBy: { createdAt: "desc" },
+        take: 100,
+      });
+
+      const rows = envelopes.map((env) => ({
+        envelope_number: env.envelopeNumber,
+        title: env.title,
+        signing_order: env.signingOrder,
+        signers: `${env.recipients.filter((r) => r.status === "SIGNED").length}/${env.recipients.length}`,
+        sha256_prefix: env.documentSha256.slice(0, 14),
+        status: env.status,
+      }));
+
+      return {
+        summary: `Found ${envelopes.length} Sign e-signature envelope(s) (${envelopes.filter((e) => e.status === "COMPLETED").length} completed).`,
+        data: { envelopes: rows },
+        blocks: makeTableAndExportBlocks({
+          title: "Sign E-Signature Envelopes",
+          companyName: ctx.organization.name,
+          currencyCode: ctx.organization.baseCurrencyCode,
+          fiscalYear: ctx.fiscalYearCode,
+          columns: [
+            { key: "envelope_number", label: "Envelope #" },
+            { key: "title", label: "Document Title" },
+            { key: "signing_order", label: "Routing" },
+            { key: "signers", label: "Signed" },
+            { key: "sha256_prefix", label: "SHA-256" },
+            { key: "status", label: "Status" },
+          ],
+          rows,
+        }),
+      };
+    },
+  },
+  {
+    name: "list_marketing_and_events",
+    domain: "marketing",
+    description:
+      "List Marketing campaigns (broadcasts, automation drips, LeadChain), Backstage Events/Webinars with registration counts, and NPS/CSAT Surveys.",
+    kind: "READ",
+    requiredPermission: "marketing:read",
+    parameters: {
+      kind: { type: "string", description: "Optional filter: CAMPAIGNS, EVENTS, SURVEYS" },
+    },
+    async executeRead(args, ctx) {
+      const orgId = ctx.organization.organizationId;
+      const filter =
+        typeof args.kind === "string" && args.kind.trim()
+          ? args.kind.trim().toUpperCase()
+          : "ALL";
+
+      const [campaigns, events, surveys] = await Promise.all([
+        filter === "ALL" || filter === "CAMPAIGNS"
+          ? prisma.marketingCampaign.findMany({
+              where: { organizationId: orgId },
+              orderBy: { updatedAt: "desc" },
+              take: 50,
+            })
+          : Promise.resolve([]),
+        filter === "ALL" || filter === "EVENTS"
+          ? prisma.eventWebinar.findMany({
+              where: { organizationId: orgId },
+              include: { _count: { select: { registrations: true } } },
+              orderBy: { startsAt: "desc" },
+              take: 50,
+            })
+          : Promise.resolve([]),
+        filter === "ALL" || filter === "SURVEYS"
+          ? prisma.formSurvey.findMany({
+              where: { organizationId: orgId, kind: "SURVEY" },
+              include: { _count: { select: { submissions: true } } },
+              orderBy: { updatedAt: "desc" },
+              take: 50,
+            })
+          : Promise.resolve([]),
+      ]);
+
+      const rows = [
+        ...campaigns.map((c) => ({
+          category: c.kind,
+          title: c.name,
+          channel_or_slug: c.channel,
+          activity: String((c.metricsJson as { sentCount?: number; receivedCount?: number } | null)?.sentCount ?? (c.metricsJson as { receivedCount?: number } | null)?.receivedCount ?? 0),
+          status: c.status,
+        })),
+        ...events.map((e) => ({
+          category: e.kind,
+          title: e.title,
+          channel_or_slug: `/p/${e.kind === "WEBINAR" ? "webinar" : "event"}/${e.slug}`,
+          activity: `${e._count.registrations}/${e.capacity} seats`,
+          status: e.isPublished ? "PUBLISHED" : "DRAFT",
+        })),
+        ...surveys.map((s) => ({
+          category: "SURVEY",
+          title: s.title,
+          channel_or_slug: `/p/survey/${s.slug}`,
+          activity: `${s._count.submissions} responses`,
+          status: s.isPublished ? "PUBLISHED" : "DRAFT",
+        })),
+      ];
+
+      return {
+        summary: `Marketing Suite (${ctx.organization.name}): ${campaigns.length} campaign/automation pipeline(s), ${events.length} event/webinar(s), and ${surveys.length} NPS/CSAT survey(s).`,
+        data: { campaignsCount: campaigns.length, eventsCount: events.length, surveysCount: surveys.length, items: rows },
+        blocks: makeTableAndExportBlocks({
+          title: "Marketing Campaigns, Events & Surveys",
+          companyName: ctx.organization.name,
+          currencyCode: ctx.organization.baseCurrencyCode,
+          fiscalYear: ctx.fiscalYearCode,
+          kpis: [
+            { label: "Campaigns & Flows", value: String(campaigns.length) },
+            { label: "Events & Webinars", value: String(events.length) },
+            { label: "Surveys", value: String(surveys.length) },
+          ],
+          columns: [
+            { key: "category", label: "Type" },
+            { key: "title", label: "Name / Title" },
+            { key: "channel_or_slug", label: "Channel / Public URL" },
+            { key: "activity", label: "Activity", align: "right" },
+            { key: "status", label: "Status" },
           ],
           rows,
         }),

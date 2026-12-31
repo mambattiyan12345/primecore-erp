@@ -8,11 +8,14 @@ const BASE_PUBLIC_PATHS = [
   "/register",
   "/portal/customer",
   "/portal/vendor",
+  "/p",
   "/api/auth/login",
   "/api/auth/register",
   "/api/health",
   "/api/portal/customer",
   "/api/portal/vendor",
+  "/api/public",
+  "/api/webhooks/leadchain",
 ];
 
 function applySecurityHeaders(response: NextResponse): NextResponse {

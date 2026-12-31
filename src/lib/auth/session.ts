@@ -26,6 +26,11 @@ export const WRITE_PERMISSIONS: ReadonlySet<PermissionAction> = new Set([
   "wms:operate",
   "manufacturing:operate",
   "payroll:operate",
+  "crm:write",
+  "marketing:write",
+  "commerce:operate",
+  "sign:operate",
+  "practice:manage",
 ]);
 
 export function isWritePermission(permission: PermissionAction): boolean {

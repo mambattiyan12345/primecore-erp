@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
-import { AuthError, requireSession } from "@/lib/auth/session";
+import { requireSession } from "@/lib/auth/session";
+import { handleApiError } from "@/lib/api/error-handler";
 
 export interface GlobalSearchMatch {
   id: string;
@@ -13,7 +14,14 @@ export interface GlobalSearchMatch {
     | "PERSON"
     | "VOUCHER"
     | "INVOICE"
-    | "BILL";
+    | "BILL"
+    | "CRM_LEAD"
+    | "CRM_DEAL"
+    | "COMMERCE_ORDER"
+    | "SIGN_ENVELOPE"
+    | "CAMPAIGN"
+    | "EVENT_WEBINAR"
+    | "ACADEMY_COURSE";
   title: string;
   subtitle: string;
   href: string;
@@ -42,6 +50,13 @@ export async function GET(req: Request) {
       vouchers,
       invoices,
       bills,
+      crmLeads,
+      crmDeals,
+      commerceOrders,
+      signEnvelopes,
+      campaigns,
+      events,
+      courses,
     ] = await Promise.all([
       prisma.ledgerAccount.findMany({
         where: {
@@ -143,6 +158,86 @@ export async function GET(req: Request) {
         orderBy: { billDate: "desc" },
         take: 6,
       }),
+      prisma.crmLead.findMany({
+        where: {
+          organizationId: orgId,
+          OR: [
+            { name: { contains: q, mode: "insensitive" } },
+            { companyName: { contains: q, mode: "insensitive" } },
+            { email: { contains: q, mode: "insensitive" } },
+            { leadNumber: { contains: q, mode: "insensitive" } },
+          ],
+        },
+        orderBy: { createdAt: "desc" },
+        take: 6,
+      }),
+      prisma.crmDeal.findMany({
+        where: {
+          organizationId: orgId,
+          OR: [
+            { title: { contains: q, mode: "insensitive" } },
+            { dealNumber: { contains: q, mode: "insensitive" } },
+          ],
+        },
+        orderBy: { createdAt: "desc" },
+        take: 6,
+      }),
+      prisma.commerceOrder.findMany({
+        where: {
+          organizationId: orgId,
+          OR: [
+            { orderNumber: { contains: q, mode: "insensitive" } },
+            { customerName: { contains: q, mode: "insensitive" } },
+            { customerEmail: { contains: q, mode: "insensitive" } },
+          ],
+        },
+        orderBy: { createdAt: "desc" },
+        take: 6,
+      }),
+      prisma.signEnvelope.findMany({
+        where: {
+          organizationId: orgId,
+          OR: [
+            { envelopeNumber: { contains: q, mode: "insensitive" } },
+            { title: { contains: q, mode: "insensitive" } },
+          ],
+        },
+        orderBy: { createdAt: "desc" },
+        take: 6,
+      }),
+      prisma.marketingCampaign.findMany({
+        where: {
+          organizationId: orgId,
+          OR: [
+            { name: { contains: q, mode: "insensitive" } },
+            { channel: { contains: q, mode: "insensitive" } },
+          ],
+        },
+        orderBy: { createdAt: "desc" },
+        take: 5,
+      }),
+      prisma.eventWebinar.findMany({
+        where: {
+          organizationId: orgId,
+          OR: [
+            { title: { contains: q, mode: "insensitive" } },
+            { slug: { contains: q, mode: "insensitive" } },
+          ],
+        },
+        orderBy: { startsAt: "desc" },
+        take: 5,
+      }),
+      prisma.academyCourse.findMany({
+        where: {
+          organizationId: orgId,
+          OR: [
+            { title: { contains: q, mode: "insensitive" } },
+            { slug: { contains: q, mode: "insensitive" } },
+          ],
+        },
+        orderBy: { createdAt: "desc" },
+        take: 5,
+      }),
     ]);
 
     const results: GlobalSearchMatch[] = [
@@ -218,13 +313,66 @@ export async function GET(req: Request) {
         href: "/purchases/bills",
         badge: "Vendor Bill",
       })),
+      ...crmLeads.map((lead) => ({
+        id: lead.id,
+        kind: "CRM_LEAD" as const,
+        title: `${lead.leadNumber} — ${lead.name}`,
+        subtitle: `${lead.companyName ?? lead.email ?? lead.source} | Score: ${lead.score}`,
+        href: "/sales/crm",
+        badge: "CRM Lead",
+      })),
+      ...crmDeals.map((deal) => ({
+        id: deal.id,
+        kind: "CRM_DEAL" as const,
+        title: `${deal.dealNumber} — ${deal.title}`,
+        subtitle: `${deal.currencyCode} ${deal.amount.toString()} | Stage: ${deal.stage}`,
+        href: "/sales/crm",
+        badge: "CRM Deal",
+      })),
+      ...commerceOrders.map((ord) => ({
+        id: ord.id,
+        kind: "COMMERCE_ORDER" as const,
+        title: `${ord.orderNumber} — ${ord.customerName}`,
+        subtitle: `${ord.currencyCode} ${ord.grandTotal.toString()} | ${ord.fulfillmentStatus}`,
+        href: "/store",
+        badge: "Store Order",
+      })),
+      ...signEnvelopes.map((env) => ({
+        id: env.id,
+        kind: "SIGN_ENVELOPE" as const,
+        title: `${env.envelopeNumber} — ${env.title}`,
+        subtitle: `Order: ${env.signingOrder} | Status: ${env.status}`,
+        href: "/finance/sign",
+        badge: "Sign Envelope",
+      })),
+      ...campaigns.map((camp) => ({
+        id: camp.id,
+        kind: "CAMPAIGN" as const,
+        title: camp.name,
+        subtitle: `${camp.kind} · ${camp.channel} · ${camp.status}`,
+        href: camp.kind === "AUTOMATION_DRIP" ? "/marketing/automation" : camp.kind === "LEADCHAIN_SYNC" ? "/marketing/leadchain" : "/marketing/campaigns",
+        badge: "Campaign",
+      })),
+      ...events.map((ev) => ({
+        id: ev.id,
+        kind: "EVENT_WEBINAR" as const,
+        title: ev.title,
+        subtitle: `${ev.kind} · ${ev.startsAt.toISOString().slice(0, 10)} · ${ev.currencyCode} ${ev.ticketPrice.toString()}`,
+        href: ev.kind === "WEBINAR" ? "/marketing/webinars" : "/marketing/events",
+        badge: ev.kind === "WEBINAR" ? "Webinar" : "Event",
+      })),
+      ...courses.map((course) => ({
+        id: course.id,
+        kind: "ACADEMY_COURSE" as const,
+        title: course.title,
+        subtitle: `${course.currencyCode} ${course.price.toString()} | SAC ${course.hsnSacCode}`,
+        href: "/sales/academy",
+        badge: "Course",
+      })),
     ];
 
     return NextResponse.json({ results });
   } catch (error) {
-    if (error instanceof AuthError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "Search failed" }, { status: 500 });
+    return handleApiError(error, "Search failed", 500);
   }
 }

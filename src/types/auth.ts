@@ -37,4 +37,11 @@ export type PermissionAction =
   | "wms:operate"
   | "manufacturing:operate"
   | "payroll:operate"
-  | "reports:read";
+  | "reports:read"
+  | "crm:read"
+  | "crm:write"
+  | "marketing:read"
+  | "marketing:write"
+  | "commerce:operate"
+  | "sign:operate"
+  | "practice:manage";

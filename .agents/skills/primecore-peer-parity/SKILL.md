@@ -12,7 +12,7 @@ description: >-
 
 # PrimeCore ERP — TallyPrime, Zoho Books & Zoho ERP Peer Parity Skill
 
-> **Detailed Feature-by-Feature Matrix:** Always consult [references/tally-zoho-parity-matrix.md](./references/tally-zoho-parity-matrix.md) when designing or auditing modules against peer releases.
+> **Detailed Feature-by-Feature Matrix:** Always consult [references/tally-zoho-parity-matrix.md](./references/tally-zoho-parity-matrix.md) and [references/zoho-4-menu-ecosystem-blueprint.md](./references/zoho-4-menu-ecosystem-blueprint.md) when designing or auditing modules against peer releases.
 
 ---
 
@@ -66,6 +66,15 @@ PrimeCore ERP treats **TallyPrime (Release 5.0–7.2.1)**, **Zoho Books (2025–
 | `F4`–`F10` | Contra, Payment, Receipt, Journal, Sales, Purchase, POS | TallyPrime Vouchers |
 | `Ctrl+B` / `Alt+F1` | Basis of Values (Posted vs All) / Detailed vs Condensed Report | TallyPrime Reports |
 | TopBar `+` | Global Quick-Create Popover | Zoho Books / Zoho ERP |
+| `Alt+S` | 9-Dot App Suite Launcher (41 products / 53 placements across Finance, Sales, Marketing, Commerce & POS) | Zoho 4-Menu Ecosystem |
+
+---
+
+## 3.5 Zoho 4-Menu Ecosystem Parity Rules
+
+- Maintain all **41 unique apps / 53 placements** in `src/lib/erp/suite-catalog.ts` (`Finance [14]`, `Sales [15]`, `Marketing [22]`, `Commerce & POS [2]`) with F11 enablement flags (`DEFAULT_SUITE_FEATURE_FLAGS`) defaulting to `true` when unset.
+- Preserve **Zero-Key Free Core** across every suite app (Checkout, Sign, CRM, Bookings, Thrive Loyalty, Commerce, Campaigns, Events, Webinars, Surveys, LeadChain, Sites, PageSense, CommunitySpaces) — external dispatch webhooks remain strictly optional and SSRF-guarded.
+- Never alter `TALLY_28_GROUPS.length === 28` or `report-catalog.ts` (`COMMON_REPORTS === 13`, `REPORT_CATEGORIES === 20`) when extending suites.
 
 ---
 

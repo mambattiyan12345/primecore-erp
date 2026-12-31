@@ -314,27 +314,30 @@ export async function createSalesOrder(params: {
  *   Cr Sales Revenue (Subtotal)
  *   Cr Output Tax Payable (Tax Total, if > 0 and not RCM)
  */
-export async function createAndPostSalesInvoice(params: {
-  organizationId: string;
-  customerId: string;
-  salesOrderId?: string;
-  invoiceKind?: "STANDARD" | "RETAINER" | "PROGRESS";
-  invoiceDate: string;
-  dueDate?: string;
-  currencyCode: string;
-  exchangeRate: string;
-  isInterState?: boolean;
-  isReverseCharge?: boolean;
-  supplyType?: SalesSupplyTypeInput;
-  costCentreId?: string | null;
-  receivableAccountId: string;
-  revenueAccountId: string;
-  retainerLiabilityAccountId?: string;
-  outputTaxAccountId: string;
-  lines: CommercialLineInput[];
-  actorId: string;
-}) {
-  return prisma.$transaction(async (tx) => {
+export async function createAndPostSalesInvoice(
+  params: {
+    organizationId: string;
+    customerId: string;
+    salesOrderId?: string;
+    invoiceKind?: "STANDARD" | "RETAINER" | "PROGRESS";
+    invoiceDate: string;
+    dueDate?: string;
+    currencyCode: string;
+    exchangeRate: string;
+    isInterState?: boolean;
+    isReverseCharge?: boolean;
+    supplyType?: SalesSupplyTypeInput;
+    costCentreId?: string | null;
+    receivableAccountId: string;
+    revenueAccountId: string;
+    retainerLiabilityAccountId?: string;
+    outputTaxAccountId: string;
+    lines: CommercialLineInput[];
+    actorId: string;
+  },
+  externalTx?: Prisma.TransactionClient
+) {
+  const runInTx = async (tx: Prisma.TransactionClient) => {
     const [org, customer] = await Promise.all([
       tx.organization.findUniqueOrThrow({
         where: { id: params.organizationId },
@@ -544,7 +547,11 @@ export async function createAndPostSalesInvoice(params: {
     );
 
     return invoice;
-  }, { maxWait: 10000, timeout: 30000 });
+  };
+
+  return externalTx
+    ? runInTx(externalTx)
+    : prisma.$transaction(runInTx, { maxWait: 10000, timeout: 30000 });
 }
 
 /**

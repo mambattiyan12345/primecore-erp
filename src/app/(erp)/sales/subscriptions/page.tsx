@@ -1,8 +1,20 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import Decimal from "decimal.js";
 import type { ColumnDef } from "@tanstack/react-table";
-import { CalendarClock, Layers, Plus, RefreshCw, TrendingDown, TrendingUp, Users } from "lucide-react";
+import {
+  CalendarClock,
+  ExternalLink,
+  Layers,
+  Link2,
+  Plus,
+  RefreshCw,
+  TrendingDown,
+  TrendingUp,
+  Users,
+} from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge, Field, Input, Select } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -46,6 +58,22 @@ interface PlanRow {
   name: string;
   price: string;
   billingInterval: string;
+  taxRatePct?: string;
+}
+
+interface AddonRow {
+  id: string;
+  code: string;
+  name: string;
+  unitPrice: string;
+}
+
+interface CouponRow {
+  id: string;
+  code: string;
+  discountType: string;
+  discountValue: string;
+  isActive?: boolean;
 }
 
 export default function SubscriptionsPage() {
@@ -53,10 +81,8 @@ export default function SubscriptionsPage() {
   const currencyCode = organization.baseCurrencyCode;
 
   const [plans, setPlans] = useState<PlanRow[]>([]);
-  const [addons, setAddons] = useState<Array<{ id: string; code: string; name: string; unitPrice: string }>>([]);
-  const [coupons, setCoupons] = useState<
-    Array<{ id: string; code: string; discountType: string; discountValue: string }>
-  >([]);
+  const [addons, setAddons] = useState<AddonRow[]>([]);
+  const [coupons, setCoupons] = useState<CouponRow[]>([]);
   const [dunningRules, setDunningRules] = useState<
     Array<{ id: string; name: string; daysAfterDue: number; actionType: string }>
   >([]);
@@ -72,11 +98,19 @@ export default function SubscriptionsPage() {
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<"SUBSCRIPTIONS" | "CATALOG">("SUBSCRIPTIONS");
 
+  // Enroll form with wired Addons, Coupons, Upfront Tax & Proration/Usage Preview
   const [customerId, setCustomerId] = useState("");
   const [planId, setPlanId] = useState("");
   const [recognitionMonths, setRecognitionMonths] = useState("12");
   const [asOfDate, setAsOfDate] = useState(new Date().toISOString().slice(0, 10));
+  const [selectedAddonQty, setSelectedAddonQty] = useState<Record<string, number>>({});
+  const [enrollCouponCode, setEnrollCouponCode] = useState("");
+  const [upfrontTaxPct, setUpfrontTaxPct] = useState("18");
+  const [applyProration, setApplyProration] = useState(false);
+  const [prorateDays, setProrateDays] = useState("30");
+  const [cycleDays, setCycleDays] = useState("30");
 
+  // Catalog setup forms
   const [planCode, setPlanCode] = useState("");
   const [planName, setPlanName] = useState("");
   const [planInterval, setPlanInterval] = useState<"MONTHLY" | "QUARTERLY" | "ANNUAL">("MONTHLY");
@@ -87,11 +121,13 @@ export default function SubscriptionsPage() {
   const [addonPrice, setAddonPrice] = useState("1500");
 
   const [couponCode, setCouponCode] = useState("");
+  const [couponType, setCouponType] = useState<"PERCENT" | "FIXED">("PERCENT");
   const [couponValue, setCouponValue] = useState("15");
 
   const [dunningName, setDunningName] = useState("Auto-Retry 7d Overdue");
   const [dunningDays, setDunningDays] = useState("7");
 
+  const [createdCheckoutUrl, setCreatedCheckoutUrl] = useState<string | null>(null);
   const [enrollDrawerOpen, setEnrollDrawerOpen] = useState(false);
   const [catalogDrawerOpen, setCatalogDrawerOpen] = useState(false);
   const [catalogDrawerTab, setCatalogDrawerTab] = useState<"PLAN" | "ADDON" | "COUPON" | "DUNNING">("PLAN");
@@ -136,6 +172,109 @@ export default function SubscriptionsPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // Live decimal.js enrollment contract preview (Plan + Addons/Usage - Coupon + Upfront Tax + Proration)
+  const enrollmentPreview = useMemo(() => {
+    const selectedPlan = plans.find((p) => p.id === planId);
+    let planBase = new Decimal(selectedPlan?.price ?? "0");
+    let addonSum = new Decimal(0);
+    for (const a of addons) {
+      const qty = selectedAddonQty[a.id] ?? 0;
+      if (qty > 0) {
+        addonSum = addonSum.plus(new Decimal(a.unitPrice).times(qty));
+      }
+    }
+    const gross = planBase.plus(addonSum).toDecimalPlaces(2);
+    const cpn = coupons.find(
+      (c) => c.code.toUpperCase() === enrollCouponCode.trim().toUpperCase()
+    );
+    let disc = new Decimal(0);
+    if (cpn) {
+      disc =
+        cpn.discountType === "PERCENT"
+          ? gross.times(cpn.discountValue).dividedBy(100).toDecimalPlaces(2)
+          : new Decimal(cpn.discountValue).toDecimalPlaces(2);
+      if (disc.gt(gross)) disc = gross;
+    }
+    const netAfterDiscount = gross.minus(disc).toDecimalPlaces(2);
+    const months = Math.max(1, Number(recognitionMonths) || 1);
+    const pDays = Math.max(1, Number(prorateDays) || 30);
+    const cDays = Math.max(1, Number(cycleDays) || 30);
+    const oneCycle = netAfterDiscount.dividedBy(months);
+    const proratedFirstCycle =
+      pDays < cDays
+        ? oneCycle.times(pDays).dividedBy(cDays).toDecimalPlaces(2)
+        : oneCycle.toDecimalPlaces(2);
+    const prorationReduction =
+      applyProration && pDays < cDays
+        ? Decimal.max(0, oneCycle.toDecimalPlaces(2).minus(proratedFirstCycle)).toDecimalPlaces(2)
+        : new Decimal(0);
+    const netContract = Decimal.max(0, netAfterDiscount.minus(prorationReduction)).toDecimalPlaces(2);
+    const taxAmt = netContract
+      .times(new Decimal(upfrontTaxPct || "0"))
+      .dividedBy(100)
+      .toDecimalPlaces(2);
+    const totalBilled = netContract.plus(taxAmt).toDecimalPlaces(2);
+
+    return {
+      gross: gross.toFixed(2),
+      discount: disc.toFixed(2),
+      prorationReduction: prorationReduction.toFixed(2),
+      netContract: netContract.toFixed(2),
+      taxAmt: taxAmt.toFixed(2),
+      totalBilled: totalBilled.toFixed(2),
+      proratedSlice: proratedFirstCycle.toFixed(2),
+    };
+  }, [
+    plans,
+    planId,
+    addons,
+    selectedAddonQty,
+    coupons,
+    enrollCouponCode,
+    upfrontTaxPct,
+    recognitionMonths,
+    applyProration,
+    prorateDays,
+    cycleDays,
+  ]);
+
+  const handleCreateCheckoutLink = useCallback(
+    async (plan: PlanRow) => {
+      setMsg(null);
+      setSubmitting(true);
+      try {
+        const res = await fetch("/api/suites/checkout", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: `${plan.name} Subscription`,
+            pageType: "RECURRING",
+            amount: plan.price,
+            currencyCode,
+            taxRatePct: plan.taxRatePct ?? "18",
+            subscriptionPlanId: plan.id,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setMsg({ type: "error", text: data.error ?? "Failed to create checkout link." });
+          return;
+        }
+        setCreatedCheckoutUrl(data.publicUrl);
+        if (typeof window !== "undefined") {
+          navigator.clipboard?.writeText(`${window.location.origin}${data.publicUrl}`).catch(() => {});
+        }
+        setMsg({
+          type: "success",
+          text: `Created hosted Checkout link ${data.publicUrl} for "${plan.name}" (copied to clipboard).`,
+        });
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [currencyCode]
+  );
 
   async function handleCreatePlan(e: React.FormEvent) {
     e.preventDefault();
@@ -208,7 +347,7 @@ export default function SubscriptionsPage() {
         body: JSON.stringify({
           kind: "COUPON",
           code: couponCode,
-          discountType: "PERCENT",
+          discountType: couponType,
           discountValue: couponValue,
         }),
       });
@@ -219,7 +358,7 @@ export default function SubscriptionsPage() {
       }
       setCouponCode("");
       setCatalogDrawerOpen(false);
-      setMsg({ type: "success", text: `Created coupon ${couponCode} (${couponValue}% off).` });
+      setMsg({ type: "success", text: `Created coupon ${couponCode}.` });
       await load();
     } finally {
       setSubmitting(false);
@@ -259,6 +398,10 @@ export default function SubscriptionsPage() {
     setSubmitting(true);
     try {
       const arAcc = accounts.find((a) => a.code === "1100")?.id ?? accounts[0]?.id;
+      const wiredAddons = Object.entries(selectedAddonQty)
+        .filter(([, q]) => q > 0)
+        .map(([addonId, quantity]) => ({ addonId, quantity }));
+
       const res = await fetch("/api/sales/subscriptions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -269,6 +412,15 @@ export default function SubscriptionsPage() {
           startDate: asOfDate,
           recognitionMonths: Number(recognitionMonths),
           receivableOrBankAccountId: arAcc,
+          taxRatePct: upfrontTaxPct,
+          addons: wiredAddons.length > 0 ? wiredAddons : undefined,
+          couponCode: enrollCouponCode.trim() || null,
+          ...(applyProration
+            ? {
+                prorationDays: Math.max(1, Number(prorateDays) || 30),
+                cycleDays: Math.max(1, Number(cycleDays) || 30),
+              }
+            : {}),
         }),
       });
       const data = await res.json();
@@ -277,6 +429,8 @@ export default function SubscriptionsPage() {
         return;
       }
       setEnrollDrawerOpen(false);
+      setSelectedAddonQty({});
+      setEnrollCouponCode("");
       setMsg({ type: "success", text: `Activated subscription ${data.subscription.subscriptionNumber}.` });
       await load();
     } finally {
@@ -426,10 +580,7 @@ export default function SubscriptionsPage() {
         header: "Plan Code",
         cell: ({ row }) => <span className="font-mono font-medium">{row.original.code}</span>,
       },
-      {
-        accessorKey: "name",
-        header: "Plan Name",
-      },
+      { accessorKey: "name", header: "Plan Name" },
       {
         accessorKey: "billingInterval",
         header: "Billing Cycle",
@@ -447,15 +598,32 @@ export default function SubscriptionsPage() {
           </span>
         ),
       },
+      {
+        id: "checkout",
+        header: "",
+        enableSorting: false,
+        meta: { align: "right" },
+        cell: ({ row }) => (
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={submitting}
+            onClick={() => handleCreateCheckoutLink(row.original)}
+          >
+            <Link2 className="h-3 w-3" />
+            Create Checkout Link
+          </Button>
+        ),
+      },
     ],
-    [currencyCode]
+    [currencyCode, handleCreateCheckoutLink, submitting]
   );
 
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Subscriptions & Deferred Revenue"
-        description="ASC 606 / Ind AS 115 recurring revenue recognition, SaaS MRR/ARR metrics, plans, addons, coupons, and dunning."
+        title="Subscriptions, Addons & Deferred Revenue"
+        description="ASC 606 / Ind AS 115 recurring revenue recognition, metered addons, promo coupons, proration preview, and 1-click hosted Checkout links."
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => setCatalogDrawerOpen(true)}>
@@ -478,20 +646,28 @@ export default function SubscriptionsPage() {
         <div
           role={msg.type === "error" ? "alert" : "status"}
           className={cn(
-            "rounded-lg border px-3.5 py-2.5 text-xs",
+            "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-xs",
             msg.type === "error"
               ? "border-destructive/30 bg-destructive/10 text-destructive"
               : "border-emerald-600/25 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/25 dark:text-emerald-300"
           )}
         >
-          {msg.text}
+          <span>{msg.text}</span>
+          {createdCheckoutUrl && msg.type === "success" && (
+            <Link href={createdCheckoutUrl} target="_blank">
+              <Button size="xs" variant="outline">
+                <ExternalLink className="h-3 w-3" />
+                Open Hosted Link
+              </Button>
+            </Link>
+          )}
         </div>
       )}
 
       {loading ? (
         <KpiSkeletonGrid count={4} />
       ) : (
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <Card>
             <CardContent className="p-5">
               <div className="flex items-center justify-between text-xs text-muted-foreground">
@@ -501,9 +677,7 @@ export default function SubscriptionsPage() {
               <div className="mt-2 font-mono text-2xl font-semibold tracking-tight tabular-nums">
                 {metrics?.activeCount ?? 0}
               </div>
-              <p className="mt-1 text-[11px] text-muted-foreground">
-                {plans.length} plans configured
-              </p>
+              <p className="mt-1 text-[11px] text-muted-foreground">{plans.length} plans configured</p>
             </CardContent>
           </Card>
 
@@ -554,7 +728,11 @@ export default function SubscriptionsPage() {
         {(
           [
             { id: "SUBSCRIPTIONS", label: "Active & Past Subscriptions", count: subscriptions.length },
-            { id: "CATALOG", label: "Plans, Addons, Coupons & Dunning", count: plans.length + addons.length + coupons.length + dunningRules.length },
+            {
+              id: "CATALOG",
+              label: "Plans, Addons, Coupons & Dunning",
+              count: plans.length + addons.length + coupons.length + dunningRules.length,
+            },
           ] as const
         ).map((t) => (
           <button
@@ -583,7 +761,7 @@ export default function SubscriptionsPage() {
           loading={loading}
           searchPlaceholder="Search subscriptions by number, customer, plan, or status..."
           emptyTitle="No subscriptions enrolled"
-          emptyDescription="Create a recurring plan and enroll a customer to generate deferred revenue schedules."
+          emptyDescription="Create a recurring plan and enroll a customer with addons and coupons to generate deferred revenue schedules."
           emptyAction={
             <Button size="sm" onClick={() => setEnrollDrawerOpen(true)}>
               <Plus className="h-3.5 w-3.5" />
@@ -599,7 +777,7 @@ export default function SubscriptionsPage() {
             loading={loading}
             searchPlaceholder="Search subscription plans..."
             emptyTitle="No subscription plans yet"
-            emptyDescription="Create monthly, quarterly, or annual plans mapped to revenue & deferred accounts."
+            emptyDescription="Create monthly, quarterly, or annual plans and publish 1-click hosted /p/pay Checkout links."
             emptyAction={
               <Button
                 size="sm"
@@ -614,18 +792,21 @@ export default function SubscriptionsPage() {
             }
           />
 
-          <div className="grid gap-4 lg:grid-cols-3">
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             <Card>
               <CardHeader>
-                <CardTitle>Addons ({addons.length})</CardTitle>
-                <CardDescription>Metered or flat subscription add-ons</CardDescription>
+                <CardTitle>Addons &amp; Metered Units ({addons.length})</CardTitle>
+                <CardDescription>Extra seats, storage, or usage blocks wired to enrollments</CardDescription>
               </CardHeader>
               <CardContent className="space-y-2 text-xs">
                 {addons.length === 0 ? (
                   <p className="text-muted-foreground">No addons configured.</p>
                 ) : (
                   addons.map((a) => (
-                    <div key={a.id} className="flex items-center justify-between rounded-md border border-border px-3 py-2">
+                    <div
+                      key={a.id}
+                      className="flex items-center justify-between rounded-md border border-border px-3 py-2"
+                    >
                       <div>
                         <span className="font-mono text-[11px] text-muted-foreground">{a.code}</span>{" "}
                         <span className="font-medium">{a.name}</span>
@@ -642,17 +823,22 @@ export default function SubscriptionsPage() {
             <Card>
               <CardHeader>
                 <CardTitle>Coupons ({coupons.length})</CardTitle>
-                <CardDescription>Promotional percentage discounts</CardDescription>
+                <CardDescription>Promotional percentage or fixed discounts</CardDescription>
               </CardHeader>
               <CardContent className="space-y-2 text-xs">
                 {coupons.length === 0 ? (
                   <p className="text-muted-foreground">No coupons configured.</p>
                 ) : (
                   coupons.map((c) => (
-                    <div key={c.id} className="flex items-center justify-between rounded-md border border-border px-3 py-2">
+                    <div
+                      key={c.id}
+                      className="flex items-center justify-between rounded-md border border-border px-3 py-2"
+                    >
                       <span className="font-mono font-medium">{c.code}</span>
                       <Badge variant="success" className="tabular-nums">
-                        {formatPercent(c.discountValue, 1)} off
+                        {c.discountType === "PERCENT"
+                          ? `${formatPercent(c.discountValue, 1)} off`
+                          : `${formatCurrency(c.discountValue, currencyCode)} off`}
                       </Badge>
                     </div>
                   ))
@@ -670,7 +856,10 @@ export default function SubscriptionsPage() {
                   <p className="text-muted-foreground">No dunning rules configured.</p>
                 ) : (
                   dunningRules.map((d) => (
-                    <div key={d.id} className="flex items-center justify-between rounded-md border border-border px-3 py-2">
+                    <div
+                      key={d.id}
+                      className="flex items-center justify-between rounded-md border border-border px-3 py-2"
+                    >
                       <span className="font-medium">{d.name}</span>
                       <Badge variant="warning" className="tabular-nums">
                         +{d.daysAfterDue}d overdue
@@ -684,13 +873,13 @@ export default function SubscriptionsPage() {
         </div>
       )}
 
-      {/* Enroll Customer Drawer */}
+      {/* Enroll Customer Drawer (Addons + Coupons + Tax + Proration Calculator) */}
       <SlideOver
         open={enrollDrawerOpen}
         onClose={() => setEnrollDrawerOpen(false)}
         title="Enroll Customer Subscription"
-        description="Activates a subscription, bills AR/Bank, and schedules deferred revenue recognition slices."
-        size="md"
+        description="Wires subscription plan, metered addons, coupon discount, upfront Output GST (210x), and deferred revenue slices."
+        size="lg"
         footer={
           <>
             <Button type="button" variant="outline" size="sm" onClick={() => setEnrollDrawerOpen(false)}>
@@ -703,35 +892,38 @@ export default function SubscriptionsPage() {
         }
       >
         <form id="enroll-sub-form" onSubmit={handleSubscribe} className="space-y-4">
-          <Field label="Customer" htmlFor="sub-customer" required>
-            <Select
-              id="sub-customer"
-              value={customerId}
-              onChange={(e) => setCustomerId(e.target.value)}
-              required
-            >
-              {customers.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </Select>
-          </Field>
-          <Field label="Subscription Plan" htmlFor="sub-plan" required>
-            <Select
-              id="sub-plan"
-              value={planId}
-              onChange={(e) => setPlanId(e.target.value)}
-              required
-            >
-              {plans.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({formatCurrency(p.price, currencyCode)} · {humanizeEnum(p.billingInterval)})
-                </option>
-              ))}
-            </Select>
-          </Field>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Field label="Customer" htmlFor="sub-customer" required>
+              <Select
+                id="sub-customer"
+                value={customerId}
+                onChange={(e) => setCustomerId(e.target.value)}
+                required
+              >
+                {customers.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="Subscription Plan" htmlFor="sub-plan" required>
+              <Select
+                id="sub-plan"
+                value={planId}
+                onChange={(e) => setPlanId(e.target.value)}
+                required
+              >
+                {plans.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({formatCurrency(p.price, currencyCode)} · {humanizeEnum(p.billingInterval)})
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <Field label="Start Date" htmlFor="sub-start-date" required>
               <Input
                 id="sub-start-date"
@@ -753,6 +945,156 @@ export default function SubscriptionsPage() {
                 required
               />
             </Field>
+            <Field label="Upfront Output Tax %" htmlFor="sub-tax-pct">
+              <Input
+                id="sub-tax-pct"
+                value={upfrontTaxPct}
+                onChange={(e) => setUpfrontTaxPct(e.target.value)}
+                className="text-right font-mono tabular-nums"
+              />
+            </Field>
+          </div>
+
+          {/* Wired Addons / Usage Quantities */}
+          {addons.length > 0 && (
+            <div className="space-y-2 rounded-lg border border-border p-3">
+              <div className="text-xs font-semibold text-foreground">
+                Addons &amp; Metered Usage Quantities
+              </div>
+              <div className="space-y-2">
+                {addons.map((addon) => (
+                  <div
+                    key={addon.id}
+                    className="flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div>
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        {addon.code}
+                      </span>{" "}
+                      <span className="font-medium">{addon.name}</span>{" "}
+                      <span className="font-mono text-muted-foreground">
+                        ({formatCurrency(addon.unitPrice, currencyCode)}/unit)
+                      </span>
+                    </div>
+                    <Input
+                      type="number"
+                      min={0}
+                      max={999}
+                      aria-label={`Quantity for ${addon.name}`}
+                      value={selectedAddonQty[addon.id] ?? 0}
+                      onChange={(e) =>
+                        setSelectedAddonQty((prev) => ({
+                          ...prev,
+                          [addon.id]: Math.max(0, Number(e.target.value) || 0),
+                        }))
+                      }
+                      className="h-8 w-20 text-right font-mono tabular-nums"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Coupon & Proration Controls */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <Field label="Apply Coupon Code" htmlFor="sub-coupon">
+              <Input
+                id="sub-coupon"
+                value={enrollCouponCode}
+                onChange={(e) => setEnrollCouponCode(e.target.value.toUpperCase())}
+                placeholder="e.g. SAVE15"
+                className="font-mono uppercase"
+              />
+            </Field>
+            <Field label="Proration Active Days" htmlFor="sub-pro-days">
+              <Input
+                id="sub-pro-days"
+                type="number"
+                min={1}
+                max={366}
+                value={prorateDays}
+                onChange={(e) => setProrateDays(e.target.value)}
+                className="text-right font-mono tabular-nums"
+              />
+            </Field>
+            <Field label="Cycle Total Days" htmlFor="sub-cycle-days">
+              <Input
+                id="sub-cycle-days"
+                type="number"
+                min={1}
+                max={366}
+                value={cycleDays}
+                onChange={(e) => setCycleDays(e.target.value)}
+                className="text-right font-mono tabular-nums"
+              />
+            </Field>
+          </div>
+
+          <label className="flex items-center gap-2 text-xs text-foreground">
+            <input
+              type="checkbox"
+              checked={applyProration}
+              onChange={(e) => setApplyProration(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-input accent-primary"
+            />
+            <span>
+              Apply first-cycle proration ({prorateDays}/{cycleDays} days) to contract value
+            </span>
+          </label>
+
+          {/* Live Contract & Proration Summary */}
+          <div className="space-y-1 rounded-lg border border-border bg-muted/40 p-3 text-xs">
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">Plan + Addons Subtotal</span>
+              <span className="font-mono tabular-nums">
+                {formatCurrency(enrollmentPreview.gross, currencyCode)}
+              </span>
+            </div>
+            {Number(enrollmentPreview.discount) > 0 && (
+              <div className="flex justify-between text-emerald-700 dark:text-emerald-400">
+                <span>Coupon Discount ({enrollCouponCode})</span>
+                <span className="font-mono tabular-nums">
+                  -{formatCurrency(enrollmentPreview.discount, currencyCode)}
+                </span>
+              </div>
+            )}
+            {Number(enrollmentPreview.prorationReduction) > 0 && (
+              <div className="flex justify-between text-emerald-700 dark:text-emerald-400">
+                <span>
+                  First-Cycle Proration Credit ({prorateDays}/{cycleDays} days)
+                </span>
+                <span className="font-mono tabular-nums">
+                  -{formatCurrency(enrollmentPreview.prorationReduction, currencyCode)}
+                </span>
+              </div>
+            )}
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">Deferred Contract Value (2200)</span>
+              <span className="font-mono font-medium tabular-nums">
+                {formatCurrency(enrollmentPreview.netContract, currencyCode)}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">Upfront Output Tax (210x)</span>
+              <span className="font-mono tabular-nums">
+                {formatCurrency(enrollmentPreview.taxAmt, currencyCode)}
+              </span>
+            </div>
+            <div className="flex justify-between border-t border-border pt-1.5 font-semibold">
+              <span>Total Billed (Dr AR 1100)</span>
+              <span className="font-mono tabular-nums">
+                {formatCurrency(enrollmentPreview.totalBilled, currencyCode)}
+              </span>
+            </div>
+            <div className="flex justify-between text-[11px] text-muted-foreground">
+              <span>
+                Prorated Cycle Estimate ({prorateDays}/{cycleDays} days)
+              </span>
+              <span className="font-mono tabular-nums">
+                {formatCurrency(enrollmentPreview.proratedSlice, currencyCode)}
+              </span>
+            </div>
           </div>
         </form>
       </SlideOver>
@@ -888,7 +1230,21 @@ export default function SubscriptionsPage() {
                   className="font-mono uppercase"
                 />
               </Field>
-              <Field label="Percentage Discount (%)" htmlFor="coupon-pct" required>
+              <Field label="Discount Type" htmlFor="coupon-type">
+                <Select
+                  id="coupon-type"
+                  value={couponType}
+                  onChange={(e) => setCouponType(e.target.value as "PERCENT" | "FIXED")}
+                >
+                  <option value="PERCENT">Percentage (%)</option>
+                  <option value="FIXED">Fixed Amount ({currencyCode})</option>
+                </Select>
+              </Field>
+              <Field
+                label={couponType === "PERCENT" ? "Percentage Discount (%)" : `Fixed Discount (${currencyCode})`}
+                htmlFor="coupon-pct"
+                required
+              >
                 <Input
                   id="coupon-pct"
                   required

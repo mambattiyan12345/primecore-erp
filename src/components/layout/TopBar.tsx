@@ -5,48 +5,67 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
+  Award,
   BadgeIndianRupee,
+  BarChart3,
   BookOpen,
   Boxes,
   Briefcase,
   Building2,
   Calculator,
+  Calendar,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
   ClipboardCheck,
+  ClipboardList,
   Clock,
   Cog,
   Coins,
+  Compass,
   CreditCard,
   DatabaseBackup,
   Factory,
   FileCode2,
   FileSpreadsheet,
   FileText,
+  FlaskConical,
   FolderOpen,
   GitBranch,
+  Globe,
+  GraduationCap,
   Hammer,
   HeartHandshake,
+  Kanban,
   Landmark,
   Layers,
   LayoutDashboard,
+  LayoutGrid,
+  Link2,
   Lock,
   LogOut,
+  Mail,
   MapPin,
+  Megaphone,
   Menu,
+  MessageCircle,
   Moon,
   PackageCheck,
   PanelLeftClose,
   PanelLeftOpen,
+  PenTool,
+  PhoneCall,
   PieChart,
   Plus,
+  QrCode,
   ReceiptText,
   RefreshCw,
   ScanText,
   Scale,
   Search,
+  Server,
+  Share2,
   ShieldAlert,
   ShieldCheck,
   ShoppingBag,
@@ -56,17 +75,35 @@ import {
   Sparkles,
   Store,
   Sun,
+  Target,
+  Ticket,
   Upload,
   UserCheck,
   Users,
+  Video,
   Warehouse,
+  Webhook,
+  Workflow,
   X,
+  Zap,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useErp } from "@/components/layout/ErpContext";
 import { TAX_REGIMES, TAX_REGIME_LIST } from "@/lib/tax/regimes";
 import type { SupportedTaxRegime } from "@/types/tax";
+import type { PermissionAction } from "@/types/auth";
+import { hasPermission } from "@/lib/auth/rbac";
+import {
+  ERP_CORE_SUITE_APPS,
+  SUITE_DIRECTORIES,
+  ZOHO_41_APPS,
+  getAppsForSuite,
+  isSuiteAppEnabled,
+  type SuiteAppEntry,
+  type SuiteLensId,
+} from "@/lib/erp/suite-catalog";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/input";
 import { isNavItemActive } from "@/lib/ui/nav-utils";
 import { useEscapeStack } from "@/lib/ui/escape-stack";
 import { humanizeEnum } from "@/lib/ui/formatters";
@@ -79,79 +116,387 @@ export interface ErpNavItem {
   shortcut?: string;
   icon: React.ComponentType<{ className?: string }>;
   section: string;
+  suiteLenses: SuiteLensId[];
+  suiteFlagKey?: string;
+  featureFlagKey?: string;
+  requiredPermission?: PermissionAction;
 }
+
+const SUITE_ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
+  "book-open": BookOpen,
+  receipt: ReceiptText,
+  wallet: BadgeIndianRupee,
+  boxes: Boxes,
+  "shopping-cart": ShoppingCart,
+  "refresh-cw": RefreshCw,
+  "credit-card": CreditCard,
+  "pie-chart": PieChart,
+  "pen-tool": PenTool,
+  briefcase: Briefcase,
+  link: Link2,
+  landmark: Landmark,
+  sparkles: Sparkles,
+  "shopping-bag": ShoppingBag,
+  target: Target,
+  kanban: Kanban,
+  calendar: Calendar,
+  "map-pin": MapPin,
+  "clipboard-list": ClipboardList,
+  "phone-call": PhoneCall,
+  "message-circle": MessageCircle,
+  award: Award,
+  "graduation-cap": GraduationCap,
+  globe: Globe,
+  compass: Compass,
+  workflow: Workflow,
+  "qr-code": QrCode,
+  store: Store,
+  mail: Mail,
+  "share-2": Share2,
+  ticket: Ticket,
+  video: Video,
+  "bar-chart": BarChart3,
+  zap: Zap,
+  webhook: Webhook,
+  layout: Layers,
+  megaphone: Megaphone,
+  "link-2": Link2,
+  server: Server,
+  flask: FlaskConical,
+  users: Users,
+  "layout-dashboard": LayoutDashboard,
+  factory: Factory,
+  "shield-alert": ShieldAlert,
+  "heart-handshake": HeartHandshake,
+  "file-code": FileCode2,
+  "building-2": Building2,
+  lock: Lock,
+};
 
 export const ERP_NAV_ITEMS: ErpNavItem[] = [
   // Overview
-  { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard, section: "Overview" },
+  {
+    href: "/dashboard",
+    label: "Dashboard",
+    icon: LayoutDashboard,
+    section: "Overview",
+    suiteLenses: ["ALL", "FINANCE", "SALES", "MARKETING", "COMMERCE_POS", "ERP"],
+  },
 
   // Accounting & Finance
-  { href: "/accounting/coa", label: "Chart of Accounts", icon: BookOpen, section: "Accounting & Finance" },
-  { href: "/accounting/vouchers", label: "Day Book & Vouchers", icon: ReceiptText, section: "Accounting & Finance" },
-  { href: "/accounting/vouchers/new", label: "Voucher Entry", shortcut: "F7", icon: Calculator, section: "Accounting & Finance" },
-  { href: "/accounting/cost-centres", label: "Cost Centres", icon: GitBranch, section: "Accounting & Finance" },
-  { href: "/accounting/budgets", label: "Budgets & Variance", icon: PieChart, section: "Accounting & Finance" },
-  { href: "/accounting/fixed-assets", label: "Fixed Assets", icon: Building2, section: "Accounting & Finance" },
-  { href: "/accounting/forex", label: "Multi-Currency & Forex", shortcut: "Alt+Z", icon: Coins, section: "Accounting & Finance" },
-  { href: "/banking/reconciliation", label: "Bank Reconciliation", icon: Scale, section: "Accounting & Finance" },
+  { href: "/accounting/coa", label: "Chart of Accounts", icon: BookOpen, section: "Accounting & Finance", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "accounting:read" },
+  { href: "/accounting/vouchers", label: "Day Book & Vouchers", icon: ReceiptText, section: "Accounting & Finance", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "accounting:read" },
+  { href: "/accounting/vouchers/new", label: "Voucher Entry", shortcut: "F7", icon: Calculator, section: "Accounting & Finance", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "accounting:write" },
+  { href: "/accounting/cost-centres", label: "Cost Centres", icon: GitBranch, section: "Accounting & Finance", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "accounting:read" },
+  { href: "/accounting/budgets", label: "Budgets & Variance", icon: PieChart, section: "Accounting & Finance", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "accounting:read" },
+  { href: "/accounting/fixed-assets", label: "Fixed Assets", icon: Building2, section: "Accounting & Finance", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "accounting:read" },
+  { href: "/accounting/forex", label: "Multi-Currency & Forex", shortcut: "Alt+Z", icon: Coins, section: "Accounting & Finance", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "accounting:read" },
+  { href: "/banking/reconciliation", label: "Bank Reconciliation", icon: Scale, section: "Accounting & Finance", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "accounting:read" },
 
-  // Sales & Revenue
-  { href: "/sales/customers", label: "Customers & Vendors", icon: Users, section: "Sales & Revenue" },
-  { href: "/sales/invoices", label: "Sales & Order-to-Cash", shortcut: "F8", icon: ShoppingBag, section: "Sales & Revenue" },
-  { href: "/sales/subscriptions", label: "Subscriptions & Def. Rev", icon: RefreshCw, section: "Sales & Revenue" },
-  { href: "/pos/register", label: "Retail POS Register", shortcut: "F10", icon: Store, section: "Sales & Revenue" },
-  { href: "/sales/routes", label: "Field Sales Routes", icon: MapPin, section: "Sales & Revenue" },
-  { href: "/store", label: "Storefront Catalog", icon: ShoppingBag, section: "Sales & Revenue" },
-  { href: "/contributions", label: "Contributions & Funds", icon: HeartHandshake, section: "Sales & Revenue" },
+  // Finance Apps (Zoho Finance Suite Extensions)
+  { href: "/finance/spend", label: "Spend Control", icon: PieChart, section: "Finance Apps", suiteLenses: ["ALL", "FINANCE"], requiredPermission: "accounting:read" },
+  { href: "/finance/sign", label: "Sign (E-Signatures)", icon: PenTool, section: "Finance Apps", suiteLenses: ["ALL", "FINANCE", "SALES", "MARKETING"], featureFlagKey: "appSign", requiredPermission: "sign:operate" },
+  { href: "/finance/practice", label: "Practice (CA Firm Hub)", icon: Briefcase, section: "Finance Apps", suiteLenses: ["ALL", "FINANCE"], suiteFlagKey: "suitePractice", requiredPermission: "practice:manage" },
+  { href: "/finance/checkout", label: "Checkout (Pay Pages)", icon: Link2, section: "Finance Apps", suiteLenses: ["ALL", "FINANCE"], featureFlagKey: "appCheckoutPayments", requiredPermission: "sales:read" },
+  { href: "/finance/payments", label: "Payments & Clearing", icon: Landmark, section: "Finance Apps", suiteLenses: ["ALL", "FINANCE"], featureFlagKey: "appCheckoutPayments", requiredPermission: "accounting:read" },
+  { href: "/finance/solo", label: "Solo (Solopreneur)", icon: Sparkles, section: "Finance Apps", suiteLenses: ["ALL", "FINANCE"], suiteFlagKey: "suiteSolo", requiredPermission: "accounting:read" },
+
+  // Sales & Revenue (Core O2C & Billing)
+  { href: "/sales/customers", label: "Customers & Vendors", icon: Users, section: "Sales & Revenue", suiteLenses: ["ALL", "FINANCE", "SALES", "ERP"], requiredPermission: "sales:read" },
+  { href: "/sales/invoices", label: "Sales & Order-to-Cash", shortcut: "F8", icon: ShoppingBag, section: "Sales & Revenue", suiteLenses: ["ALL", "FINANCE", "SALES", "ERP"], requiredPermission: "sales:read" },
+  { href: "/sales/subscriptions", label: "Billing & Subscriptions", icon: RefreshCw, section: "Sales & Revenue", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "sales:read" },
+  { href: "/contributions", label: "Contributions & Funds", icon: HeartHandshake, section: "Sales & Revenue", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "sales:read" },
+
+  // Commerce & POS
+  { href: "/pos/register", label: "Retail POS Register", shortcut: "F10", icon: Store, section: "Commerce & POS", suiteLenses: ["ALL", "SALES", "COMMERCE_POS", "ERP"], featureFlagKey: "enablePosRegister", requiredPermission: "pos:operate" },
+  { href: "/store", label: "Commerce Storefront", icon: ShoppingBag, section: "Commerce & POS", suiteLenses: ["ALL", "FINANCE", "COMMERCE_POS", "ERP"], suiteFlagKey: "suiteCommerce", requiredPermission: "sales:read" },
+
+  // Sales & CRM Suite
+  { href: "/sales/crm", label: "CRM (Leads & Deals)", icon: Target, section: "Sales & CRM", suiteLenses: ["ALL", "SALES"], suiteFlagKey: "suiteSalesCrm", requiredPermission: "crm:read" },
+  { href: "/sales/bigin", label: "Bigin (Team Pipelines)", icon: Kanban, section: "Sales & CRM", suiteLenses: ["ALL", "SALES"], suiteFlagKey: "suiteSalesCrm", requiredPermission: "crm:read" },
+  { href: "/sales/bookings", label: "Bookings (Appointments)", icon: Calendar, section: "Sales & CRM", suiteLenses: ["ALL", "SALES"], suiteFlagKey: "suiteSalesCrm", featureFlagKey: "appBookings", requiredPermission: "crm:read" },
+  { href: "/sales/routes", label: "RouteIQ (Field Sales)", icon: MapPin, section: "Sales & CRM", suiteLenses: ["ALL", "SALES", "ERP"], suiteFlagKey: "suiteSalesCrm", requiredPermission: "sales:read" },
+  { href: "/sales/forms", label: "Forms (Lead Intake)", icon: ClipboardList, section: "Sales & CRM", suiteLenses: ["ALL", "SALES", "MARKETING"], featureFlagKey: "appFormsSurveys", requiredPermission: "crm:read" },
+  { href: "/sales/voice", label: "Voice (Cloud PBX)", icon: PhoneCall, section: "Sales & CRM", suiteLenses: ["ALL", "SALES", "MARKETING"], featureFlagKey: "appVoiceSalesIq", requiredPermission: "crm:read" },
+  { href: "/sales/salesiq", label: "SalesIQ (Live Chat)", icon: MessageCircle, section: "Sales & CRM", suiteLenses: ["ALL", "SALES", "MARKETING"], featureFlagKey: "appVoiceSalesIq", requiredPermission: "crm:read" },
+  { href: "/sales/thrive", label: "Thrive (Loyalty)", icon: Award, section: "Sales & CRM", suiteLenses: ["ALL", "SALES", "MARKETING", "COMMERCE_POS"], featureFlagKey: "appThriveLoyalty", requiredPermission: "crm:read" },
+  { href: "/sales/academy", label: "TrainerCentral Academy", icon: GraduationCap, section: "Sales & CRM", suiteLenses: ["ALL", "SALES", "MARKETING"], featureFlagKey: "appAcademy", requiredPermission: "crm:read" },
+  { href: "/sales/publish", label: "Publish (Local Listings)", icon: Globe, section: "Sales & CRM", suiteLenses: ["ALL", "SALES", "MARKETING"], featureFlagKey: "appTouchPointPublish", requiredPermission: "marketing:read" },
+  { href: "/sales/dap", label: "DAP (Product Tours)", icon: Compass, section: "Sales & CRM", suiteLenses: ["ALL", "SALES"], suiteFlagKey: "suiteSalesCrm", featureFlagKey: "appDapCommandCenter", requiredPermission: "crm:read" },
+  { href: "/sales/command-center", label: "CommandCenter (CX)", icon: Workflow, section: "Sales & CRM", suiteLenses: ["ALL", "SALES", "MARKETING"], featureFlagKey: "appDapCommandCenter", requiredPermission: "crm:read" },
+  { href: "/sales/touchpoint", label: "TouchPoint (Cards & QR)", icon: QrCode, section: "Sales & CRM", suiteLenses: ["ALL", "SALES", "MARKETING"], featureFlagKey: "appTouchPointPublish", requiredPermission: "crm:read" },
+
+  // Marketing Suite
+  { href: "/marketing/campaigns", label: "Campaigns (Email/SMS)", icon: Mail, section: "Marketing Suite", suiteLenses: ["ALL", "MARKETING"], suiteFlagKey: "suiteMarketing", featureFlagKey: "appSocialCampaigns", requiredPermission: "marketing:read" },
+  { href: "/marketing/social", label: "Social (Calendar)", icon: Share2, section: "Marketing Suite", suiteLenses: ["ALL", "MARKETING"], suiteFlagKey: "suiteMarketing", featureFlagKey: "appSocialCampaigns", requiredPermission: "marketing:read" },
+  { href: "/marketing/events", label: "Backstage (Events)", icon: Ticket, section: "Marketing Suite", suiteLenses: ["ALL", "MARKETING"], suiteFlagKey: "suiteMarketing", featureFlagKey: "appEventsWebinars", requiredPermission: "marketing:read" },
+  { href: "/marketing/webinars", label: "Webinar (Live Sessions)", icon: Video, section: "Marketing Suite", suiteLenses: ["ALL", "MARKETING"], suiteFlagKey: "suiteMarketing", featureFlagKey: "appEventsWebinars", requiredPermission: "marketing:read" },
+  { href: "/marketing/surveys", label: "Survey (NPS & CSAT)", icon: BarChart3, section: "Marketing Suite", suiteLenses: ["ALL", "MARKETING"], suiteFlagKey: "suiteMarketing", featureFlagKey: "appFormsSurveys", requiredPermission: "marketing:read" },
+  { href: "/marketing/automation", label: "Marketing Automation", icon: Zap, section: "Marketing Suite", suiteLenses: ["ALL", "MARKETING"], suiteFlagKey: "suiteMarketing", requiredPermission: "marketing:read" },
+  { href: "/marketing/leadchain", label: "LeadChain (Ad Sync)", icon: Webhook, section: "Marketing Suite", suiteLenses: ["ALL", "MARKETING"], suiteFlagKey: "suiteMarketing", requiredPermission: "marketing:read" },
+  { href: "/marketing/sites", label: "Sites (Web Builder)", icon: Layers, section: "Marketing Suite", suiteLenses: ["ALL", "MARKETING"], suiteFlagKey: "suiteMarketing", featureFlagKey: "appSitesLanding", requiredPermission: "marketing:read" },
+  { href: "/marketing/landing-pages", label: "LandingPage (Funnels)", icon: Megaphone, section: "Marketing Suite", suiteLenses: ["ALL", "MARKETING"], suiteFlagKey: "suiteMarketing", featureFlagKey: "appSitesLanding", requiredPermission: "marketing:read" },
+  { href: "/marketing/linkthread", label: "Linkthread (Bio Links)", icon: Link2, section: "Marketing Suite", suiteLenses: ["ALL", "MARKETING"], suiteFlagKey: "suiteMarketing", featureFlagKey: "appSitesLanding", requiredPermission: "marketing:read" },
+  { href: "/marketing/domains", label: "Domains (DNS & SSL)", icon: Server, section: "Marketing Suite", suiteLenses: ["ALL", "MARKETING"], suiteFlagKey: "suiteMarketing", requiredPermission: "marketing:read" },
+  { href: "/marketing/pagesense", label: "PageSense (A/B Tests)", icon: FlaskConical, section: "Marketing Suite", suiteLenses: ["ALL", "MARKETING"], suiteFlagKey: "suiteMarketing", requiredPermission: "marketing:read" },
+  { href: "/marketing/community", label: "CommunitySpaces", icon: Users, section: "Marketing Suite", suiteLenses: ["ALL", "MARKETING"], suiteFlagKey: "suiteMarketing", featureFlagKey: "appCommunitySpaces", requiredPermission: "marketing:read" },
 
   // Purchasing & Spend
-  { href: "/purchases/bills", label: "Purchases & 3-Way Match", shortcut: "F9", icon: ShoppingCart, section: "Purchasing & Spend" },
-  { href: "/spend/expenses", label: "Spend & Expenses", icon: CreditCard, section: "Purchasing & Spend" },
+  { href: "/purchases/bills", label: "Purchases & 3-Way Match", shortcut: "F9", icon: ShoppingCart, section: "Purchasing & Spend", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "purchases:read" },
+  { href: "/spend/expenses", label: "Spend & Expenses", icon: CreditCard, section: "Purchasing & Spend", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "accounting:read" },
 
   // Inventory & Warehouse
-  { href: "/wms/items", label: "Items & Stock Valuation", icon: Boxes, section: "Inventory & Warehouse" },
-  { href: "/wms/godowns", label: "Godowns & Bins", icon: Warehouse, section: "Inventory & Warehouse" },
-  { href: "/wms/putaways", label: "Putaways, Pick & Ship", icon: PackageCheck, section: "Inventory & Warehouse" },
-  { href: "/wms/stock-counts", label: "Stock Counts & Transfers", icon: ClipboardCheck, section: "Inventory & Warehouse" },
-  { href: "/wms/quality", label: "Quality Inspections", icon: ShieldAlert, section: "Inventory & Warehouse" },
+  { href: "/wms/items", label: "Items & Stock Valuation", icon: Boxes, section: "Inventory & Warehouse", suiteLenses: ["ALL", "FINANCE", "COMMERCE_POS", "ERP"], requiredPermission: "wms:operate" },
+  { href: "/wms/godowns", label: "Godowns & Bins", icon: Warehouse, section: "Inventory & Warehouse", suiteLenses: ["ALL", "ERP"], requiredPermission: "wms:operate" },
+  { href: "/wms/putaways", label: "Putaways, Pick & Ship", icon: PackageCheck, section: "Inventory & Warehouse", suiteLenses: ["ALL", "COMMERCE_POS", "ERP"], requiredPermission: "wms:operate" },
+  { href: "/wms/stock-counts", label: "Stock Counts & Transfers", icon: ClipboardCheck, section: "Inventory & Warehouse", suiteLenses: ["ALL", "ERP"], requiredPermission: "wms:operate" },
+  { href: "/wms/quality", label: "Quality Inspections", icon: ShieldAlert, section: "Inventory & Warehouse", suiteLenses: ["ALL", "ERP"], requiredPermission: "wms:operate" },
 
   // Manufacturing & Projects
-  { href: "/manufacturing/boms", label: "BOMs & Work Centers", icon: Layers, section: "Manufacturing & Projects" },
-  { href: "/manufacturing/mrp", label: "MRP Planner", icon: Cog, section: "Manufacturing & Projects" },
-  { href: "/manufacturing/production-orders", label: "Production & Job Cards", shortcut: "Alt+F7", icon: Factory, section: "Manufacturing & Projects" },
-  { href: "/manufacturing/job-work", label: "Job Work (Subcontract)", icon: Hammer, section: "Manufacturing & Projects" },
-  { href: "/projects", label: "Projects & Timesheets", icon: Briefcase, section: "Manufacturing & Projects" },
+  { href: "/manufacturing/boms", label: "BOMs & Work Centers", icon: Layers, section: "Manufacturing & Projects", suiteLenses: ["ALL", "ERP"], requiredPermission: "manufacturing:operate" },
+  { href: "/manufacturing/mrp", label: "MRP Planner", icon: Cog, section: "Manufacturing & Projects", suiteLenses: ["ALL", "ERP"], requiredPermission: "manufacturing:operate" },
+  { href: "/manufacturing/production-orders", label: "Production & Job Cards", shortcut: "Alt+F7", icon: Factory, section: "Manufacturing & Projects", suiteLenses: ["ALL", "ERP"], requiredPermission: "manufacturing:operate" },
+  { href: "/manufacturing/job-work", label: "Job Work (Subcontract)", icon: Hammer, section: "Manufacturing & Projects", suiteLenses: ["ALL", "ERP"], requiredPermission: "manufacturing:operate" },
+  { href: "/projects", label: "Projects & Timesheets", icon: Briefcase, section: "Manufacturing & Projects", suiteLenses: ["ALL", "ERP"], requiredPermission: "sales:read" },
 
   // People & Payroll
-  { href: "/payroll/people", label: "Employees & Revisions", icon: UserCheck, section: "People & Payroll" },
-  { href: "/payroll/attendance", label: "Leave & Attendance", icon: Clock, section: "People & Payroll" },
-  { href: "/payroll/poi", label: "Loans & Tax Declarations", icon: FileText, section: "People & Payroll" },
-  { href: "/payroll/runs", label: "Payroll Runs", shortcut: "Ctrl+F4", icon: BadgeIndianRupee, section: "People & Payroll" },
-  { href: "/payroll/ess", label: "Employee Self-Service", icon: Users, section: "People & Payroll" },
+  { href: "/payroll/people", label: "Employees & Revisions", icon: UserCheck, section: "People & Payroll", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "payroll:operate" },
+  { href: "/payroll/attendance", label: "Leave & Attendance", icon: Clock, section: "People & Payroll", suiteLenses: ["ALL", "ERP"], requiredPermission: "payroll:operate" },
+  { href: "/payroll/poi", label: "Loans & Tax Declarations", icon: FileText, section: "People & Payroll", suiteLenses: ["ALL", "ERP"], requiredPermission: "payroll:operate" },
+  { href: "/payroll/runs", label: "Payroll Runs", shortcut: "Ctrl+F4", icon: BadgeIndianRupee, section: "People & Payroll", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "payroll:operate" },
+  { href: "/payroll/ess", label: "Employee Self-Service", icon: Users, section: "People & Payroll", suiteLenses: ["ALL", "ERP"] },
 
   // Reports & Intelligence
-  { href: "/intelligence/assistant", label: "PrimeBot AI Copilot", shortcut: "Alt+A", icon: Sparkles, section: "Reports & Intelligence" },
-  { href: "/reports/financials", label: "Financial Statements", icon: FileSpreadsheet, section: "Reports & Intelligence" },
-  { href: "/reports/ledger-book", label: "Drill-Down Ledger Book", icon: FileText, section: "Reports & Intelligence" },
-  { href: "/reports/suite?report=statistics", label: "Report Suite", shortcut: "Alt+E", icon: FileSpreadsheet, section: "Reports & Intelligence" },
-  { href: "/reports/compliance", label: "Compliance & E-Invoice", icon: FileCode2, section: "Reports & Intelligence" },
-  { href: "/intelligence/anomalies", label: "Anomaly & Cash Forecast", icon: Activity, section: "Reports & Intelligence" },
-  { href: "/intelligence/doc-parser", label: "Document Parser", icon: ScanText, section: "Reports & Intelligence" },
-  { href: "/documents", label: "Document Vault", icon: FolderOpen, section: "Reports & Intelligence" },
+  { href: "/intelligence/assistant", label: "PrimeBot AI Copilot", shortcut: "Alt+A", icon: Sparkles, section: "Reports & Intelligence", suiteLenses: ["ALL", "FINANCE", "SALES", "MARKETING", "COMMERCE_POS", "ERP"], requiredPermission: "reports:read" },
+  { href: "/reports/financials", label: "Financial Statements", icon: FileSpreadsheet, section: "Reports & Intelligence", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "reports:read" },
+  { href: "/reports/ledger-book", label: "Drill-Down Ledger Book", icon: FileText, section: "Reports & Intelligence", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "reports:read" },
+  { href: "/reports/suite?report=statistics", label: "Report Suite", shortcut: "Alt+E", icon: FileSpreadsheet, section: "Reports & Intelligence", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "reports:read" },
+  { href: "/reports/compliance", label: "Compliance & E-Invoice", icon: FileCode2, section: "Reports & Intelligence", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "reports:read" },
+  { href: "/intelligence/anomalies", label: "Anomaly & Cash Forecast", icon: Activity, section: "Reports & Intelligence", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "reports:read" },
+  { href: "/intelligence/doc-parser", label: "Document Parser", icon: ScanText, section: "Reports & Intelligence", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "accounting:read" },
+  { href: "/documents", label: "Document Vault", icon: FolderOpen, section: "Reports & Intelligence", suiteLenses: ["ALL", "FINANCE", "ERP"], requiredPermission: "accounting:read" },
 
   // Settings & Governance
-  { href: "/settings/companies", label: "Companies & Groups", shortcut: "Alt+K", icon: Building2, section: "Settings & Governance" },
-  { href: "/settings/approvals", label: "Approval Workflows", icon: ShieldCheck, section: "Settings & Governance" },
-  { href: "/settings/locking-audit", label: "Locks & Audit Log", icon: Lock, section: "Settings & Governance" },
-  { href: "/settings/users", label: "Users & RBAC Roles", icon: Users, section: "Settings & Governance" },
-  { href: "/settings/numbering", label: "Numbering Series", icon: FileText, section: "Settings & Governance" },
-  { href: "/settings/importers", label: "Tally & Zoho Importer", shortcut: "Alt+O", icon: Upload, section: "Settings & Governance" },
-  { href: "/settings/customization", label: "Customization", icon: Sliders, section: "Settings & Governance" },
-  { href: "/settings/backup", label: "Backup & Restore", shortcut: "Alt+Y", icon: DatabaseBackup, section: "Settings & Governance" },
+  { href: "/settings/companies", label: "Companies & Groups", shortcut: "Alt+K", icon: Building2, section: "Settings & Governance", suiteLenses: ["ALL", "ERP"] },
+  { href: "/settings/approvals", label: "Approval Workflows", icon: ShieldCheck, section: "Settings & Governance", suiteLenses: ["ALL", "ERP"], requiredPermission: "approvals:act" },
+  { href: "/settings/locking-audit", label: "Locks & Audit Log", icon: Lock, section: "Settings & Governance", suiteLenses: ["ALL", "ERP"], requiredPermission: "audit:read" },
+  { href: "/settings/users", label: "Users & RBAC Roles", icon: Users, section: "Settings & Governance", suiteLenses: ["ALL", "ERP"], requiredPermission: "users:manage" },
+  { href: "/settings/numbering", label: "Numbering Series", icon: FileText, section: "Settings & Governance", suiteLenses: ["ALL", "ERP"], requiredPermission: "org:manage" },
+  { href: "/settings/importers", label: "Tally & Zoho Importer", shortcut: "Alt+O", icon: Upload, section: "Settings & Governance", suiteLenses: ["ALL", "ERP"], requiredPermission: "accounting:write" },
+  { href: "/settings/customization", label: "Customization", icon: Sliders, section: "Settings & Governance", suiteLenses: ["ALL", "ERP"], requiredPermission: "org:manage" },
+  { href: "/settings/backup", label: "Backup & Restore", shortcut: "Alt+Y", icon: DatabaseBackup, section: "Settings & Governance", suiteLenses: ["ALL", "ERP"], requiredPermission: "org:manage" },
 ];
 
 // Backwards-compatible alias for any callers referencing the previous export name
 export const PHASE1_NAV_ITEMS = ERP_NAV_ITEMS;
+
+function AppSuiteLauncherModal() {
+  const {
+    user,
+    featureFlags,
+    suiteLauncherOpen,
+    setSuiteLauncherOpen,
+    setFeaturesTab,
+    setFeaturesDrawerOpen,
+  } = useErp();
+  const [suiteTab, setSuiteTab] = useState<
+    "ALL" | "FINANCE" | "SALES" | "MARKETING" | "COMMERCE_POS" | "OPERATIONS"
+  >("ALL");
+  const [search, setSearch] = useState("");
+  const router = useRouter();
+
+  const visibleApps = useMemo<SuiteAppEntry[]>(() => {
+    const base =
+      suiteTab === "ALL"
+        ? ZOHO_41_APPS
+        : suiteTab === "OPERATIONS"
+        ? ERP_CORE_SUITE_APPS
+        : getAppsForSuite(suiteTab);
+    const q = search.trim().toLowerCase();
+    return base.filter((app) => {
+      if (app.requiredPermission && !hasPermission(user.role, app.requiredPermission)) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        app.name.toLowerCase().includes(q) ||
+        app.zohoEquivalent.toLowerCase().includes(q) ||
+        app.description.toLowerCase().includes(q) ||
+        (app.badge ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [suiteTab, search, user.role]);
+
+  if (!suiteLauncherOpen) return null;
+
+  return (
+    <div
+      className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+      onClick={() => setSuiteLauncherOpen(false)}
+      role="dialog"
+      aria-modal="true"
+      aria-label="App Suite Launcher"
+    >
+      <div
+        className="flex max-h-[85vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Modal Header */}
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+          <div className="flex items-center gap-2.5">
+            <span className="flex h-7 w-7 items-center justify-center rounded-md bg-primary/10 text-primary dark:bg-primary/20 dark:text-indigo-300">
+              <LayoutGrid className="h-4 w-4" />
+            </span>
+            <div>
+              <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                <span>PrimeCore Business Suite Launcher</span>
+                <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
+                  Alt+S
+                </kbd>
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                41 unified Finance, Sales, Marketing &amp; Commerce apps connected to one double-entry GL.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={() => {
+                setSuiteLauncherOpen(false);
+                setFeaturesTab("F11");
+                setFeaturesDrawerOpen(true);
+              }}
+            >
+              <SlidersHorizontal className="mr-1 h-3 w-3" />
+              F11 Suite Toggles
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7"
+              onClick={() => setSuiteLauncherOpen(false)}
+              aria-label="Close App Suite Launcher"
+            >
+              <X className="h-4 w-4" />
+            </Button>
+          </div>
+        </div>
+
+        {/* Search & Suite Category Tabs */}
+        <div className="shrink-0 space-y-2.5 border-b border-border bg-muted/25 px-5 py-3">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+            <input
+              autoFocus
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search all 41 apps (e.g. CRM, Sign, Checkout, Thrive, Backstage, Campaigns, POS)..."
+              aria-label="Search business suite applications"
+              className="h-9 w-full rounded-lg border border-input bg-background pl-9 pr-8 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none focus:ring-2 focus:ring-ring/25"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                aria-label="Clear app search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Business Suites">
+            {SUITE_DIRECTORIES.map((dir) => {
+              const selected = suiteTab === dir.id;
+              return (
+                <button
+                  key={dir.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => setSuiteTab(dir.id)}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors",
+                    selected
+                      ? "border-primary bg-primary text-primary-foreground shadow-sm"
+                      : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+                  )}
+                >
+                  <span>{dir.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Scrollable App Grid */}
+        <div className="erp-scroll min-h-0 flex-1 overflow-y-auto p-5">
+          {visibleApps.length === 0 ? (
+            <div className="py-12 text-center text-xs text-muted-foreground">
+              No matching apps found for &ldquo;{search}&rdquo;.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              {visibleApps.map((app) => {
+                const Icon = SUITE_ICON_MAP[app.iconKey] ?? LayoutGrid;
+                const enabled = isSuiteAppEnabled(featureFlags, app);
+                return (
+                  <button
+                    key={app.id}
+                    type="button"
+                    onClick={() => {
+                      setSuiteLauncherOpen(false);
+                      setSearch("");
+                      router.push(app.href);
+                    }}
+                    className={cn(
+                      "group flex items-start gap-3 rounded-lg border p-3 text-left transition-colors",
+                      enabled
+                        ? "border-border bg-card hover:border-primary/50 hover:bg-accent/60"
+                        : "border-dashed border-border/70 bg-muted/40 opacity-75 hover:opacity-100"
+                    )}
+                  >
+                    <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary transition-colors group-hover:bg-primary group-hover:text-primary-foreground dark:bg-primary/20 dark:text-indigo-300">
+                      <Icon className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="truncate text-xs font-semibold text-foreground">
+                          {app.name}
+                        </span>
+                        <Badge variant={enabled ? "secondary" : "outline"} className="shrink-0 text-[10px]">
+                          {enabled ? app.badge ?? "Active" : "Paused"}
+                        </Badge>
+                      </div>
+                      <p className="line-clamp-2 text-[11px] leading-4 text-muted-foreground">
+                        {app.description}
+                      </p>
+                      <div className="flex items-center justify-between pt-0.5 text-[10px] text-muted-foreground">
+                        <span className="truncate font-mono">{app.href}</span>
+                        {app.shortcut && (
+                          <kbd className="rounded border border-border bg-muted px-1 font-mono text-[9px] text-muted-foreground">
+                            {app.shortcut}
+                          </kbd>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export function TopBar() {
   const {
@@ -164,6 +509,8 @@ export function TopBar() {
     setUxMode,
     activeTaxRegime,
     setActiveTaxRegime,
+    suiteLauncherOpen,
+    setSuiteLauncherOpen,
     setGoToOpen,
     setFindOpen,
     setAltCOpen,
@@ -217,8 +564,9 @@ export function TopBar() {
       .toUpperCase() || "U";
 
   return (
+    <>
     <header className="no-print z-30 flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-3 sm:px-4">
-      {/* Left: Brand, Company & Fiscal Year */}
+      {/* Left: Brand, 9-Dot App Suite Launcher, Company & Fiscal Year */}
       <div className="flex min-w-0 shrink items-center gap-1.5 xl:gap-2">
         <Button
           type="button"
@@ -246,6 +594,19 @@ export function TopBar() {
           ) : (
             <PanelLeftOpen className="h-4 w-4" />
           )}
+        </Button>
+
+        <Button
+          type="button"
+          variant={suiteLauncherOpen ? "default" : "ghost"}
+          size="icon"
+          className="h-7 w-7 shrink-0"
+          onClick={() => setSuiteLauncherOpen((prev) => !prev)}
+          title="App Suite Launcher — Finance, Sales, Marketing & Commerce (Alt+S)"
+          aria-label="Open App Suite Launcher (Alt+S)"
+          aria-pressed={suiteLauncherOpen}
+        >
+          <LayoutGrid className="h-4 w-4" />
         </Button>
 
         <Link
@@ -353,13 +714,13 @@ export function TopBar() {
               <div
                 role="menu"
                 aria-label="Quick Create Menu"
-                className="absolute left-0 top-9 z-50 w-72 rounded-xl border border-border bg-popover p-2.5 text-xs text-popover-foreground shadow-xl"
+                className="fixed left-1/2 top-14 z-50 w-[min(92vw,460px)] -translate-x-1/2 rounded-xl border border-border bg-popover p-2.5 text-xs text-popover-foreground shadow-xl xl:absolute xl:left-0 xl:top-9 xl:w-[460px] xl:translate-x-0"
               >
-                <div className="mb-2 flex items-center justify-between border-b border-border pb-1.5 px-1">
+                <div className="mb-2 flex items-center justify-between border-b border-border px-1 pb-1.5">
                   <span className="font-semibold text-foreground">Quick Create</span>
-                  <span className="text-[10px] text-muted-foreground">Zoho + / Tally Shortcuts</span>
+                  <span className="text-[10px] text-muted-foreground">Suites + / Tally Shortcuts</span>
                 </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                   <div className="space-y-0.5">
                     <div className="px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                       Sales &amp; AR
@@ -380,7 +741,7 @@ export function TopBar() {
                         }}
                         className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
                       >
-                        <span>{it.label}</span>
+                        <span className="truncate">{it.label}</span>
                         {it.kbd && (
                           <kbd className="rounded border border-border bg-muted px-1 font-mono text-[9px] text-muted-foreground">
                             {it.kbd}
@@ -409,12 +770,37 @@ export function TopBar() {
                         }}
                         className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
                       >
-                        <span>{it.label}</span>
+                        <span className="truncate">{it.label}</span>
                         {it.kbd && (
                           <kbd className="rounded border border-border bg-muted px-1 font-mono text-[9px] text-muted-foreground">
                             {it.kbd}
                           </kbd>
                         )}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="space-y-0.5">
+                    <div className="px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      Suites &amp; Growth
+                    </div>
+                    {[
+                      { label: "CRM Lead / Deal", href: "/sales/crm" },
+                      { label: "Checkout Link", href: "/finance/checkout" },
+                      { label: "Sign Envelope", href: "/finance/sign" },
+                      { label: "Campaign", href: "/marketing/campaigns" },
+                      { label: "Event / Webinar", href: "/marketing/events" },
+                    ].map((it) => (
+                      <button
+                        key={it.label}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setQuickCreateOpen(false);
+                          router.push(it.href);
+                        }}
+                        className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+                      >
+                        <span className="truncate">{it.label}</span>
                       </button>
                     ))}
                   </div>
@@ -611,8 +997,19 @@ export function TopBar() {
         </Button>
       </div>
     </header>
+    <AppSuiteLauncherModal />
+    </>
   );
 }
+
+const SIDEBAR_SUITE_LENSES: Array<{ id: SuiteLensId; label: string }> = [
+  { id: "ALL", label: "All" },
+  { id: "FINANCE", label: "Finance" },
+  { id: "SALES", label: "Sales" },
+  { id: "MARKETING", label: "Marketing" },
+  { id: "COMMERCE_POS", label: "Commerce" },
+  { id: "ERP", label: "ERP" },
+];
 
 function SidebarNavContent({
   onNavigate,
@@ -631,9 +1028,32 @@ function SidebarNavContent({
     activeTaxRegime,
     setActiveTaxRegime,
     setCompanyModalOpen,
+    isSuiteFeatureEnabled,
   } = useErp();
   const [filter, setFilter] = useState("");
+  const [activeSuite, setActiveSuite] = useState<SuiteLensId>("ALL");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("primecore_active_suite") as SuiteLensId | null;
+      if (saved && SIDEBAR_SUITE_LENSES.some((l) => l.id === saved)) {
+        setActiveSuite(saved);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  function handleSelectSuite(next: SuiteLensId) {
+    setActiveSuite(next);
+    try {
+      window.localStorage.setItem("primecore_active_suite", next);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   const initials =
     user.fullName
       .trim()
@@ -648,6 +1068,15 @@ function SidebarNavContent({
     const q = filter.trim().toLowerCase();
     const map = new Map<string, ErpNavItem[]>();
     for (const item of ERP_NAV_ITEMS) {
+      if (item.requiredPermission && !hasPermission(user.role, item.requiredPermission)) {
+        continue;
+      }
+      if (!isSuiteFeatureEnabled(item.suiteFlagKey) || !isSuiteFeatureEnabled(item.featureFlagKey)) {
+        continue;
+      }
+      if (!q && activeSuite !== "ALL" && !item.suiteLenses.includes(activeSuite)) {
+        continue;
+      }
       if (
         q &&
         !item.label.toLowerCase().includes(q) &&
@@ -660,7 +1089,7 @@ function SidebarNavContent({
       map.set(item.section, list);
     }
     return Array.from(map.entries());
-  }, [filter]);
+  }, [filter, activeSuite, user.role, isSuiteFeatureEnabled]);
 
   const allCollapsed = useMemo(
     () => sections.length > 0 && sections.every(([section]) => Boolean(collapsed[section])),
@@ -703,6 +1132,32 @@ function SidebarNavContent({
               <X className="h-3 w-3" />
             </button>
           )}
+        </div>
+        {/* Suite Lens Pill Bar */}
+        <div
+          className="flex flex-wrap items-center gap-1"
+          role="group"
+          aria-label="Filter Sidebar by Business Suite"
+        >
+          {SIDEBAR_SUITE_LENSES.map((lens) => {
+            const active = activeSuite === lens.id;
+            return (
+              <button
+                key={lens.id}
+                type="button"
+                onClick={() => handleSelectSuite(lens.id)}
+                aria-pressed={active}
+                className={cn(
+                  "rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors",
+                  active
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground"
+                )}
+              >
+                {lens.label}
+              </button>
+            );
+          })}
         </div>
         {!filter && sections.length > 0 && (
           <div className="flex items-center justify-between px-0.5">

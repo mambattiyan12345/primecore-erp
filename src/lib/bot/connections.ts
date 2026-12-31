@@ -1139,6 +1139,21 @@ export class DeterministicToolConnection implements ConnectionStrategy {
     if (/\b(custom\s*field|workflow|webhook|reporting\s*tag|customization)\b/i.test(lower)) {
       return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_customization_config", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
     }
+    if (/\b(crm|pipeline|deals?|leads?)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_crm_pipeline", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(commerce|storefront|online\s*order)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_commerce_orders", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(payment\s*link|checkout\s*page|gateway\s*clearing|payment\s*transaction)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_payments_and_checkout", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(sign\s*envelope|e-?sign|signature\s*envelope)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_sign_envelopes", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
+    if (/\b(marketing|campaign|webinar|backstage|event|survey|nps)\b/i.test(lower)) {
+      return { mode: "DETERMINISTIC", toolCalls: [{ toolName: "list_marketing_and_events", args: {} }], estimatedInputTokens: inputTokens, estimatedOutputTokens: 60 };
+    }
     if (/\b(search|find|lookup)\b/i.test(lower)) {
       const term = q.replace(/^(search|find|lookup)\s*(for)?\s*/i, "").trim();
       if (term) {

@@ -42,16 +42,17 @@ const DOMAIN_RULES = [
   },
   {
     id: "accounting_tax_erp",
-    label: "Accounting, Tax & ERP Domain Engines",
-    match: (p) => /(?:^|\/)src\/lib\/(?:accounting|tax|erp)\//i.test(p),
+    label: "Accounting, Tax, ERP & Business Suite Engines",
+    match: (p) => /(?:^|\/)src\/lib\/(?:accounting|tax|erp|suites)\//i.test(p),
     agents: [
       "primecore-ca-chief-accountant",
       "primecore-peer-parity-architect",
+      "primecore-legal-compliance-counsel",
     ],
     doItems: [
-      "Use decimal.js helpers from `src/lib/decimal.ts` for all money, tax, FX, depreciation, and consolidation math.",
-      "Enforce SUM(baseDebit) === SUM(baseCredit), `assertNotLocked(...)`, and `recordEditLog(..., tx)` inside a single `$transaction`.",
-      "Route GST/TDS/RCM/Sec 17(5)/Payroll liabilities to dedicated split GL codes (e.g., 2105 RCM, 2150/2157 Statutory/TDS, 2220 Retainers, 2300 Net Salaries, 6400 Sec 17(5)).",
+      "Use decimal.js helpers from `src/lib/decimal.ts` for all money, tax, FX, depreciation, ROI, NPS/CSAT, A/B lift, and consolidation math.",
+      "Enforce SUM(baseDebit) === SUM(baseCredit), `assertNotLocked(...)`, `assertActiveOrganizationForMutation(...)` (423 Locked), atomic CAS `updateMany`, and `recordEditLog(..., tx)` inside a single `$transaction`.",
+      "Route GST/TDS/RCM/Sec 17(5)/Payroll/Suite liabilities to dedicated split GL codes (1030 Clearing, 2105 RCM, 2150/2157 Statutory/TDS, 2220 Retainers, 2230 Loyalty, 2300 Net Salaries, 4210 Breakage, 6400 Sec 17(5), 6510 Gateway Fees).",
     ],
     dontItems: [
       "Do NOT use raw JS Number()/parseFloat() arithmetic on financial amounts or hard-delete posted vouchers/EditLogs.",
@@ -78,17 +79,23 @@ const DOMAIN_RULES = [
   },
   {
     id: "ui_print",
-    label: "UI/UX, Power Mode & Statutory Print Templates",
+    label: "UI/UX, Public Portals, Power Mode & Statutory Print Templates",
     match: (p) =>
-      /(?:^|\/)src\/(?:app\/\(erp\)|app\/print|components)\//i.test(p),
-    agents: ["primecore-ui-ux-advisor", "primecore-peer-parity-architect"],
+      /(?:^|\/)src\/(?:app\/\(erp\)(?:\/(?:finance|marketing|sales|store|pos))?|app\/p|app\/print|components)\//i.test(
+        p
+      ),
+    agents: [
+      "primecore-ui-ux-advisor",
+      "primecore-peer-parity-architect",
+      "primecore-legal-compliance-counsel",
+    ],
     doItems: [
       "Use WCAG AA semantic tokens, `tabular-nums` + right-aligned numerics, `formatCurrency`, `humanizeEnum`, `statusBadgeVariant`, `<Skeleton>` loading states, and `<SlideOver>` / `<Modal>` with LIFO Escape stack.",
-      "Start responsive grids at `grid-cols-1` (no bare `grid-cols-3+`), wrap non-DataGrid tables in `overflow-x-auto`, neutralize browser CSV formula cells, and wrap print routes in `<PrintShell>`.",
+      "Start responsive grids at `grid-cols-1` (no bare `grid-cols-3+`), wrap non-DataGrid tables in `overflow-x-auto`, neutralize CSV formula cells, enforce `423 Locked` + honeypot on `/p/*` portals, and wrap print routes in `<PrintShell>`.",
     ],
     dontItems: [
-      "Do NOT expose `Phase N` labels, legacy `#0b4f6c` teal, Tailwind v4-only classes (`shadow-xs`, `/12`), hardcoded `₹`/`$`/`£` in headings, or premature empty states.",
-      "Do NOT break TallyPrime keyboard shortcuts (`Alt+K`, `F3`, `Ctrl+F3`, `Alt+Y`, `Alt+G`, `Alt+C`, `Alt+A`, `Ctrl+N`) or Power Mode bottom-bar clearance.",
+      "Do NOT expose `Phase N` labels, legacy `#0b4f6c` teal, Tailwind v4-only classes (`shadow-xs`, `/12`), `dangerouslySetInnerHTML`, hardcoded `₹`/`$`/`£` in headings, or premature empty states.",
+      "Do NOT break TallyPrime/Zoho keyboard shortcuts (`Alt+K`, `Alt+S`, `F3`, `Ctrl+F3`, `Alt+Y`, `Alt+G`, `Alt+C`, `Alt+A`, `Ctrl+N`) or Power Mode bottom-bar clearance.",
     ],
   },
   {

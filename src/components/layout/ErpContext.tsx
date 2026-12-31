@@ -3,6 +3,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from "react";
 import type { CompanyLifecycleStatus, ErpRole, ErpUxMode } from "@/types/auth";
 import type { SupportedTaxRegime } from "@/types/tax";
+import { isSuiteFlagEnabled } from "@/lib/erp/suite-catalog";
 
 export interface FiscalYearSummary {
   id: string;
@@ -31,6 +32,7 @@ interface ErpContextValue {
   setActiveFiscalYearId: (id: string) => void;
   featureFlags: Record<string, unknown>;
   setFeatureFlags: React.Dispatch<React.SetStateAction<Record<string, unknown>>>;
+  isSuiteFeatureEnabled: (key?: string) => boolean;
   uiConfig: Record<string, unknown>;
   setUiConfig: React.Dispatch<React.SetStateAction<Record<string, unknown>>>;
   featuresDrawerOpen: boolean;
@@ -41,6 +43,8 @@ interface ErpContextValue {
   setUxMode: (mode: ErpUxMode) => Promise<void>;
   activeTaxRegime: SupportedTaxRegime;
   setActiveTaxRegime: (regime: SupportedTaxRegime) => Promise<boolean>;
+  suiteLauncherOpen: boolean;
+  setSuiteLauncherOpen: React.Dispatch<React.SetStateAction<boolean>>;
   goToOpen: boolean;
   setGoToOpen: React.Dispatch<React.SetStateAction<boolean>>;
   findOpen: boolean;
@@ -107,6 +111,7 @@ export function ErpProvider({
   }, [initialOrganization.id]);
   const [featuresDrawerOpen, setFeaturesDrawerOpen] = useState(false);
   const [featuresTab, setFeaturesTab] = useState<"F11" | "F12">("F11");
+  const [suiteLauncherOpen, setSuiteLauncherOpen] = useState(false);
   const [goToOpen, setGoToOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [altCOpen, setAltCOpen] = useState(false);
@@ -121,6 +126,11 @@ export function ErpProvider({
   const activeFiscalYear = useMemo(
     () => fiscalYears.find((fy) => fy.id === activeFiscalYearId) ?? fiscalYears[0] ?? null,
     [fiscalYears, activeFiscalYearId]
+  );
+
+  const isSuiteFeatureEnabled = useCallback(
+    (key?: string) => isSuiteFlagEnabled(featureFlags, key),
+    [featureFlags]
   );
 
   const toggleSidebar = useCallback(() => {
@@ -209,6 +219,7 @@ export function ErpProvider({
         setActiveFiscalYearId,
         featureFlags,
         setFeatureFlags,
+        isSuiteFeatureEnabled,
         uiConfig,
         setUiConfig,
         featuresDrawerOpen,
@@ -219,6 +230,8 @@ export function ErpProvider({
         setUxMode,
         activeTaxRegime,
         setActiveTaxRegime,
+        suiteLauncherOpen,
+        setSuiteLauncherOpen,
         goToOpen,
         setGoToOpen,
         findOpen,

@@ -8,6 +8,7 @@ import { ModernSidebar, TopBar, isNavItemActive } from "@/components/layout/TopB
 import { PowerCommandBar } from "@/components/layout/PowerCommandBar";
 import { PrimeBotDrawer } from "@/components/bot/PrimeBotDrawer";
 import { CompanyShutLobby } from "@/components/layout/CompanyShutLobby";
+import { DapTourOverlay } from "@/components/suites/DapTourOverlay";
 import { GATEWAY_SECTIONS } from "@/lib/erp/report-catalog";
 import { cn } from "@/lib/utils";
 import { Archive } from "lucide-react";
@@ -112,6 +113,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* Persistent Slide-Over PrimeBot AI Copilot Drawer (Alt+A) */}
       <PrimeBotDrawer />
+
+      {/* Live DAP Interactive Product Tour Walkthrough Overlay */}
+      <DapTourOverlay />
 
       {/* Modals + Unobtrusive Bottom Keyboard Status Bar in Power Mode */}
       <PowerCommandBar />

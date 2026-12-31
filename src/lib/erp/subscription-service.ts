@@ -5,6 +5,11 @@ import { generateDocumentNumber } from "@/lib/erp/numbering";
 import { recordEditLog } from "@/lib/governance/edit-log";
 import { TenantOwnershipError } from "@/lib/bot/company-guard";
 
+export interface SubscriptionAddonInput {
+  addonId: string;
+  quantity?: number;
+}
+
 /**
  * Pure helper to split a total contract value evenly across N months with
  * exact penny remainder reconciliation on the final slice.
@@ -45,9 +50,14 @@ export async function createCustomerSubscription(params: {
   exchangeRate?: string;
   taxRatePct?: string;
   outputTaxAccountId?: string | null;
+  addonIds?: string[];
+  addons?: SubscriptionAddonInput[];
+  couponCode?: string | null;
+  prorationDays?: number | null;
+  cycleDays?: number | null;
 }) {
   return prisma.$transaction(async (tx) => {
-    const [org, plan, customer] = await Promise.all([
+    const [org, plan, customer, settlementAccount] = await Promise.all([
       tx.organization.findUniqueOrThrow({
         where: { id: params.organizationId },
         select: { baseCurrencyCode: true },
@@ -58,6 +68,10 @@ export async function createCustomerSubscription(params: {
       tx.party.findFirst({
         where: { id: params.customerId, organizationId: params.organizationId },
       }),
+      tx.ledgerAccount.findFirst({
+        where: { id: params.receivableOrBankAccountId, organizationId: params.organizationId },
+        select: { id: true },
+      }),
     ]);
 
     if (!plan) {
@@ -65,6 +79,23 @@ export async function createCustomerSubscription(params: {
     }
     if (!customer) {
       throw new TenantOwnershipError("Customer does not belong to the active organization.");
+    }
+    if (!settlementAccount) {
+      throw new TenantOwnershipError(
+        "Receivable or bank ledger account does not belong to the active organization."
+      );
+    }
+
+    // Verify plan GL accounts belong to the active organization
+    const planLedgerIds = Array.from(new Set([plan.revenueAccountId, plan.deferredAccountId]));
+    const ownedPlanLedgers = await tx.ledgerAccount.findMany({
+      where: { organizationId: params.organizationId, id: { in: planLedgerIds } },
+      select: { id: true },
+    });
+    if (ownedPlanLedgers.length !== planLedgerIds.length) {
+      throw new TenantOwnershipError(
+        "Subscription plan revenue or deferred ledger account does not belong to the active organization."
+      );
     }
 
     const startDt = new Date(params.startDate);
@@ -95,88 +126,211 @@ export async function createCustomerSubscription(params: {
       }
     }
 
-    const totalContractValue = roundMoney(plan.price.toString(), 2);
+    // Compute Subscription Addons (strictly tenant-scoped)
+    const normalizedAddons: Array<{ addonId: string; quantity: number }> = [];
+    for (const id of params.addonIds ?? []) {
+      if (id.trim()) normalizedAddons.push({ addonId: id.trim(), quantity: 1 });
+    }
+    for (const a of params.addons ?? []) {
+      if (a.addonId.trim()) {
+        const qty = Number.isFinite(a.quantity) && (a.quantity ?? 0) > 0 ? Math.trunc(a.quantity!) : 1;
+        normalizedAddons.push({ addonId: a.addonId.trim(), quantity: qty });
+      }
+    }
+
+    let addonsTotal = d(0);
+    const appliedAddonSummaries: Array<{ code: string; name: string; quantity: number; total: string }> = [];
+    if (normalizedAddons.length > 0) {
+      const uniqueIds = Array.from(new Set(normalizedAddons.map((a) => a.addonId)));
+      const dbAddons = await tx.subscriptionAddon.findMany({
+        where: { organizationId: params.organizationId, id: { in: uniqueIds } },
+      });
+      if (dbAddons.length !== uniqueIds.length) {
+        throw new TenantOwnershipError(
+          "One or more subscription addons do not belong to the active organization."
+        );
+      }
+      const addonById = new Map(dbAddons.map((a) => [a.id, a]));
+      for (const reqAddon of normalizedAddons) {
+        const dbAddon = addonById.get(reqAddon.addonId)!;
+        const lineTotal = roundMoney(mulMoney(dbAddon.unitPrice.toString(), reqAddon.quantity, 4), 2);
+        addonsTotal = addonsTotal.plus(lineTotal);
+        appliedAddonSummaries.push({
+          code: dbAddon.code,
+          name: dbAddon.name,
+          quantity: reqAddon.quantity,
+          total: lineTotal.toFixed(2),
+        });
+      }
+      addonsTotal = roundMoney(addonsTotal, 2);
+    }
+
+    const grossSubtotal = roundMoney(d(plan.price.toString()).plus(addonsTotal), 2);
+
+    // Apply optional Coupon discount with atomic redemption limit check
+    let discountAmount = d(0);
+    let appliedCouponCode: string | null = null;
+    if (params.couponCode && params.couponCode.trim()) {
+      const normalizedCouponCode = params.couponCode.trim().toUpperCase();
+      const coupon = await tx.coupon.findFirst({
+        where: { organizationId: params.organizationId, code: normalizedCouponCode },
+      });
+      if (!coupon || !coupon.isActive) {
+        throw new Error(`Coupon "${normalizedCouponCode}" is invalid or inactive.`);
+      }
+      if (coupon.validUntil && coupon.validUntil.getTime() < startDt.getTime()) {
+        throw new Error(`Coupon "${normalizedCouponCode}" has expired.`);
+      }
+      if (coupon.redemptionCount >= coupon.maxRedemptions) {
+        throw new Error(`Coupon "${normalizedCouponCode}" has reached its maximum redemptions.`);
+      }
+
+      const claimed = await tx.coupon.updateMany({
+        where: {
+          id: coupon.id,
+          organizationId: params.organizationId,
+          isActive: true,
+          redemptionCount: { lt: coupon.maxRedemptions },
+        },
+        data: { redemptionCount: { increment: 1 } },
+      });
+      if (claimed.count === 0) {
+        throw new Error(`Coupon "${normalizedCouponCode}" could not be redeemed.`);
+      }
+
+      if (coupon.discountType === "PERCENT") {
+        const pct = d(coupon.discountValue.toString());
+        discountAmount = roundMoney(mulMoney(grossSubtotal, divMoney(pct, 100, 6), 4), 2);
+      } else {
+        discountAmount = roundMoney(coupon.discountValue.toString(), 2);
+      }
+      if (discountAmount.gt(grossSubtotal)) {
+        discountAmount = grossSubtotal;
+      }
+      appliedCouponCode = coupon.code;
+    }
+
+    const netAfterDiscount = roundMoney(grossSubtotal.minus(discountAmount), 2);
+    let prorationAdjustment = d(0);
+    let totalContractValue = netAfterDiscount;
+    if (
+      params.prorationDays !== undefined &&
+      params.prorationDays !== null &&
+      params.cycleDays !== undefined &&
+      params.cycleDays !== null
+    ) {
+      const pDays = Math.trunc(params.prorationDays);
+      const cDays = Math.trunc(params.cycleDays);
+      if (pDays < 1 || cDays < 1 || pDays > cDays) {
+        throw new Error("Proration days must be between 1 and cycle days.");
+      }
+      if (pDays < cDays && netAfterDiscount.gt(0)) {
+        const oneCycleValue = divMoney(netAfterDiscount, params.recognitionMonths, 6);
+        const proratedFirstCycle = roundMoney(
+          mulMoney(oneCycleValue, divMoney(pDays, cDays, 8), 4),
+          2
+        );
+        const fullCycleRounded = roundMoney(oneCycleValue, 2);
+        prorationAdjustment = roundMoney(fullCycleRounded.minus(proratedFirstCycle), 2);
+        if (prorationAdjustment.lt(0)) prorationAdjustment = d(0);
+        totalContractValue = roundMoney(netAfterDiscount.minus(prorationAdjustment), 2);
+        if (totalContractValue.lt(0)) totalContractValue = d(0);
+      }
+    }
     const taxRate = params.taxRatePct ? d(params.taxRatePct) : d(0);
     // GST Section 13 (Time of Supply of Services): upfront output tax is recognized immediately,
     // while net contract value (taxable revenue) is deferred across recognitionMonths.
-    const upfrontTaxAmount = taxRate.gt(0)
-      ? roundMoney(mulMoney(totalContractValue, divMoney(taxRate, 100, 6), 4), 2)
-      : d(0);
+    const upfrontTaxAmount =
+      taxRate.gt(0) && totalContractValue.gt(0)
+        ? roundMoney(mulMoney(totalContractValue, divMoney(taxRate, 100, 6), 4), 2)
+        : d(0);
     const grossBilledAmount = roundMoney(totalContractValue.plus(upfrontTaxAmount), 2);
 
     const subNumber = await generateDocumentNumber(params.organizationId, "SUBSCRIPTION", "SUB", tx);
 
-    const voucherLines: Array<{
-      accountId: string;
-      partyRef: string;
-      debitAmount: string;
-      creditAmount: string;
-      narration: string;
-    }> = [
-      {
-        accountId: customer.receivableAccountId ?? params.receivableOrBankAccountId,
-        partyRef: customer.id,
-        debitAmount: toDbDecimal(grossBilledAmount),
-        creditAmount: "0.0000",
-        narration: `Subscription Receivable (${subNumber})`,
-      },
-      {
-        accountId: plan.deferredAccountId,
-        partyRef: customer.id,
-        debitAmount: "0.0000",
-        creditAmount: toDbDecimal(totalContractValue),
-        narration: `Unearned / Deferred Revenue (${plan.name})`,
-      },
-    ];
+    if (grossBilledAmount.gt(0)) {
+      const voucherLines: Array<{
+        accountId: string;
+        partyRef: string;
+        debitAmount: string;
+        creditAmount: string;
+        narration: string;
+      }> = [
+        {
+          accountId: customer.receivableAccountId ?? params.receivableOrBankAccountId,
+          partyRef: customer.id,
+          debitAmount: toDbDecimal(grossBilledAmount),
+          creditAmount: "0.0000",
+          narration: `Subscription Receivable (${subNumber})`,
+        },
+        {
+          accountId: plan.deferredAccountId,
+          partyRef: customer.id,
+          debitAmount: "0.0000",
+          creditAmount: toDbDecimal(totalContractValue),
+          narration: `Unearned / Deferred Revenue (${plan.name})`,
+        },
+      ];
 
-    if (upfrontTaxAmount.gt(0)) {
-      let taxAccountId = params.outputTaxAccountId ?? null;
-      if (!taxAccountId) {
-        const defaultOutputTax = await tx.ledgerAccount.findFirst({
-          where: {
-            organizationId: params.organizationId,
-            OR: [
-              { code: { startsWith: "220" } },
-              { name: { contains: "Output", mode: "insensitive" } },
-              { name: { contains: "Tax Payable", mode: "insensitive" } },
-            ],
-          },
-          orderBy: { code: "asc" },
-          select: { id: true },
+      if (upfrontTaxAmount.gt(0)) {
+        let taxAccountId = params.outputTaxAccountId ?? null;
+        if (taxAccountId) {
+          const ownedTaxAcc = await tx.ledgerAccount.findFirst({
+            where: { id: taxAccountId, organizationId: params.organizationId },
+            select: { id: true },
+          });
+          if (!ownedTaxAcc) {
+            throw new TenantOwnershipError(
+              "Output tax ledger account does not belong to the active organization."
+            );
+          }
+        } else {
+          const defaultOutputTax = await tx.ledgerAccount.findFirst({
+            where: {
+              organizationId: params.organizationId,
+              OR: [
+                { code: { startsWith: "210" } },
+                { name: { contains: "Output", mode: "insensitive" } },
+                { name: { contains: "Tax Payable", mode: "insensitive" } },
+              ],
+            },
+            orderBy: { code: "asc" },
+            select: { id: true },
+          });
+          taxAccountId = defaultOutputTax?.id ?? null;
+        }
+        if (!taxAccountId) {
+          throw new Error(
+            "An output tax ledger account is required when billing a subscription with upfront GST/VAT."
+          );
+        }
+        voucherLines.push({
+          accountId: taxAccountId,
+          partyRef: customer.id,
+          debitAmount: "0.0000",
+          creditAmount: toDbDecimal(upfrontTaxAmount),
+          narration: `Upfront Output Tax @ ${taxRate.toFixed(2)}% (Sec 13 Time of Supply - ${subNumber})`,
         });
-        taxAccountId = defaultOutputTax?.id ?? null;
       }
-      if (!taxAccountId) {
-        throw new Error(
-          "An output tax ledger account is required when billing a subscription with upfront GST/VAT."
-        );
-      }
-      voucherLines.push({
-        accountId: taxAccountId,
-        partyRef: customer.id,
-        debitAmount: "0.0000",
-        creditAmount: toDbDecimal(upfrontTaxAmount),
-        narration: `Upfront Output Tax @ ${taxRate.toFixed(2)}% (Sec 13 Time of Supply - ${subNumber})`,
-      });
-    }
 
-    // Book initial unearned/deferred revenue liability (+ upfront GST/VAT if applicable)
-    await createAndPostVoucher(
-      {
-        organizationId: params.organizationId,
-        voucherType: "SALES",
-        postingDate: params.startDate,
-        referenceNumber: subNumber,
-        currencyCode: plan.currencyCode,
-        exchangeRate: toDbDecimal(resolvedRate, 8),
-        narration: `Subscription Contract ${subNumber} (Deferred Liability) - ${customer.name}`,
-        postImmediately: true,
-        sourceEntityType: "CustomerSubscription",
-        lines: voucherLines,
-      },
-      params.actorId,
-      tx
-    );
+      // Book initial unearned/deferred revenue liability (+ upfront GST/VAT if applicable)
+      await createAndPostVoucher(
+        {
+          organizationId: params.organizationId,
+          voucherType: "SALES",
+          postingDate: params.startDate,
+          referenceNumber: subNumber,
+          currencyCode: plan.currencyCode,
+          exchangeRate: toDbDecimal(resolvedRate, 8),
+          narration: `Subscription Contract ${subNumber} (Deferred Liability) - ${customer.name}`,
+          postImmediately: true,
+          sourceEntityType: "CustomerSubscription",
+          lines: voucherLines,
+        },
+        params.actorId,
+        tx
+      );
+    }
 
     const slices = buildDeferredRevenueSlices(
       totalContractValue.toFixed(2),
@@ -219,8 +373,14 @@ export async function createCustomerSubscription(params: {
         entityType: "CustomerSubscription",
         entityId: subscription.id,
         action: "CREATE",
-        nextJson: subscription,
-        reason: `Activated subscription ${subNumber} with ${params.recognitionMonths}-month deferred schedule`,
+        nextJson: {
+          ...subscription,
+          appliedAddons: appliedAddonSummaries,
+          appliedCouponCode,
+          discountAmount: discountAmount.toFixed(2),
+          prorationAdjustment: prorationAdjustment.toFixed(2),
+        },
+        reason: `Activated subscription ${subNumber} with ${params.recognitionMonths}-month deferred schedule${appliedCouponCode ? ` (coupon ${appliedCouponCode})` : ""}`,
         actorId: params.actorId,
       },
       tx
